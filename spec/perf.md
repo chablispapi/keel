@@ -311,6 +311,15 @@ A/B, interleaved, median (best) of 7:
   343,444 (−14.6%), `interp.s` 450,892 → 386,547 (−14.3%), `parse.s` 88,249 → 74,764 (−15.3%).
   Tested in `test/memory/drop-transfer.kl`.
 
+**Enums as integers** (2026-11-25, `spec/m4.md` re-profile item 1). A data type whose
+constructors all have no fields is a `u32` natively (`Lower.enumsOf`/`enumTy`, `memory.md`):
+no static block, no `Dup`/`Drop`, no header load to match it; `case` on it is a chain of `==`
+tests. `compare`'s `Ordering` result in `map.lookup` and `lookupEnv` was the target. A/B against
+the HEAD build, best of 5, three interleaved runs (machine slower than the 2026-11-20 numbers):
+interp 1,204 → 1,122 ms (−6.8%), repl 596 → 580 ms (−2.6%), selfcheck 532 → 520 ms (−2%),
+parse 54 → 53 ms (−2%); `bench/` microbenchmarks unchanged within noise. Tested in
+`test/memory/enums.kl`.
+
 ## Not done from the M4 roadmap
 
 SSA form and our own Mach-O/ELF writers (`cc`, `clang` and

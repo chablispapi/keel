@@ -13,7 +13,7 @@
 -- block's layout (which constructor, how many words, which are pointers) in its low half, and
 -- a data block's first narrow field (an integer of at most 32 bits, or a Bool) in its high
 -- half (spec/memory.md). @Box@ is the identity, since data is already behind a pointer.
-module Keel.Lower (Atom (..), Rhs (..), Expr (..), Fun (..), LProg (..), lower, isPtr, wideAt, physical, packedBit, packedFrom, reachableFuns, closureRefs, subExprs, arrayLayout, fieldLayouts, optionLayouts, conNumbers, dataLayoutKey, Elem (..), elemKind, elemOf) where
+module Keel.Lower (Atom (..), Rhs (..), Expr (..), Fun (..), LProg (..), lower, isPtr, enumsOf, enumTy, wideAt, physical, packedBit, packedFrom, reachableFuns, closureRefs, subExprs, arrayLayout, fieldLayouts, optionLayouts, conNumbers, dataLayoutKey, Elem (..), elemKind, elemOf) where
 
 import Control.Applicative ((<|>))
 import Control.Monad (foldM, forM, forM_, unless, when)
@@ -152,7 +152,19 @@ data Info = Info
   , iObs :: M.Map String [(String, Ty)]           -- ^ codata name ↦ observations in order
   , iOps :: M.Map String (Int, Ty, Ty)            -- ^ operation ↦ (number, argument, result)
   , iWord :: Int                                  -- ^ the word size in bits: 64 or 32
+  , iEnums :: S.Set String                        -- ^ data types lowered to integers ('enumsOf')
   }
+
+-- | Data types whose constructors all have no fields (enums, such as Ordering): their values
+-- are the constructor's number, a u32, so they are never allocated or reference counted.
+enumsOf :: [Decl] -> S.Set String
+enumsOf decls = S.fromList [d | Data _ d _ cs@(_ : _) <- decls, all (null . snd) cs]
+
+-- | A type with the enums' representation: u32 for each of them.
+enumTy :: S.Set String -> Ty -> Ty
+enumTy es = everyTy $ \t -> case t of
+  TData d _ | d `S.member` es -> TInt u32
+  _ -> t
 
 -- | Values that live on the heap and are reference counted.
 isPtr :: Ty -> Bool
@@ -306,8 +318,10 @@ optionLayouts layouts it = (look 0 0, look 1 (if bits it <= 32 then 0 else 1))
 -- | Lower a monomorphic core program (the output of "Keel.Mono".compile, 'resolveWord'
 -- applied) for a word size in bits.
 lower :: Int -> Program -> Either String LProg
-lower word (Program userDecls main) = do
-  let decls = optionDecl : arrayDecl : userDecls
+lower word (Program userDecls0 main0) = do
+  let enums = enumsOf userDecls0
+      Program userDecls main = mapTys (enumTy enums) (Program userDecls0 main0)
+      decls = optionDecl : arrayDecl : userDecls
       defs = [(f, t, e) | Def f t e <- decls]
       info =
         Info
@@ -319,6 +333,7 @@ lower word (Program userDecls main) = do
           , iObs = M.fromList [(d, os) | Codata d _ os <- decls]
           , iOps = M.fromList [(op, (n, a, r)) | (n, (op, a, r)) <- zip [0 ..] allOps]
           , iWord = word
+          , iEnums = enums
           }
       allOps = [(o, resolveTyWord word a, resolveTyWord word r) | (_, os) <- builtinEffects, (o, a, r) <- os] ++ [o | Effect _ os <- decls, o <- os]
       -- Definitions taking several parameters (λx y. …) also get an uncurried entry point,
@@ -478,7 +493,20 @@ expr info env tm k = case tm of
     , not (M.member g env) ->
         sub a $ \va -> bindRhs (RCallKnown i [va])
   App f a -> sub f $ \vf -> sub a $ \va -> bindRhs (RCall vf va)
-  Con c _ [] -> con c >>= \(tag, _, _) -> layoutId False tag 0 0 >>= k . ANullary
+  Con c _ [] -> con c >>= \(tag, d, _) ->
+    if d `S.member` iEnums info then k (AInt tag) else layoutId False tag 0 0 >>= k . ANullary
+  -- On an enum: a chain of comparisons with the scrutinee bound once.
+  Case e alts
+    | TInt _ <- typeOf info env e -> expr info env (Let "%enum" e (tests alts)) k
+    where
+      -- ponytail: a linear chain of tests; a jump table if large enums show up in profiles.
+      tests as = case as of
+        [(_, _, b)] -> b
+        ("_", _, b) : _ -> b
+        (c, _, b) : rest ->
+          let tag = maybe 0 (\(t, _, _) -> t) (M.lookup c (iCons info))
+           in If (Prim Eq (Var "%enum") (IntLit u32 tag)) b (tests rest)
+        [] -> UnitLit
   Con c _ args -> do
     (tag, _, _) <- con c
     let fts = map (typeOf info env) args
@@ -675,10 +703,12 @@ typeOf info env tm = case tm of
     _ -> TUnit
   Let x e b -> typeOf info (M.insert x (x, go e) env) b
   Con c tys _ -> case M.lookup c (iCons info) of
+    Just (_, d, _) | d `S.member` iEnums info -> TInt u32
     Just (_, d, _) -> TData d tys
     Nothing -> TUnit
   Case _ (("_", _, b) : _) -> typeOf info env b
   Case e ((c, xs, b) : _) -> case (go e, M.lookup c (iCons info)) of
+    (TInt _, Just _) -> go b -- an enum's: no fields
     (TData _ tys, Just (_, d, fields)) ->
       let inst = substTy (M.fromList (zip (M.findWithDefault [] d (iParams info)) tys)) M.empty
        in typeOf info (M.union (M.fromList [(x, (x, inst f)) | (x, f) <- zip xs fields]) env) b

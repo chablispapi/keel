@@ -208,7 +208,7 @@ emitProgram board decls mainTy (LProg funs statics mainF _ layouts consts wide) 
     printers = printerTypes decls mainTy
     gen = do
       line "\t.section .text.start, \"ax\""
-      if board == Pico2 then emitBoot else emitStart printers mainTy
+      if board == Pico2 then emitBoot else emitStart (enumsOf decls) printers mainTy
       line "\t.text"
       forM_ (M.toList funs) $ \(i, f) -> emitFun ("_kf_" ++ show i) f
       emitFun "_kf_main" mainF
@@ -1051,6 +1051,8 @@ bitwise it@(IntTy sgn _) bop = case bop of
 
 emitPrinter :: [Decl] -> M.Map String (Ty, String) -> String -> Ty -> G ()
 emitPrinter decls printers lbl t = do
+  let enums = enumsOf decls
+      rep = enumTy enums
   line "\t.p2align 2"
   line (lbl ++ ":\t\t\t# print " ++ prettyTy t)
   ins "addi sp, sp, -16"
@@ -1084,12 +1086,24 @@ emitPrinter decls printers lbl t = do
       printStr ", "
       field [Right (i, False) | i <- pb] b
       printStr ")"
+    -- An enum is its constructor's number.
+    TData d _ | Just (_, cs) <- dataOf decls d, d `S.member` enums -> do
+      lDone <- newLabel
+      forM_ cs $ \(c, _) -> do
+        lNext <- newLabel
+        ins "ld t0, 0(sp)"
+        li "t1" (conNumbers decls M.! c)
+        jumpIf "bne" ["t0", "t1"] lNext
+        printStr c
+        ins ("j " ++ lDone)
+        line (lNext ++ ":")
+      line (lDone ++ ":")
     TData d tys | Just (ps, cs) <- dataOf decls d -> do
       let inst = substTy (M.fromList (zip ps tys)) M.empty
       layouts <- gets gsLayouts
       w <- wordSize
       -- As in "Keel.AArch64": constructors never built at this type have no block to print.
-      let built = [(c, fts, lid, h, ws) | (c, fs) <- cs, let fts = map inst fs, let (key, h, ws) = dataLayoutKey (8 * w) (conNumbers decls M.! c) fts, Just lid <- [M.lookup key layouts]]
+      let built = [(c, fts, lid, h, ws) | (c, fs) <- cs, let fts = map inst fs, let (key, h, ws) = dataLayoutKey (8 * w) (conNumbers decls M.! c) (map rep fts), Just lid <- [M.lookup key layouts]]
       lDone <- newLabel
       labels <- mapM (const newLabel) built
       ins "ld t0, 0(sp)"
@@ -1132,7 +1146,7 @@ emitPrinter decls printers lbl t = do
       line (lFirst ++ ":")
       ins "ld t0, 0(sp)"
       ins "ld t1, 8(sp)"
-      element (elemOf a)
+      element (elemOf (rep a))
       maybe (printStr "...") (\(_, l) -> ins ("call " ++ l)) (M.lookup (prettyTy a) printers)
       ins "ld t1, 8(sp)"
       ins "addi t1, t1, 1"
@@ -1247,8 +1261,8 @@ emitTrap handler = do
 
 -- | Entry point: set up the stack, run main, print the result and the allocator counters
 -- (always: there is no environment to ask), then exit through the test device.
-emitStart :: M.Map String (Ty, String) -> Ty -> G ()
-emitStart printers t = do
+emitStart :: S.Set String -> M.Map String (Ty, String) -> Ty -> G ()
+emitStart enums printers t = do
   line "\t.globl _start"
   line "\t.p2align 2"
   line "_start:"
@@ -1268,7 +1282,7 @@ emitStart printers t = do
   when rv32 $ ins "lw a1, 8(sp)"
   forM_ (M.lookup (prettyTy t) printers) $ \(_, l) -> ins ("call " ++ l)
   printStr "\n"
-  when (isPtr t) $ ins "ld a0, 0(sp)" >> ins "call _keel_drop"
+  when (isPtr (enumTy enums t)) $ ins "ld a0, 0(sp)" >> ins "call _keel_drop"
   printStr "keel-stats:"
   forM_ (zip ["allocs", "recycled", "inplace", "freed"] [0 :: Int, 8, 16, 24]) $ \(name, off) -> do
     printStr (" " ++ name ++ "=")

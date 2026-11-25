@@ -75,6 +75,14 @@ when assembling, with equal blocks shared. Reuse never takes one (its count is n
 code that rebuilds a literal copies it. A packed slot is the difference of two labels, so a
 static packed block's children are static blocks of the same kind, fieldless ones included.
 
+A data type whose constructors **all** have no fields (an enum: `Ordering`, `data Color = Red |
+Green | Blue`) isn't on the heap at all. Its values are the constructor's number as a `u32`:
+`Lower.enumTy` rewrites the type before lowering, so it is never dup'd or dropped, takes a
+narrow slot in blocks and arrays (in the header when it is a constructor's first narrow field),
+and a `case` on it is a chain of `==` tests. Only the result printers still see the source type.
+A type with some fieldless constructors and some with fields (`List`, `Option`) keeps the static
+blocks above.
+
 ## Ownership
 
 Every pointer variable **owns** one reference. The calling convention is all-owned:

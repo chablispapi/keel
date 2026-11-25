@@ -319,22 +319,31 @@ substTerm tv ev = go
 -- | Give @usize@ the target's word size, in bits, everywhere in a program: after type checking
 -- and optimization, before evaluation or lowering, which then see only fixed widths.
 resolveWord :: Int -> Program -> Program
-resolveWord w (Program decls main) = Program (map decl decls) (term main)
+resolveWord w (Program decls main) = mapTys (resolveTyWord w) (Program (map decl decls) (term main))
   where
-    ty = resolveTyWord w
     it i = if i == usize then IntTy False w else i
+    decl d = case d of
+      Def f t e -> Def f t (term e)
+      Bitdata n i fs -> Bitdata n (it i) fs
+      Cell n i len v -> Cell n (it i) len v
+      _ -> d
+    term tm = descend term $ case tm of
+      IntLit i n -> IntLit (it i) n
+      Convert i e -> Convert (it i) e
+      FloatPrim (FToInt i) as -> FloatPrim (FToInt (it i)) as
+      _ -> tm
+
+-- | Apply a type rewrite to every type written in a program: declarations and annotations.
+mapTys :: (Ty -> Ty) -> Program -> Program
+mapTys ty (Program decls main) = Program (map decl decls) (term main)
+  where
     decl d = case d of
       Data lin n ps cs -> Data lin n ps [(c, map ty fs) | (c, fs) <- cs]
       Codata n ps os -> Codata n ps [(o, ty t) | (o, t) <- os]
       Effect l os -> Effect l [(o, ty a, ty r) | (o, a, r) <- os]
       Def f t e -> Def f (ty t) (term e)
-      Bitdata n i fs -> Bitdata n (it i) fs
-      Cell n i len v -> Cell n (it i) len v
-      Queue {} -> d
+      _ -> d
     term tm = descend term $ case tm of
-      IntLit i n -> IntLit (it i) n
-      Convert i e -> Convert (it i) e
-      FloatPrim (FToInt i) as -> FloatPrim (FToInt (it i)) as
       Lam x t b -> Lam x (ty t) b
       LLam x t b -> LLam x (ty t) b
       Con c ts as -> Con c (map ty ts) as
@@ -344,8 +353,13 @@ resolveWord w (Program decls main) = Program (map decl decls) (term main)
       _ -> tm
 
 resolveTyWord :: Int -> Ty -> Ty
-resolveTyWord w t = case t of
+resolveTyWord w = everyTy $ \t -> case t of
   TInt i | i == usize -> TInt (IntTy False w)
+  _ -> t
+
+-- | Rewrite every type inside a type, innermost first.
+everyTy :: (Ty -> Ty) -> Ty -> Ty
+everyTy f t = f $ case t of
   TFun a e b -> TFun (go a) e (go b)
   TLFun a e b -> TLFun (go a) e (go b)
   TData d as -> TData d (map go as)
@@ -356,7 +370,7 @@ resolveTyWord w t = case t of
   TForall vs es b -> TForall vs es (go b)
   _ -> t
   where
-    go = resolveTyWord w
+    go = everyTy f
 
 -- Printing --------------------------------------------------------------------------------
 

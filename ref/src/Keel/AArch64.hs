@@ -134,7 +134,7 @@ emitProgramWithReuse reuse decls mainTy (LProg funs statics mainF locs layouts c
       withStubs (emitFun reuse "_kf_main" mainF)
       -- The runtime has no Keel source: line 0.
       unless (null files) $ ins ".loc 1 0 0"
-      withStubs (emitEntry printers mainTy)
+      withStubs (emitEntry (enumsOf decls) printers mainTy)
       forM_ (M.toList printers) $ \(_, (t, lbl)) -> withStubs (emitPrinter decls printers lbl t)
       line runtimeBegin
       emitRuntime (performedOps (mainF : M.elems funs))
@@ -1448,6 +1448,8 @@ dataOf decls d = case [(ps, cs) | Data _ d' ps cs <- decls, d' == d] of
 -- | A printer: value in x0 (borrowed), prints it in the reference evaluator's format.
 emitPrinter :: [Decl] -> M.Map String (Ty, String) -> String -> Ty -> G ()
 emitPrinter decls printers lbl t = do
+  let enums = enumsOf decls
+      rep = enumTy enums
   line "\t.p2align 2"
   line (lbl ++ ":\t\t\t// print " ++ prettyTy t)
   ins "stp x29, x30, [sp, #-16]!"
@@ -1483,11 +1485,24 @@ emitPrinter decls printers lbl t = do
       printStr ", "
       field (Right (1, False)) b
       printStr ")"
+    -- An enum is its constructor's number.
+    TData d _ | Just (_, cs) <- dataOf decls d, d `S.member` enums -> do
+      lDone <- newLabel
+      forM_ cs $ \(c, _) -> do
+        lNext <- newLabel
+        ins "ldr x9, [sp, #16]"
+        movImm "x10" (conNumbers decls M.! c)
+        ins "cmp x9, x10"
+        ins ("b.ne " ++ lNext)
+        printStr c
+        ins ("b " ++ lDone)
+        line (lNext ++ ":")
+      line (lDone ++ ":")
     TData d tys | Just (ps, cs) <- dataOf decls d -> do
       let inst = substTy (M.fromList (zip ps tys)) M.empty
       layouts <- gets gsLayouts
       -- Constructors never built at this type have no layout, and no block to print.
-      let built = [(c, fts, lid, h, ws) | (c, fs) <- cs, let fts = map inst fs, let (key, h, ws) = dataLayoutKey 64 (conNumbers decls M.! c) fts, Just lid <- [M.lookup key layouts]]
+      let built = [(c, fts, lid, h, ws) | (c, fs) <- cs, let fts = map inst fs, let (key, h, ws) = dataLayoutKey 64 (conNumbers decls M.! c) (map rep fts), Just lid <- [M.lookup key layouts]]
       lDone <- newLabel
       labels <- mapM (const newLabel) built
       ins "ldr x9, [sp, #16]"
@@ -1528,7 +1543,7 @@ emitPrinter decls printers lbl t = do
       printStr ", "
       line (lFirst ++ ":")
       ins "ldp x9, x11, [sp, #16]"
-      element (elemOf a) "x0" "x9" "x11"
+      element (elemOf (rep a)) "x0" "x9" "x11"
       maybe (printStr "...") (\(_, l) -> ins ("bl " ++ l)) (M.lookup (prettyTy a) printers)
       ins "ldr x11, [sp, #24]"
       ins "add x11, x11, #1"
@@ -1556,8 +1571,8 @@ emitPrinter decls printers lbl t = do
 
 -- | @_main@ runs the Keel main, prints its result as a last line, drops it, and with
 -- KEEL_STATS set reports the allocator counters on stderr.
-emitEntry :: M.Map String (Ty, String) -> Ty -> G ()
-emitEntry printers t = do
+emitEntry :: S.Set String -> M.Map String (Ty, String) -> Ty -> G ()
+emitEntry enums printers t = do
   line "\t.globl _main"
   line "\t.p2align 2"
   line "_main:"
@@ -1571,7 +1586,7 @@ emitEntry printers t = do
   ins "ldr x0, [sp, #48]"
   forM_ (M.lookup (prettyTy t) printers) $ \(_, l) -> ins ("bl " ++ l)
   printStr "\n"
-  when (isPtr t) $ ins "ldr x0, [sp, #48]" >> ins "bl _keel_drop"
+  when (isPtr (enumTy enums t)) $ ins "ldr x0, [sp, #48]" >> ins "bl _keel_drop"
   lNoStats <- newLabel
   name <- str "KEEL_STATS"
   address "x0" name
