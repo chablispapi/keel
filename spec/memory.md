@@ -58,9 +58,10 @@ A slot reaches ±16 GB, which covers every heap block and the static blocks: on 
 is a 15 GB zero-fill section next to them, on x86-64 Linux a 14 GB mapping at 1 GB (the
 `-no-pie` binary sits at 4 MB), and RISC-V's heap is 64 MB in the image.
 
-An **array** has layout 509 when its elements are narrow (an integer of at most 32 bits, or a
-`Bool`: 4 bytes each, so `Array i32` holds two per word), 510 for other words, 511 when they
-are pointers. Its words field is 2 + its capacity's elements in words, capped at 255 (blocks
+An **array** has layout 508 when its elements are narrow (an integer of 16 or 32 bits, or a
+`Bool`: 4 bytes each, so `Array i32` holds two per word), 509 for other words, 510 when they
+are pointers, and 511 for bytes (`Array u8` and `Array i8`: eight per word, as strings and the
+file and socket buffers use). Its words field is 2 + its capacity's elements in words, capped at 255 (blocks
 that large are never recycled).
 
 The **count** has 21 bits. One that overflows (2 million references to one block) carries into

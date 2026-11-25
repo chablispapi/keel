@@ -464,6 +464,7 @@ rhsInto slots d rhs = case rhs of
 elementInto :: Elem -> String -> String -> String -> G ()
 elementInto e d ra ri = case e of
   ENarrow sgn -> ins (narrowLoad sgn d ++ "dword ptr [" ++ ra ++ " + " ++ ri ++ "*4 + 16]")
+  EByte sgn -> ins (byteLoad sgn d ++ "byte ptr [" ++ ra ++ " + " ++ ri ++ " + 16]")
   _ -> ins ("mov " ++ d ++ ", qword ptr [" ++ ra ++ " + " ++ ri ++ "*8 + 16]")
 
 -- | Move atoms into locations all at once (a self tail call's arguments into its parameters):
@@ -754,6 +755,7 @@ rhsCode slots rhs = case rhs of
         ins ("jne " ++ lSlow)
         ins $ case e of
           ENarrow _ -> "mov dword ptr [rax + rcx*4 + 16], edi"
+          EByte _ -> "mov byte ptr [rax + rcx + 16], dil"
           _ -> "mov qword ptr [rax + rcx*8 + 16], rdi"
         ins "inc rcx"
         ins "mov qword ptr [rax], rcx"
@@ -787,10 +789,15 @@ rhsCode slots rhs = case rhs of
 narrowLoad :: Bool -> String -> String
 narrowLoad sgn r = if sgn then "movsxd " ++ r ++ ", " else "mov " ++ w32 r ++ ", "
 
+-- | The same for a byte.
+byteLoad :: Bool -> String -> String
+byteLoad sgn r = if sgn then "movsx " ++ r ++ ", " else "movzx " ++ w32 r ++ ", "
+
 -- | Load element r10 of array r11 into rax.
 element :: Elem -> G ()
 element e = case e of
   ENarrow sgn -> ins (narrowLoad sgn "rax" ++ "dword ptr [r11 + r10*4 + 16]")
+  EByte sgn -> ins (byteLoad sgn "rax" ++ "byte ptr [r11 + r10 + 16]")
   _ -> ins "mov rax, qword ptr [r11 + r10*8 + 16]"
 
 -- | Checked division (r11 / r10 into rax), as in "Keel.AArch64". x86 traps on min / -1 even for
@@ -1361,7 +1368,7 @@ emitRuntime used = do
     line ".L_open_copy:"
     ins "cmp rdx, rcx"
     ins "jae .L_open_copied"
-    ins "mov esi, dword ptr [rbx + rdx*4 + 16]" -- 4-byte elements
+    ins "movzx esi, byte ptr [rbx + rdx + 16]"
     ins "mov byte ptr [rsp + rdx], sil"
     ins "inc rdx"
     ins "jmp .L_open_copy"
@@ -1529,12 +1536,12 @@ emitRuntime used = do
       line ".L_send_sized:"
       ins "mov qword ptr [rbp - 24], rcx"
       ins "mov rax, qword ptr [rbp - 16]"
-      ins "lea rsi, [r13 + rax*4 + 16]" -- 4-byte elements
+      ins "lea rsi, [r13 + rax + 16]"
       ins "xor edx, edx"
       line ".L_send_copy:"
       ins "cmp rdx, rcx"
       ins "jae .L_send_copied"
-      ins "mov eax, dword ptr [rsi + rdx*4]"
+      ins "movzx eax, byte ptr [rsi + rdx]"
       ins "mov byte ptr [rsp + rdx], al"
       ins "inc rdx"
       ins "jmp .L_send_copy"
@@ -1576,7 +1583,7 @@ emitRuntime used = do
       ins "xor eax, eax"
       line ".L_recv_got:"
       ins "mov r13, rax"
-      ins "xor edi, edi" -- 4-byte elements
+      ins "mov edi, 3" -- bytes
       ins "call _keel_array_alloc"
       ins "mov qword ptr [rax], r13"
       ins "xor ecx, ecx"
@@ -1584,7 +1591,7 @@ emitRuntime used = do
       ins "cmp rcx, r13"
       ins "jae .L_net_ret"
       ins "movzx edx, byte ptr [rsp + rcx]"
-      ins "mov dword ptr [rax + rcx*4 + 16], edx"
+      ins "mov byte ptr [rax + rcx + 16], dl"
       ins "inc rcx"
       ins "jmp .L_recv_copy"
       line ".L_net_close:"
@@ -1668,7 +1675,7 @@ emitRuntime used = do
       ins "mov rcx, qword ptr [rbp - 16]"
       ins "cmp rcx, qword ptr [r13]"
       ins "jae .L_write_done"
-      ins "mov edi, dword ptr [r13 + rcx*4 + 16]" -- 4-byte elements
+      ins "movzx edi, byte ptr [r13 + rcx + 16]"
       ins "mov rsi, r12"
       ins "call fputc"
       ins "cmp eax, -1" -- EOF: it failed

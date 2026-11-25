@@ -116,6 +116,7 @@ kElem e = case e of
   ENarrow sgn -> (0, sgn)
   EWord -> (1, False)
   EPtr -> (2, False)
+  EByte sgn -> (3, sgn)
 
 data NormState = NormState
   { nsNext :: !Int

@@ -8,7 +8,7 @@ import Keel.Asm
 import Keel.Lower (arrayLayout, fieldLayouts)
 
 -- | The array routines. Payload [length, capacity, elements…]; the layout is arrayLayout plus
--- the kind: 0 for 4-byte elements, 1 for 8-byte ones, 2 for pointers. On RV32 a kind-1
+-- the kind: 0 for 4-byte elements, 1 for 8-byte ones, 2 for pointers, 3 for bytes. On RV32 a kind-1
 -- element is two words, its high half in the next argument register. The header's size field
 -- is capacity + 2 words, capped at 255 (larger blocks are never recycled anyway). An update
 -- to an array nothing else references happens in place; otherwise the array is copied first.
@@ -64,6 +64,8 @@ arrayNew a = do
   store a Word (T 0) (A 0) 0
   mov a (T 3) (I 0)
   branch a Eq (T 2) (I 0) fill4
+  op a Sub (T 4) (T 2) (I 3)
+  branch a Eq (T 4) (I 0) fill1
   when rv32 $ op a Sub (T 4) (T 2) (I 1) >> branch a Eq (T 4) (I 0) fill8
   label a fill
   branch a Geu (T 3) (R (T 0)) filled
@@ -77,6 +79,12 @@ arrayNew a = do
   store a (Half32 False) (T 1) (T 4) elems
   op a Add (T 3) (T 3) (I 1)
   jump a fill4
+  label a fill1
+  branch a Geu (T 3) (R (T 0)) filled
+  op a Add (T 4) (A 0) (R (T 3))
+  store a Byte (T 1) (T 4) elems
+  op a Add (T 3) (T 3) (I 1)
+  jump a fill1
   when rv32 $ do
     label a fill8
     load a Word (T 5) Sp (slot a 3)
@@ -119,6 +127,7 @@ arrayNew a = do
     elems = 2 * wordBytes a
     fill = local a "anew_fill"
     fill4 = local a "anew_fill4"
+    fill1 = local a "anew_fill1"
     fill8 = local a "anew_fill8"
     fill8Loop = local a "anew_fill8_loop"
     filled = local a "anew_filled"
@@ -225,6 +234,12 @@ arraySet a = do
   store a (Half32 False) (A 2) (T 0) elems
   jump a done
   label a word
+  op a Sub (T 4) (T 2) (I 3)
+  branch a Ne (T 4) (I 0) notByte
+  op a Add (T 0) (A 0) (R (A 1))
+  store a Byte (A 2) (T 0) elems
+  jump a done
+  label a notByte
   when rv32 $ do -- 8-byte elements (kind 1) in A 2, A 3
     op a Sub (T 4) (T 2) (I 1)
     branch a Ne (T 4) (I 0) word4
@@ -250,6 +265,7 @@ arraySet a = do
     elems = 2 * wordBytes a
     put = local a "aset_store"
     word = local a "aset_word"
+    notByte = local a "aset_not_byte"
     word4 = local a "aset_w4"
     done = local a "aset_ret"
 
@@ -305,6 +321,12 @@ arrayPush a = do
   store a (Half32 False) (A 1) (T 1) elems
   jump a count
   label a word
+  op a Sub (T 4) (T 2) (I 3)
+  branch a Ne (T 4) (I 0) notByte
+  op a Add (T 1) (A 0) (R (T 0))
+  store a Byte (A 1) (T 1) elems
+  jump a count
+  label a notByte
   when rv32 $ do -- 8-byte elements (kind 1), the high half in slot 1
     op a Sub (T 4) (T 2) (I 1)
     branch a Ne (T 4) (I 0) word4
@@ -330,6 +352,7 @@ arrayPush a = do
     copy = local a "apush_copy"
     put = local a "apush_store"
     word = local a "apush_word"
+    notByte = local a "apush_not_byte"
     word4 = local a "apush_w4"
     count = local a "apush_count"
 
@@ -377,28 +400,38 @@ unique a t b l = do
   op a Sub t t (I 1)
   branch a Eq t (I 0) l
 
--- | An array's payload words for @n@ elements of kind @k@ into @d@ (≠ k): 2 + the elements,
--- rounded up to words. Uses @t@ on RV32.
+-- | An array's payload words for @n@ elements of kind @k@ into @d@ (≠ k, t; t ≠ n): 2 + the
+-- elements, rounded up to words.
 elemWords :: Monad m => Asm m -> Reg -> Reg -> Reg -> Reg -> m ()
 elemWords a d n k t = do
   lOther <- newLabel a
+  lBytes <- newLabel a
   lAdd <- newLabel a
+  op a Sub t k (I 3)
+  branch a Eq t (I 0) lBytes
   if wordBytes a == 4
-    then do -- a word per element, two for kind 1
+    then do -- a word per element, two for kind 1, a byte for kind 3
       op a Sub t k (I 1)
       branch a Ne t (I 0) lOther
       op a Shl d n (I 1)
       jump a lAdd
       label a lOther
       unless (d == n) $ mov a d (R n)
+      jump a lAdd
+      label a lBytes
+      op a Add d n (I 3)
+      op a Shr d d (I 2)
       label a lAdd
       op a Add d d (I 2)
-    else do -- 4-byte elements for kind 0, 8-byte ones otherwise
+    else do -- 4-byte elements for kind 0, bytes for kind 3, 8-byte ones otherwise
       branch a Eq k (I 0) lOther
       op a Shl d n (I 3)
       jump a lAdd
       label a lOther
       op a Shl d n (I 2)
+      jump a lAdd
+      label a lBytes
+      unless (d == n) $ mov a d (R n)
       label a lAdd
       op a Add d d (I 23) -- + 7 to round up, + 16 for length and capacity
       op a Shr d d (I 3)

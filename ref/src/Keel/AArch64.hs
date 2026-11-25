@@ -744,7 +744,8 @@ reduction lbl (Fun _ params _ [] _ False body) = case body of
         i1 <- listToMaybe [t | (t, RPrim (Arith ov Add) it (AVar i') (AInt 1)) <- binds, i' == i, ov /= Saturate, ov /= Optional, bits it == 64]
         -- acc: the parameter added to (the branch that ends the loop doesn't matter here)
         (acc, acc1, checked, e) <- listToMaybe [(a, t, ov == Checked, e) | (t, RPrim (Arith ov Add) it (AVar a) (AVar e)) <- binds, a `elem` params, ov `elem` [Checked, Wrap], bits it == 64, ov == Wrap || signed it]
-        let loads = [(t, k) | (t, RIndex (AVar xs') (AVar i') k) <- binds, xs' == xs, i' == i]
+        -- ponytail: byte arrays aren't vectorized; widen them like ENarrow if their sums show up.
+        let loads = [(t, k) | (t, RIndex (AVar xs') (AVar i') k) <- binds, xs' == xs, i' == i, k `notElem` [EByte False, EByte True]]
             -- A conversion to 64 bits doesn't change a canonical value: another name for it.
             convs = [(t, v) | (t, RConv to (AVar v)) <- binds, bits to == 64]
             name v = maybe v name (lookup v convs)
@@ -1069,9 +1070,13 @@ rhsInto slots d rhs = case rhs of
 
 -- | Load element ri of array ra into d (uses x11).
 element :: Elem -> String -> String -> String -> G ()
-element e d ra ri = do
-  ins ("add x11, " ++ ra ++ ", " ++ ri ++ ", lsl #" ++ (case e of ENarrow _ -> "2"; _ -> "3"))
-  ins ((case e of ENarrow sgn -> headerRead sgn d; _ -> "ldr " ++ d) ++ ", [x11, #16]")
+element e d ra ri = case e of
+  EByte sgn -> do
+    ins ("add x11, " ++ ra ++ ", " ++ ri)
+    ins ((if sgn then "ldrsb " ++ d else "ldrb w" ++ drop 1 d) ++ ", [x11, #16]")
+  _ -> do
+    ins ("add x11, " ++ ra ++ ", " ++ ri ++ ", lsl #" ++ (case e of ENarrow _ -> "2"; _ -> "3"))
+    ins ((case e of ENarrow sgn -> headerRead sgn d; _ -> "ldr " ++ d) ++ ", [x11, #16]")
 
 -- | Load the header field into register x…: sign- or zero-extended to the canonical form.
 headerRead :: Bool -> String -> String
@@ -1253,6 +1258,7 @@ rhsCode slots rhs = case rhs of
         ins ("b.ne " ++ lSlow)
         case e of
           ENarrow _ -> ins "add x11, x0, x9, lsl #2" >> ins "str w1, [x11, #16]"
+          EByte _ -> ins "add x11, x0, x9" >> ins "strb w1, [x11, #16]"
           _ -> ins "add x11, x0, x9, lsl #3" >> ins "str x1, [x11, #16]"
         ins "add x9, x9, #1"
         ins "str x9, [x0]"
@@ -1800,8 +1806,8 @@ emitRuntime used = do
     line "L_open_copy:"
     ins "cmp x11, x9"
     ins "b.hs L_open_copied"
-    ins "add x12, x1, x11, lsl #2" -- 4-byte elements
-    ins "ldr w12, [x12, #16]"
+    ins "add x12, x1, x11"
+    ins "ldrb w12, [x12, #16]"
     ins "strb w12, [sp, x11]"
     ins "add x11, x11, #1"
     ins "b L_open_copy"
@@ -1972,12 +1978,12 @@ emitRuntime used = do
       ins "stur x12, [x29, #-48]"
       ins "ldr x10, [x29, #-16]"
       ins "add x10, x10, #16"
-      ins "add x10, x10, x9, lsl #2" -- 4-byte elements
+      ins "add x10, x10, x9"
       ins "mov x14, #0"
       line "L_send_copy:"
       ins "cmp x14, x12"
       ins "b.hs L_send_copied"
-      ins "ldr w15, [x10, x14, lsl #2]"
+      ins "ldrb w15, [x10, x14]"
       ins "strb w15, [sp, x14]"
       ins "add x14, x14, #1"
       ins "b L_send_copy"
@@ -2025,7 +2031,7 @@ emitRuntime used = do
       ins "cmp x0, #0"
       ins "csel x0, x0, xzr, gt"
       ins "str x0, [x29, #-16]"
-      ins "mov x1, #0" -- 4-byte elements
+      ins "mov x1, #3" -- bytes
       ins "bl _keel_array_alloc"
       ins "ldr x9, [x29, #-16]"
       ins "str x9, [x0]"
@@ -2034,8 +2040,8 @@ emitRuntime used = do
       ins "cmp x10, x9"
       ins "b.hs L_net_ret"
       ins "ldrb w11, [sp, x10]"
-      ins "add x12, x0, x10, lsl #2"
-      ins "str w11, [x12, #16]"
+      ins "add x12, x0, x10"
+      ins "strb w11, [x12, #16]"
       ins "add x10, x10, #1"
       ins "b L_recv_copy"
       line "L_net_close:"
@@ -2128,8 +2134,8 @@ emitRuntime used = do
       ins "ldr x12, [x10]"
       ins "cmp x11, x12"
       ins "b.hs L_write_done"
-      ins "add x13, x10, x11, lsl #2" -- 4-byte elements
-      ins "ldr w0, [x13, #16]"
+      ins "add x13, x10, x11"
+      ins "ldrb w0, [x13, #16]"
       ins "ldr x1, [x29, #-8]"
       ins "bl _fputc"
       ins "cmn w0, #1" -- EOF: it failed

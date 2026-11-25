@@ -893,9 +893,11 @@ rhsCode slots rhs = case rhs of
 element :: Elem -> G ()
 element e = do
   w <- wordSize
-  ins ("slli t1, t1, " ++ (case e of ENarrow _ -> "2"; EPtr | w == 4 -> "2"; _ -> "3"))
+  case e of
+    EByte _ -> pure ()
+    _ -> ins ("slli t1, t1, " ++ (case e of ENarrow _ -> "2"; EPtr | w == 4 -> "2"; _ -> "3"))
   ins "add t0, t0, t1"
-  ins ((case e of ENarrow True -> "lw"; ENarrow False -> "lwu"; _ -> "ld") ++ " a0, " ++ show (2 * w) ++ "(t0)")
+  ins ((case e of ENarrow True -> "lw"; ENarrow False -> "lwu"; EByte True -> "lb"; EByte False -> "lbu"; _ -> "ld") ++ " a0, " ++ show (2 * w) ++ "(t0)")
   when (w == 4 && e == EWord) $ ins "lw a1, 12(t0)"
 
 -- | Checked division (t0 / t1 into a0), as in "Keel.AArch64": RISC-V doesn't trap on a zero
@@ -1531,7 +1533,7 @@ emitRuntime = do
   ins "j .L_machine_ret"
   line ".L_net_recv:"
   ins "li a0, 0"
-  ins "li a1, 0"
+  ins "li a1, 3" -- bytes
   ins "call _keel_array_alloc"
   ins "j .L_machine_ret"
   line ".L_net_zero:"

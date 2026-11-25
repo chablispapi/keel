@@ -36,14 +36,15 @@ data Atom
   deriving (Eq, Ord, Show)
 
 -- | How an array holds its elements: 4 bytes each (an integer of at most 32 bits, or a Bool;
--- whether signed), a word each, or a pointer word each.
-data Elem = ENarrow Bool | EWord | EPtr
+-- whether signed), a word each, a pointer word each, or a byte each (u8 and i8; whether signed).
+data Elem = ENarrow Bool | EWord | EPtr | EByte Bool
   deriving (Eq, Show)
 
 elemOf :: Ty -> Elem
-elemOf t = case narrowTy t of
-  Just sgn -> ENarrow sgn
-  Nothing -> if isPtr t then EPtr else EWord
+elemOf t = case (t, narrowTy t) of
+  (TInt it, _) | bits it == 8 -> EByte (signed it)
+  (_, Just sgn) -> ENarrow sgn
+  _ -> if isPtr t then EPtr else EWord
 
 -- | The runtime's number for it: an array's layout is 'arrayLayout' plus this.
 elemKind :: Elem -> Integer
@@ -51,6 +52,7 @@ elemKind e = case e of
   ENarrow _ -> 0
   EWord -> 1
   EPtr -> 2
+  EByte _ -> 3
 
 -- | Narrow values (an integer of at most 32 bits, or a Bool) fit in 4 bytes: whether signed.
 narrowTy :: Ty -> Maybe Bool
@@ -247,7 +249,7 @@ constBlock lid h ws = do
 -- | Arrays' layouts: this one plus 'elemKind'. From 'fieldLayouts' on, layouts whose header
 -- holds a field.
 arrayLayout, fieldLayouts :: Integer
-arrayLayout = 509
+arrayLayout = 508
 fieldLayouts = 512
 
 -- | Where a constructor's fields go: the first narrow one (an integer of at most 32 bits, or a

@@ -1,0 +1,26 @@
+-- Arrays of u8 and i8 hold a byte per element natively: built, grown past a word and past the
+-- recycled block sizes, updated in place and through a copy, read back with their sign, and
+-- printed.
+import std.array
+
+def fill : Array u8 -> i64 ->{Diverge, Panic} Array u8 =
+  \xs n. if n == 0 then xs else fill (array.push xs ((n * 7) as u8)) (n - 1)
+
+def sum : Array u8 -> i64 -> i64 ->{Diverge, Panic} i64 =
+  \xs i acc. if i == array.length xs then acc else sum xs (i + 1) (acc + (array.get xs i as i64))
+
+def sumI : Array i8 -> i64 -> i64 ->{Diverge, Panic} i64 =
+  \xs i acc. if i == array.length xs then acc else sumI xs (i + 1) (acc + (array.get xs i as i64))
+
+main =
+  let big = fill array.empty 300 in
+  out(sum big 0 0);
+  out(array.length big);
+  let small = array.make 5 (250 as u8) in
+  let small = array.set small 4 (255 as u8) in
+  let shared = small in
+  let other = array.set (array.pop shared) 0 1 in
+  out(sum small 0 0 + sum other 0 0);
+  let signed = array.fromList (Cons((-128) as i8, box Cons(127 as i8, box Cons((-1) as i8, box Nil)))) in
+  out(sumI signed 0 0);
+  (small, (other, signed))
