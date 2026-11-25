@@ -20,6 +20,7 @@ arrays a = do
   arraySet a
   arrayPush a
   arrayPop a
+  bytesCompare a
 
 -- | _keel_array_alloc: A 0 = capacity, A 1 = kind → A 0 = an empty array.
 arrayAlloc :: Monad m => Asm m -> m ()
@@ -384,6 +385,71 @@ arrayPop a = do
   where
     takeLast = local a "apop_take"
     done = local a "apop_ret"
+
+-- | _keel_bytes_compare: A 0, A 1 = two Array u8 (borrowed) → A 0 = -1, 0 or 1, in byte
+-- order. A word at a time while both have one; at the first word that differs, the lowest set
+-- bit of their xor is in the first byte that differs (the targets are little-endian).
+bytesCompare :: Monad m => Asm m -> m ()
+bytesCompare a = do
+  fn a "_keel_bytes_compare"
+  load a Word (T 0) (A 0) 0
+  load a Word (T 1) (A 1) 0
+  mov a (T 2) (R (T 0)) -- the shorter length
+  branch a Ltu (T 0) (R (T 1)) shorter
+  mov a (T 2) (R (T 1))
+  label a shorter
+  mov a (T 3) (I 0) -- the byte index
+  mov a (A 2) (I (toInteger (wordBytes a)))
+  label a wordLoop
+  op a Sub (T 4) (T 2) (R (T 3))
+  branch a Ltu (T 4) (R (A 2)) byteLoop
+  op a Add (T 4) (A 0) (R (T 3))
+  load a Word (T 4) (T 4) elems
+  op a Add (T 5) (A 1) (R (T 3))
+  load a Word (T 5) (T 5) elems
+  branch a Ne (T 4) (R (T 5)) differ
+  op a Add (T 3) (T 3) (I (toInteger (wordBytes a)))
+  jump a wordLoop
+  label a differ
+  op a Xor (T 4) (T 4) (R (T 5))
+  lowBit a (T 5) (T 4) (A 2)
+  op a Shr (T 5) (T 5) (I 3)
+  op a Add (T 3) (T 3) (R (T 5)) -- the first byte that differs
+  label a byteLoop
+  branch a Eq (T 3) (R (T 2)) lengths
+  op a Add (T 4) (A 0) (R (T 3))
+  load a Byte (T 4) (T 4) elems
+  op a Add (T 5) (A 1) (R (T 3))
+  load a Byte (T 5) (T 5) elems
+  branch a Ne (T 4) (R (T 5)) found
+  op a Add (T 3) (T 3) (I 1)
+  jump a byteLoop
+  label a found
+  branch a Ltu (T 4) (R (T 5)) less
+  mov a (A 0) (I 1)
+  ret a
+  label a less
+  mov a (A 0) (I (-1))
+  ret a
+  -- One is a prefix of the other: the shorter comes first.
+  label a lengths
+  branch a Ltu (T 0) (R (T 1)) less
+  branch a Ne (T 0) (R (T 1)) greater
+  mov a (A 0) (I 0)
+  ret a
+  label a greater
+  mov a (A 0) (I 1)
+  ret a
+  where
+    elems = 2 * wordBytes a
+    shorter = local a "bcmp_shorter"
+    wordLoop = local a "bcmp_words"
+    differ = local a "bcmp_differ"
+    byteLoop = local a "bcmp_bytes"
+    found = local a "bcmp_found"
+    less = local a "bcmp_less"
+    lengths = local a "bcmp_lengths"
+    greater = local a "bcmp_greater"
 
 -- | The kind of the array in @b@ into @d@.
 kindOf :: Monad m => Asm m -> Reg -> Reg -> m ()

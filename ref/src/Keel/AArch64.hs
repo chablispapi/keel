@@ -1245,6 +1245,7 @@ rhsCode slots rhs = case rhs of
       AEmpty -> ins "mov x0, #0" >> ins ("mov x1, #" ++ kind) >> ins "bl _keel_array_alloc"
       ANew -> ins ("mov x2, #" ++ kind) >> ins "bl _keel_array_new"
       ASet -> ins "bl _keel_array_set"
+      ACompare -> ins "bl _keel_bytes_compare"
       -- A unique array with room: store and count, without calling the runtime.
       APush -> do
         lSlow <- newLabel

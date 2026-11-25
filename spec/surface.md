@@ -211,6 +211,7 @@ other: `import std.map`, then `map.insert`.
 |---|---|
 | `std.map` | `Map k v`: ordered maps (AVL trees). `Tip` is the empty map; `insert`, `lookup`, `member`, `delete` take a comparison (`compareInt`, `string.compare`); `size`, `height`, `toList` (in key order) |
 | `std.array` | `Array a`: growable arrays with constant-time indexing. `empty`, `make n x`, `length`, `get`, `set`, `push`, `pop`, `fromList`, `toList`, `foldl` |
+| `std.bytes` | for `Array u8` (a byte per element): `fromList`, `toList`, `length`, `compare` and `equal` (a word at a time natively), `append`, `slice`, `hash` (FNV-1a) |
 | `std.file` | `read path`: a file's bytes as `Option (List u8)` (`None` if it can't be opened); `write path bytes` and `appendTo path bytes` (`false` if it can't be written); `open`, `getByte`, `create`, `openAppend`, `put`, `close` to stream (effect `Files`) |
 | `std.loop` | an event loop: `run init step` drives a pure `step : s -> Event -> (s, List Command)`. Events: `Start`, `Listening`, `Accepted`, `Connected`, `Failed`, `Received`, `Closed`, `Timer`; commands: `Listen`, `Connect`, `Send`, `Close`, `After`, `Stop`; `ipv4 127 0 0 1` (effect `Net`; `examples/echo.kl`, `examples/timers.kl`) |
 | `std.string` | for `List u8`: `compare`, `equal`, `fromInt`, `fromFloat`, `parseInt` (`Option i64`), `split`, `lines`, `join`, `isDigit`, `isSpace`, `isAlpha` |
@@ -246,7 +247,8 @@ RISC-V runs `f64` on RV64 with the D extension; RV32 and the Pico 2 reject it fo
 hood an array nothing else references is updated in place, so a loop that threads one array
 through `set` and `push` runs as fast as mutation (spec/memory.md). The built-in operations are
 `arrayEmpty`, `arrayNew`, `arrayLength`, `arrayGet`, `arraySet`, `arrayPush` and `arrayPop`,
-always applied to all their arguments; `std.array` has them as functions. An index out of range
+always applied to all their arguments; `std.array` has them as functions. `arrayCompare a b`
+compares two `Array u8` in byte order, giving -1, 0 or 1 (`std.bytes.compare` wraps it). An index out of range
 panics.
 
 **Arenas:** `arena (\u. e)` is `e`, but everything `e` allocates is freed at once when it returns

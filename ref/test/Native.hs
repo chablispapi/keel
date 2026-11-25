@@ -222,6 +222,8 @@ exampleFiles =
   , ("examples/timers.kl", (Just "(123, 21)", ""))
   , ("examples/bulk.kl", (Just "(1048576, true)", ""))
   , ("test/std/map.kl", (Just "4976", "100\n8\n2\n99\n8\n"))
+  , ("test/std/bytes.kl", (Just "([104, 101, 108, 108, 111], 1)", "-91\n-1\n1\n0\n0\n12\n7246644365750423465\nworld\nhello, world\n"))
+  , ("test/std/bytes-compare.kl", (Just "(0, 171)", ""))
   , ("test/memory/borrow-params.kl", (Just "3034000003", ""))
   , ("test/memory/drop-transfer.kl", (Just "1390", "695\n695\n"))
   , ("test/memory/reuse-branches.kl", (Just "89829149613", ""))

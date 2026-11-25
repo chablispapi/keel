@@ -861,6 +861,7 @@ rhsCode slots rhs = case rhs of
       AEmpty -> li "a0" 0 >> li "a1" (elemKind e) >> ins "call _keel_array_alloc"
       ANew -> li "a2" (elemKind e) >> ins "call _keel_array_new"
       ASet -> ins "call _keel_array_set"
+      ACompare -> ins "call _keel_bytes_compare" >> when (w == 4) (ins "srai a1, a0, 31") -- an i64: its high half
       APush -> ins "call _keel_array_push"
       _ -> ins "call _keel_array_pop"
   where

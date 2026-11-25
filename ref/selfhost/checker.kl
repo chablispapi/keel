@@ -745,7 +745,7 @@ data C = C(Term, List (List u8), St)
 
 -- Names keelc treats specially that this checker doesn't handle yet.
 def special : Unit -> List (List u8) = \u.
-  string.split ' ' "arrayEmpty arrayNew arrayLength arrayGet arraySet arrayPush arrayPop arena floatSqrt floatToBits floatFromBits floatExp floatLog floatSin floatCos floatPow floatFloor"
+  string.split ' ' "arrayEmpty arrayNew arrayLength arrayGet arraySet arrayPush arrayPop arrayCompare arena floatSqrt floatToBits floatFromBits floatExp floatLog floatSin floatCos floatPow floatFloor"
 
 def check : St -> Env -> Term -> Ty ->{Diverge, Panic} C =
   \st env tm ex. case tm of
@@ -1098,6 +1098,7 @@ def arrayOpType : List u8 -> Ty -> Option (List Ty, (Ty, List (List u8))) =
     else if eq x "arraySet" then Some((Cons(arr, box (Cons(i, box (ty1 a)))), (arr, one "Panic")))
     else if eq x "arrayPush" then Some((Cons(arr, box (ty1 a)), (arr, Nil)))
     else if eq x "arrayPop" then Some((ty1 arr, (arr, one "Panic")))
+    else if eq x "arrayCompare" then (let bs = TData("Array", box (ty1 (TInt("u8")))) in Some((Cons(bs, box (ty1 bs)), (i, Nil))))
     else None
 
 def isSome : forall (a : Free). Option a -> Bool = \o. case o of { Some(x) -> true | None -> false }

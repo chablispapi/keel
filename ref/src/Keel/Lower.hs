@@ -1085,7 +1085,7 @@ consumedIn sigs rhs = case rhs of
   RPerform _ a -> atomVars a
   RPerform2 _ _ a b -> atomVars a ++ atomVars b
   RCell k v -> atomVars k ++ maybe [] atomVars v
-  RArray op _ as -> concatMap atomVars (if op `elem` [ALength, AGet] then drop 1 as else as)
+  RArray op _ as -> concatMap atomVars (if op == ACompare then [] else if op `elem` [ALength, AGet] then drop 1 as else as)
   _ -> []
 
 -- | Variables a right-hand side only reads.
@@ -1093,6 +1093,7 @@ borrowedIn :: Sigs -> Rhs -> [String]
 borrowedIn _ (RField a _) = atomVars a
 borrowedIn _ (RRel a _) = atomVars a
 borrowedIn _ (RHeader a _) = atomVars a
+borrowedIn _ (RArray ACompare _ as) = concatMap atomVars as
 borrowedIn _ (RArray op _ (a : _)) | op `elem` [ALength, AGet] = atomVars a
 borrowedIn sigs (RCallKnown i as) = concat [atomVars a | (a, True) <- zip as (M.findWithDefault [] i sigs)]
 borrowedIn _ _ = []

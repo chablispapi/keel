@@ -379,6 +379,8 @@ array op args = case (op, args) of
   (APop, [VArray xs]) -> case Seq.viewr xs of
     rest Seq.:> _ -> pure (VArray rest)
     Seq.EmptyR -> outOfBounds
+  (ACompare, [VArray xs, VArray ys]) ->
+    pure (VInt i64 (case compare [n | VInt _ n <- toList xs] [n | VInt _ n <- toList ys] of LT -> -1; EQ -> 0; GT -> 1))
   _ -> stuck "array operation on a non-array"
   where
     outOfBounds = throwE "array index out of bounds"

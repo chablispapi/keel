@@ -209,7 +209,7 @@ def machine : List u8 -> Value -> World ->{Diverge, Panic, IO, Input} Out =
 -- Builtins: array operations, float functions and arena, applied to all their arguments ----
 
 def builtinNames : Unit ->{Diverge} List (List u8) =
-  \u. string.split ' ' "arrayNew arrayLength arrayGet arraySet arrayPush arrayPop arena floatSqrt floatToBits floatFromBits floatExp floatLog floatSin floatCos floatPow floatFloor"
+  \u. string.split ' ' "arrayNew arrayLength arrayGet arraySet arrayPush arrayPop arrayCompare arena floatSqrt floatToBits floatFromBits floatExp floatLog floatSin floatCos floatPow floatFloor"
 
 -- An application whose head names a builtin (not shadowed): the name and the arguments.
 def builtinHead : G -> List (List u8, Value) -> Term -> List Term ->{Diverge} Option (List u8, List Term) =
@@ -267,8 +267,21 @@ def builtin2 : List u8 -> Value -> Value -> World ->{Diverge, Panic} Out =
         if string.equal name "arrayGet" then (if i < 0 || i >= array.length (unbox xs) then outOfBounds cells else Val(array.get (unbox xs) i, cells))
         else if string.equal name "arrayPush" then Val(VArray(box (array.push (unbox xs) b)), cells)
         else Bad("stuck: array builtin", cells)
+    | (VArray(xs), VArray(ys)) ->
+        if string.equal name "arrayCompare" then Val(VInt(i64W (), compareFrom (unbox xs) (unbox ys) 0), cells)
+        else if string.equal name "arrayPush" then Val(VArray(box (array.push (unbox xs) b)), cells)
+        else Bad("stuck: array builtin", cells)
     | (VArray(xs), x) -> if string.equal name "arrayPush" then Val(VArray(box (array.push (unbox xs) x)), cells) else Bad("stuck: array builtin", cells)
     | _ -> Bad("stuck: builtin", cells) }
+
+-- arrayCompare: two arrays of integers in element order, -1, 0 or 1.
+def compareFrom : Array Value -> Array Value -> i64 ->{Diverge, Panic} i64 =
+  \xs ys i.
+    if i == array.length xs then (if i == array.length ys then 0 else -1)
+    else if i == array.length ys then 1
+    else case (array.get xs i, array.get ys i) of
+      { (VInt(w, x), VInt(w2, y)) -> if x < y then -1 else if y < x then 1 else compareFrom xs ys (i + 1)
+      | _ -> 0 }
 
 def builtin3 : List u8 -> Value -> Value -> Value -> World ->{Diverge, Panic} Out =
   \name a b c cells. case (a, (b, c)) of

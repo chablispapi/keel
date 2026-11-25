@@ -742,6 +742,7 @@ rhsCode slots rhs = case rhs of
       AEmpty -> ins "xor eax, eax" >> li "rdi" (elemKind e) >> ins "call _keel_array_alloc"
       ANew -> li "rsi" (elemKind e) >> ins "call _keel_array_new"
       ASet -> ins "call _keel_array_set"
+      ACompare -> ins "call _keel_bytes_compare"
       -- A unique array with room: store and count, without calling the runtime.
       APush -> do
         lSlow <- newLabel

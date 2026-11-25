@@ -704,7 +704,7 @@ infer env tm = case tm of
     , Nothing <- M.lookup x (eLocals env)
     , not (M.member x (sDefs sig))
     , Just op <- lookup x arrayOps -> do
-        elemTy <- freshTy
+        elemTy <- if op == ACompare then pure (TInt u8) else freshTy
         let (tys, r, eff) = arrayOpType op elemTy
         when (length args /= length tys) $
           failWith Mismatch (x ++ " takes " ++ show (length tys) ++ " arguments, given " ++ show (length args))

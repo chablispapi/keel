@@ -1,0 +1,45 @@
+-- Byte strings: Array u8, a byte per element, for text that is compared, hashed or kept around
+-- (names, keys, file contents). Cheaper than List u8, which takes a heap cell per byte.
+--
+--   import std.bytes
+--   map.insert bytes.compare (bytes.fromList "key") 1 m
+--
+-- fromList on a literal still builds the array when it runs (the literal itself is static).
+-- append updates its first argument in place when nothing else references it.
+
+def fromList : List u8 -> Array u8 = \l. pushAll arrayEmpty l
+
+private def pushAll : Array u8 -> List u8 -> Array u8 =
+  \xs l. case l of { Nil -> xs | Cons(x, rest) -> pushAll (arrayPush xs x) (unbox rest) }
+
+def toList : Array u8 ->{Diverge, Panic} List u8 = \xs. toListFrom (arrayLength xs) xs Nil
+
+private def toListFrom : i64 -> Array u8 -> List u8 ->{Diverge, Panic} List u8 =
+  \i xs acc. if i == 0 then acc else toListFrom (i - 1) xs (Cons(arrayGet xs (i - 1), box acc))
+
+def length : Array u8 -> i64 = \xs. arrayLength xs
+
+-- Byte order, which is code point order for UTF-8 (as string.compare). Natively a word at a time.
+def compare : Array u8 -> Array u8 -> Ordering =
+  \a b. let c = arrayCompare a b in if c < 0 then Less else if c == 0 then Equal else Greater
+
+def equal : Array u8 -> Array u8 -> Bool =
+  \a b. if arrayLength a == arrayLength b then arrayCompare a b == 0 else false
+
+-- a's bytes, then b's.
+def append : Array u8 -> Array u8 ->{Diverge, Panic} Array u8 = \a b. appendFrom a b 0
+
+private def appendFrom : Array u8 -> Array u8 -> i64 ->{Diverge, Panic} Array u8 =
+  \a b i. if i == arrayLength b then a else appendFrom (arrayPush a (arrayGet b i)) b (i + 1)
+
+-- The bytes from index from up to (not including) to.
+def slice : Array u8 -> i64 -> i64 ->{Diverge, Panic} Array u8 = \xs from to. sliceFrom xs from to arrayEmpty
+
+private def sliceFrom : Array u8 -> i64 -> i64 -> Array u8 ->{Diverge, Panic} Array u8 =
+  \xs i to acc. if i >= to then acc else sliceFrom xs (i + 1) to (arrayPush acc (arrayGet xs i))
+
+-- FNV-1a, 64 bits.
+def hash : Array u8 ->{Diverge, Panic} i64 = \xs. hashFrom xs 0 (-3750763034362895579)
+
+private def hashFrom : Array u8 -> i64 -> i64 ->{Diverge, Panic} i64 =
+  \xs i h. if i == arrayLength xs then h else hashFrom xs (i + 1) ((h lxor (arrayGet xs i as i64)) *% 1099511628211)

@@ -110,6 +110,7 @@ kArrayOp op = case op of
   APush -> 5
   APop -> 6
   AArena -> 7
+  ACompare -> 8
 
 kElem :: Elem -> (Int, Bool)
 kElem e = case e of
