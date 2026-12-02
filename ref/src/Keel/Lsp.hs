@@ -149,7 +149,7 @@ diagnose :: M.Map FilePath String -> FilePath -> IO [Diag]
 diagnose overlay file = do
   entry <- entryFor file
   r <- E.try $ do
-    loaded <- loadModulesWith readSource entry
+    loaded <- loadModulesWith (readEntry overlay entry) entry
     let ds = case loaded of
           Left e -> [fromString entry e]
           Right (prog, _) -> case inferProgram prog >>= typecheck of
@@ -162,12 +162,20 @@ diagnose overlay file = do
   pure $ case r of
     Right ds -> ds
     Left (e :: SomeException) -> [Diag entry 1 1 ("internal compiler error: " ++ show e)]
-  where
-    readSource p = case M.lookup (normalise p) overlay of
-      Just s -> pure (Just s)
-      Nothing -> do
-        exists <- doesFileExist p
-        if exists then Just <$> readFile p else pure Nothing
+
+-- | 'readWith' for loading from an entry file. A file outside a project is its own entry, but
+-- it may be a library module, with no main: it gets @main = 0@ after its last line, so it
+-- checks (and hovers) like a program without moving any position.
+readEntry :: M.Map FilePath String -> FilePath -> FilePath -> IO (Maybe String)
+readEntry overlay entry p = do
+  s <- readWith overlay p
+  pure $ case s of
+    Just src
+      | normalise p == normalise entry
+      , Right m <- parseModule p src
+      , Nothing <- modMain m ->
+          Just (src ++ "\nmain = 0\n")
+    _ -> s
 
 -- | Loader errors are strings; most start with @file:line:col: @.
 fromString :: FilePath -> String -> Diag
@@ -213,7 +221,7 @@ hover overlay file line col = do
     Nothing -> pure Nothing
     Just (_, w) -> do
       entry <- entryFor file
-      loaded <- E.try @SomeException (loadModulesWith (readWith overlay) entry)
+      loaded <- E.try @SomeException (loadModulesWith (readEntry overlay entry) entry)
       pure $ case loaded of
         Right (Right (p, _)) | Program decls _ <- implicitAlloc p -> describe w (decls ++ map (uncurry Effect) builtinEffects)
         _ -> Nothing

@@ -338,8 +338,15 @@ Syntax highlighting is a tree-sitter grammar in `editors/tree-sitter-keel/` (`gr
 cd editors/tree-sitter-keel
 tree-sitter generate              # after editing grammar.js
 tree-sitter build -o ~/.config/helix/runtime/grammars/keel.so .
+ln -sf keel.so ~/.config/helix/runtime/grammars/keel.dylib   # newer Helix builds look for .dylib on macOS
 ln -sfn "$PWD/queries" ~/.config/helix/runtime/queries/keel
 ```
+
+The queries are linked but the grammar is copied. With the repository's hooks enabled
+(`git config core.hooksPath .githooks`), a commit or pull that changes `src/` rebuilds it
+(logged in `.git/keelc-install.log`). A grammar left behind makes Helix show no highlighting at
+all, and its log (`hx --health` gives the path) says
+`Failed to compile highlights for 'keel': invalid node type …`.
 
 Not yet: types of local variables on hover, completion.
 

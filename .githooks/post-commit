@@ -1,7 +1,8 @@
 #!/usr/bin/env fish
 # Reinstall keelc in the background when a commit changes the compiler or the std library it
 # ships, so the keelc on PATH (and the language server editors and Claude Code run) stays
-# current. Enable once per clone: git config core.hooksPath .githooks
+# current, and rebuild Helix's Keel grammar when its parser changes. Enable once per clone:
+# git config core.hooksPath .githooks
 #
 # A build already running picks the new commit up when it finishes (the pending file), so
 # commits in a row cost one or two installs. Log: .git/keelc-install.log
@@ -16,6 +17,20 @@ if set -q argv[1]
 else
     set changed (git diff-tree --root --no-commit-id --name-only -r HEAD)
 end
+# Rebuild Helix's Keel grammar too (spec/surface.md): its queries are linked, not copied, so a
+# grammar left behind makes Helix reject them all and highlight nothing. Under a second.
+set ts $root/editors/tree-sitter-keel/src
+if string match -qr '^editors/tree-sitter-keel/src/' -- $changed; and test -d ~/.config/helix
+    set grammars ~/.config/helix/runtime/grammars
+    mkdir -p $grammars
+    if cc -shared -fPIC -O2 -I $ts $ts/parser.c -o $grammars/keel.so >>$gitdir/keelc-install.log 2>&1
+        ln -sf keel.so $grammars/keel.dylib
+        echo "== "(date "+%F %T")" rebuilt $grammars/keel.so" >>$gitdir/keelc-install.log
+    else
+        echo "== "(date "+%F %T")" grammar build FAILED" >>$gitdir/keelc-install.log
+    end
+end
+
 if not string match -qr '^ref/(src|app|std)/|^ref/[^/]*\.cabal$' -- $changed
     exit 0
 end

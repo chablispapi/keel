@@ -324,6 +324,8 @@ lspChecks = do
   parseErr <- diagnose (edit "def double" "def double double") util
   h <- hover M.empty "examples/project/src/main.kl" 8 60
   hc <- hover M.empty "test/syntax/nested.kl" 5 17
+  lib <- diagnose M.empty "selfhost/ints.kl"
+  hl <- hover M.empty "selfhost/ints.kl" 14 5
   let dir = "examples/project/src/"
   defs <- sequence [definition M.empty (dir ++ f) l c | (f, l, c) <- [("main.kl", 8, 32), ("main.kl", 8, 67), ("util.kl", 4, 40), ("main.kl", 6, 3)]]
   let json = "{\"a\":[1,-2.5,true,null,\"x\\n\\u00e9\"],\"b\":{}}"
@@ -336,6 +338,8 @@ lspChecks = do
         , (defs == map Just [(dir ++ "drivers/led.kl", 1, 5), (dir ++ "util.kl", 4, 5), (dir ++ "util.kl", 2, 13), (dir ++ "drivers/led.kl", 1, 1)], "definition", show defs)
         , (h == Just "printInt : i64 →{Diverge, IO, Panic} Unit", "hover", show h)
         , (hc == Just "Node(Box T, i64, Box T) : T", "hover on a constructor", show hc)
+        , (null lib, "a module without main, checked on its own", show lib)
+        , (hl == Just "widthOf : List[u8] → W", "hover in a module without main", show hl)
         , (fmap renderJson (parseJson json) == Just "{\"a\":[1,-2.5,true,null,\"x\\n\233\"],\"b\":{}}", "json", show (parseJson json))
         ]
     , not ok
