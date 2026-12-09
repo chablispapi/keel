@@ -1,0 +1,7 @@
+-- Indexing a [u8; 4] cell with a range type that reaches 4 still requires Panic.
+type BadIdx = usize in 0 .. 4
+cell buf : [u8; 4]
+
+def bad : BadIdx ->{Shared, !Alloc} u8 = \i. getAt(buf, i)
+
+main = bad 0

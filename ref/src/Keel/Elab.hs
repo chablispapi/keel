@@ -39,6 +39,7 @@ checkRefs (Program decls main) = do
     Effect _ ops -> forM_ ops $ \(_, a, r) -> tyOk a >> tyOk r
     Def _ t e -> tyOk t >> places M.empty e
     Bitdata {} -> pure () -- removed by inference
+    RangeType {} -> pure () -- removed by inference
     Cell {} -> pure ()
     Queue {} -> pure () -- removed by inference
   places M.empty main
@@ -127,6 +128,7 @@ elaborate (Program decls main) = evalState (Program <$> mapM decl decls <*> top 
       Effect l ops -> pure (Effect l [(op, elabTy a, elabTy r) | (op, a, r) <- ops])
       Def f t e -> Def f (elabTy t) <$> top e
       Bitdata {} -> pure d
+      RangeType {} -> pure d
       Cell {} -> pure d
       Queue {} -> pure d
     top e = expr M.empty e (\_ v -> pure v)

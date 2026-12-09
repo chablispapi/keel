@@ -1,0 +1,6 @@
+-- Range arithmetic that can overflow its base type adds Panic.
+type Altitude = u16 in 0 .. 50000
+
+def bad : Altitude -> Altitude ->{!Alloc} u16 = \a b. a + b
+
+main = bad 1 2

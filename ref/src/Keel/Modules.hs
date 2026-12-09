@@ -175,6 +175,7 @@ resolveModule scope self path (Module imports decls main _) = do
       Effect l ops -> Effect (r l) <$> mapM (\(o, a, b) -> (r o,,) <$> ty top a <*> ty top b) ops
       Def f t e -> let p = listToMaybe [q | At q _ <- universe e] in Def (r f) <$> ty p t <*> term p S.empty e
       Bitdata n it fs -> Right (Bitdata (r n) it fs)
+      RangeType n it lo hi -> Right (RangeType (r n) it lo hi)
       Cell n it len v -> Right (Cell (r n) it len v)
       Queue n dn len -> (\dn' -> Queue (r n) dn' len) <$> name top dn
       where
@@ -211,6 +212,7 @@ resolveModule scope self path (Module imports decls main _) = do
       TyApp f ts es -> TyApp <$> name pos f <*> mapM (ty pos) ts <*> mapM (effs pos) es
       Cocase dn ts bs -> Cocase <$> name pos dn <*> mapM (ty pos) ts <*> mapM (\(o, b) -> (o,) <$> go bound b) bs
       BitsLit b fs -> BitsLit <$> name pos b <*> mapM (\(f, e) -> (f,) <$> go bound e) fs
+      ConvertRange rn e -> ConvertRange <$> name pos rn <*> go bound e
       Perform op e -> Perform <$> plain pos op <*> go bound e
       _ -> descendM (go bound) tm
       where

@@ -219,10 +219,15 @@ def placeErr : List u8 -> i64 -> i64 -> Option (List u8) ->{Diverge, Panic} Opti
     | None -> None }
 
 -- Pass 1's errors are sticky: only one raised inside the term (none before it) is placed.
+-- Pending range-overflow diagnostics get placed on the innermost EAt the same way.
 def placeSt : Option (List u8) -> List u8 -> i64 -> i64 -> St ->{Diverge, Panic} St =
-  \before f l c st. case before of
-    { Some(m) -> st
-    | None -> case st of { St(n, ts, es, used, lits, e, bn) -> St(n, ts, es, used, lits, placeErr f l c e, bn) } }
+  \before f l c st.
+    let st1 = case st of
+      { St(n, ts, es, used, lits, e, sf) -> case sf of
+          { Surf(bn, rn, iv, ov) -> St(n, ts, es, used, lits, e, Surf(bn, rn, iv, placeErr f l c ov)) } } in
+    case before of
+      { Some(m) -> st1
+      | None -> case st1 of { St(n, ts, es, used, lits, e, sf) -> St(n, ts, es, used, lits, placeErr f l c e, sf) } }
 
 def startsWith : List u8 -> List u8 -> Bool =
   \p s. case p of
@@ -524,9 +529,18 @@ def reachFrom : Sig -> List (List u8) -> List (List u8) ->{Diverge} List (List u
 
 -- Pass 1: inference (Keel.Infer) ----------------------------------------------------------
 
+-- Closed integer interval [lo, hi] for range-type checking (fromRange marks range-derived values).
+data Iv = Iv(i64, i64, Bool)
+
+-- RangeInfo(base int type, loNeg, loAbs, hiNeg, hiAbs).
+data RangeInfo = RangeInfo(List u8, Bool, u64, Bool, u64)
+
+-- Surf(bitdata map, range map, interval of the expression just inferred/checked, first range-Panic cause).
+data Surf = Surf(map.Map (List u8) (List u8, List Field), map.Map (List u8) RangeInfo, Option Iv, Option (List u8))
+
 -- St(next variable number, solved type variables, effect variables ↦ labels so far, names
--- taken in this definition, the variables of width-inferred literals, the first error, bn).
-data St = St(i64, map.Map (List u8) Ty, map.Map (List u8) (List (List u8)), map.Map (List u8) Bool, List (List u8), Option (List u8), map.Map (List u8) (List u8, List Field))
+-- taken in this definition, the variables of width-inferred literals, the first error, surf).
+data St = St(i64, map.Map (List u8) Ty, map.Map (List u8) (List (List u8)), map.Map (List u8) Bool, List (List u8), Option (List u8), Surf)
 
 def stErr : St -> Option (List u8) = \st. case st of { St(n, ts, es, used, lits, e, bn) -> e }
 
@@ -586,7 +600,7 @@ def effLE : St -> List (List u8) -> List (List u8) ->{Diverge} St =
       { Cons(v, rest) -> if isNil extra then st else (case st of
           { St(n, ts, es, used, lits, e, bn) ->
               St(n, ts, put v (sUnion extra (case get v es of { Some(ls) -> ls | None -> Nil })) es, used, lits, e, bn) })
-      | Nil -> st }
+      | Nil -> if elem "Panic" extra then withErr st (stOv st) else st }
 
 def filterL : forall (a : Free) 'e. (a ->{'e} Bool) -> List a ->{'e} List a =
   \f xs. case xs of { Nil -> Nil | Cons(x, rest) -> if f x then Cons(x, box (filterL f (unbox rest))) else filterL f (unbox rest) }
@@ -614,7 +628,7 @@ def bindMeta : St -> List u8 -> Ty ->{Diverge, Panic} St =
       let st = case st of { St(k, ts, es, used, lits, e, bn) ->
         if elem n lits then (case t2 of
           { TVar(m) -> if isMeta m then St(k, ts, es, used, Cons(m, box lits), e, bn) else failSt (St(k, ts, es, used, lits, e, bn)) "Mismatch" (append "expected " (append (showTy t2) ", got an integer"))
-          | _ -> if isIntTy t2 then St(k, ts, es, used, lits, e, bn) else failSt (St(k, ts, es, used, lits, e, bn)) "Mismatch" (append "expected " (append (showTy t2) ", got an integer")) })
+          | _ -> if isIntOrRange (stRanges (St(k, ts, es, used, lits, e, bn))) t2 then St(k, ts, es, used, lits, e, bn) else failSt (St(k, ts, es, used, lits, e, bn)) "Mismatch" (append "expected " (append (showTy t2) ", got an integer")) })
         else St(k, ts, es, used, lits, e, bn) } in
       case st of { St(k, ts, es, used, lits, e, bn) -> St(k, put n t2 ts, es, used, lits, e, bn) }
 
@@ -682,18 +696,29 @@ def freshTys : St -> List (List u8) ->{Diverge, Panic} (List Ty, St) =
     | Cons(p, rest) -> let (t, st) = freshTy st in let (ts, st) = freshTys st (unbox rest) in (Cons(t, box ts), st) }
 
 -- Xs(bitdata ↦ (underlying integer, fields), cell ↦ (element type, (array?, (length, first slot))),
--- queue ↦ (capacity, (message type, constructors with their field integer types))).
+-- Xs(bitdata, cells, queues, range types, local intervals).
 data Xs = Xs(
   map.Map (List u8) (List u8, List Field),
   map.Map (List u8) (List u8, (Bool, (u64, u64))),
-  map.Map (List u8) (u64, (List u8, List (List u8, List (List u8)))))
+  map.Map (List u8) (u64, (List u8, List (List u8, List (List u8)))),
+  map.Map (List u8) RangeInfo,
+  map.Map (List u8) Iv)
 
 -- Env(signature, source name ↦ (core name, type), recursive group of this definition, Xs).
 data Env = Env(Sig, map.Map (List u8) (List u8, Ty), List (List u8), Xs)
 
-def envBits : Env -> map.Map (List u8) (List u8, List Field) = \env. case env of { Env(s, ls, rec, xs) -> case xs of { Xs(b, c, q) -> b } }
-def envCells : Env -> map.Map (List u8) (List u8, (Bool, (u64, u64))) = \env. case env of { Env(s, ls, rec, xs) -> case xs of { Xs(b, c, q) -> c } }
-def envQueues : Env -> map.Map (List u8) (u64, (List u8, List (List u8, List (List u8)))) = \env. case env of { Env(s, ls, rec, xs) -> case xs of { Xs(b, c, q) -> q } }
+def envBits : Env -> map.Map (List u8) (List u8, List Field) = \env. case env of { Env(s, ls, rec, xs) -> case xs of { Xs(b, c, q, r, ivs) -> b } }
+def envCells : Env -> map.Map (List u8) (List u8, (Bool, (u64, u64))) = \env. case env of { Env(s, ls, rec, xs) -> case xs of { Xs(b, c, q, r, ivs) -> c } }
+def envQueues : Env -> map.Map (List u8) (u64, (List u8, List (List u8, List (List u8)))) = \env. case env of { Env(s, ls, rec, xs) -> case xs of { Xs(b, c, q, r, ivs) -> q } }
+def envRanges : Env -> map.Map (List u8) RangeInfo = \env. case env of { Env(s, ls, rec, xs) -> case xs of { Xs(b, c, q, r, ivs) -> r } }
+def envIv : Env -> List u8 ->{Diverge} Option Iv = \env x. case env of { Env(s, ls, rec, xs) -> case xs of { Xs(b, c, q, r, ivs) -> get x ivs } }
+
+def withEnvIv : Env -> List u8 -> Option Iv ->{Diverge} Env =
+  \env x miv. case env of
+    { Env(s, ls, rec, xs) -> case xs of
+        { Xs(b, c, q, r, ivs) ->
+            let ivs2 = case miv of { Some(iv) -> put x iv ivs | None -> map.delete string.compare x ivs } in
+            Env(s, ls, rec, Xs(b, c, q, r, ivs2)) } }
 
 def envSig : Env -> Sig = \env. case env of { Env(s, ls, rec, xs) -> s }
 def envLocal : Env -> List u8 ->{Diverge} Option (List u8, Ty) = \env x. case env of { Env(s, ls, rec, xs) -> get x ls }
@@ -704,10 +729,14 @@ def one : List u8 -> List (List u8) = \l. Cons(l, box Nil)
 
 -- Bring a binder into scope under a name not yet taken in this definition: x, x~1, x~2, ….
 def binder : St -> Env -> List u8 -> Ty ->{Diverge, Panic} (List u8, (Env, St)) =
-  \st env x t. case st of
+  \st env x t. binderIv st env x t (tyIv (envRanges env) (zonk st t))
+
+def binderIv : St -> Env -> List u8 -> Ty -> Option Iv ->{Diverge, Panic} (List u8, (Env, St)) =
+  \st env x t miv. case st of
     { St(n, ts, es, used, lits, e, bn) ->
         let x2 = freeName used x 0 in
-        (x2, (case env of { Env(s, ls, rec, xs) -> Env(s, put x (x2, t) ls, rec, xs) }), St(n, ts, es, put x2 true used, lits, e, bn)) }
+        let env2 = case env of { Env(s, ls, rec, xs) -> Env(s, put x (x2, t) ls, rec, xs) } in
+        (x2, (withEnvIv env2 x miv, St(n, ts, es, put x2 true used, lits, e, bn))) }
 
 def freeName : map.Map (List u8) Bool -> List u8 -> i64 ->{Diverge, Panic} List u8 =
   \used x i.
@@ -756,23 +785,43 @@ def check : St -> Env -> Term -> Ty ->{Diverge, Panic} C =
         | TLFun(p, e, r) -> lamAgainst st env x t (unbox b) (unbox p) e (unbox r)
         | _ -> checkBy st env tm ex })
     | ENum(neg, mag, suffix) -> (case shallow st ex of
-        { TInt(n) -> if isNil suffix && not (eq n "f64") then C(ENum(neg, mag, n), Nil, st) else checkBy st env tm ex
+        { TInt(n) -> if isNil suffix && not (eq n "f64") then C(ENum(neg, mag, n), Nil, setIv st (numIv neg mag)) else checkBy st env tm ex
+        | TData(r, ts) ->
+            if isNil suffix && isNil (unbox ts) then
+              (case get r (envRanges env) of
+                { Some(ri) -> case ri of
+                    { RangeInfo(it, loN, loV, hiN, hiV) ->
+                        if inRange ri neg mag then C(ENum(neg, mag, it), Nil, setIv st (numIv neg mag))
+                        else C(tm, Nil, failSt st "Mismatch" (append "literal is out of range for " r)) }
+                | None -> checkBy st env tm ex })
+            else checkBy st env tm ex
+        | _ -> checkBy st env tm ex })
+    | EPrim(op, a, b) -> (case shallow st ex of
+        { TInt(it) ->
+            if not (eq it "f64") && isArithOrBit op then
+              (case inferPrim st env (Some(it)) op (unbox a) (unbox b) of
+                { R(tm2, t, eff, st) -> C(tm2, eff, rel st true t ex) })
+            else checkBy st env tm ex
         | _ -> checkBy st env tm ex })
     | ECon(c, tys, args) -> (case shallow st ex of
         { TData(d, dtys) ->
             if isNil (unbox tys) && (case get c (sigCons (envSig env)) of { Some(info) -> let (fs, d2) = info in eq d d2 | None -> false })
             then (let st = noFields st c (conFields env c) (unbox args) in
                   case checkArgs st env (unbox args) (instFields (envSig env) d (unbox dtys) (conFields env c)) of
-                    { C3(args2, eff, st) -> C(ECon(c, box (unbox dtys), box args2), eff, st) })
+                    { C3(args2, eff, st) -> C(ECon(c, box (unbox dtys), box args2), eff, setIv st None) })
             else checkBy st env tm ex
         | _ -> checkBy st env tm ex })
     | EIf(c, a, b) -> if isNotLess (unbox a) (unbox b) && isSome (notLess (unbox c)) then checkBy st env tm ex else
         (case check st env (unbox c) TBool of { C(c2, ec, st) ->
          case check st env (unbox a) ex of { C(a2, ea, st) ->
-         case check st env (unbox b) ex of { C(b2, eb, st) -> C(EIf(box c2, box a2, box b2), sUnion ec (sUnion ea eb), st) } } })
+         let iva = stIv st in
+         case check st env (unbox b) ex of { C(b2, eb, st) ->
+         let ivb = stIv st in
+         C(EIf(box c2, box a2, box b2), sUnion ec (sUnion ea eb), setIv st (joinIv iva ivb)) } } })
     | ELet(x, e, b) ->
         (case infer st env (unbox e) of { R(e2, te, ee, st) ->
-         let (x2, es) = binder st env x te in let (env2, st) = es in
+         let ive = orIv (stIv st) (tyIv (envRanges env) (zonk st te)) in
+         let (x2, es) = binderIv st env x te ive in let (env2, st) = es in
          case check st env2 (unbox b) ex of { C(b2, eb, st) -> C(ELet(x2, box e2, box b2), sUnion ee eb, st) } })
     | ESeq(a, b) ->
         (case check st env (unbox a) TUnit of { C(a2, ea, st) ->
@@ -830,60 +879,48 @@ def lamAgainst : St -> Env -> List u8 -> Ty -> Term -> Ty -> List (List u8) -> T
     let (t2, st) = fill st (allocTy t) in
     let st = rel st false t2 p in
     let (x2, es) = binder st env x (content (zonk st t2)) in let (env2, st) = es in
-    case check st env2 b r of { C(b2, eb, st) -> C(ELam(x2, t2, box b2), Nil, effLE st eb e) }
+    let oldOv = stOv st in
+    case check (setOv st None) env2 b r of
+      { C(b2, eb, st) -> C(ELam(x2, t2, box b2), Nil, setOv (effLE st eb e) oldOv) }
 
 def infer : St -> Env -> Term ->{Diverge, Panic} R =
   \st env tm. case tm of
     { EAt(f, l, c, e) -> (case infer st env (unbox e) of
         { R(e2, t, eff, st2) -> R(EAt(f, l, c, box e2), t, eff, placeSt (stErr st) f l c st2) })
     | EVar(x) -> (case envLocal env x of
-        { Some(xt) -> let (x2, t) = xt in R(EVar(x2), t, Nil, st)
+        { Some(xt) -> let (x2, t) = xt in
+            let iv = orIv (envIv env x) (tyIv (envRanges env) (zonk st t)) in
+            R(EVar(x2), t, Nil, setIv st iv)
         | None -> case get x (sigDefs (envSig env)) of
             { Some(t) -> (case t of
                 { TForall(vs, es, b) ->
                     let (tys, st) = freshTys st (map fst vs) in
                     instantiate st env x vs es (unbox b) tys
-                | _ -> R(tm, t, diverge env x, st) })
+                | _ -> R(tm, t, diverge env x, setIv st (tyIv (envRanges env) t)) })
             | None ->
                 if has x (sigOps (envSig env)) then R(tm, TUnit, Nil, failSt st "Mismatch" (append "operation " (append x " must be applied")))
                 else if has x (envCells env) then (case get x (envCells env) of
                   { Some(info) -> let (it, lenp) = info in let (arr, no) = lenp in R(tm, TUnit, Nil, failSt st "Mismatch" (cellUse x arr))
                   | None -> R(tm, TUnit, Nil, st) })
-                else if eq x "arrayEmpty" then (let (m, st) = freshTy st in R(ETyApp(x, box (ty1 m)), TData("Array", box (ty1 m)), Nil, st))
+                else if eq x "arrayEmpty" then (let (m, st) = freshTy st in R(ETyApp(x, box (ty1 m)), TData("Array", box (ty1 m)), Nil, setIv st None))
                 else if isSome (floatOpType x) || isSome (arrayOpType x TUnit) || eq x "arena" then R(tm, TUnit, Nil, failSt st "Mismatch" (append x " must be applied to its arguments"))
                 else if elem x (special ()) then R(tm, TUnit, Nil, unsupported st x)
                 else R(tm, TUnit, Nil, failSt st "Unbound" x) } })
-    | EUnit -> R(tm, TUnit, Nil, st)
-    | EBool(b) -> R(tm, TBool, Nil, st)
+    | EUnit -> R(tm, TUnit, Nil, setIv st None)
+    | EBool(b) -> R(tm, TBool, Nil, setIv st None)
     | ENum(neg, mag, suffix) ->
         if isNil suffix then
           (let (v, st) = freshName st in
            let st = case st of { St(n, ts, es, used, lits, e, bn) -> St(n, ts, es, used, Cons(v, box lits), e, bn) } in
-           R(ENum(neg, mag, v), TVar(v), Nil, st))
+           R(ENum(neg, mag, v), TVar(v), Nil, setIv st (numIv neg mag)))
         else if eq suffix "f64" then R(tm, TUnit, Nil, unsupported st "floats")
-        else R(tm, TInt(suffix), Nil, st)
-    | EFloat(neg, m, e) -> R(tm, TInt("f64"), Nil, st)
-    | EConvert(to, e) ->
-        (case infer st env (unbox e) of { R(e2, te, ee, st) ->
-          case zonk st te of
-            { TInt(n) ->
-                if eq n "f64" && eq to "f64" then R(tm, TUnit, Nil, failSt st "Mismatch" "e as f64: e is already f64")
-                else R(EConvert(to, box e2), TInt(to), ee, st)
-            | TVar(v) -> if isMeta v then R(EConvert(to, box e2), TInt(to), ee, st) else R(tm, TUnit, Nil, failSt st "Mismatch" "conversion of non-integer")
-            | z -> R(tm, TUnit, Nil, failSt st "Mismatch" (append "conversion of non-integer " (showTy z))) } })
+        else R(tm, TInt(suffix), Nil, setIv st (numIv neg mag))
+    | EFloat(neg, m, e) -> R(tm, TInt("f64"), Nil, setIv st None)
+    | EConvert(to, e) -> inferConvert st env tm to (unbox e)
     | EIf(c, a, b) -> (case notLess (unbox c) of
         { Some(ge) -> if isNotLess (unbox a) (unbox b) then infer st env ge else inferIf st env c a b
         | None -> inferIf st env c a b })
-    | EPrim(op, a, b) ->
-        (case infer st env (unbox a) of { R(a2, ta, ea, st) ->
-         case check st env (unbox b) ta of { C(b2, eb, st) ->
-           if eq op "%ge" then
-             (if tyEq (zonk st ta) (TInt("f64")) then R(EPrim(">=", box a2, box b2), TBool, sUnion ea eb, st)
-              else R(mIf (EPrim("<", box a2, box b2)) (EBool(false)) (EBool(true)), TBool, sUnion ea eb, st))
-           else
-           let te = primType op ta in let (t, extra) = te in
-           let extra = if tyEq (zonk st ta) (TInt("f64")) then Nil else extra in
-           R(EPrim(op, box a2, box b2), t, sUnion ea (sUnion eb extra), st) } })
+    | EPrim(op, a, b) -> inferPrim st env None op (unbox a) (unbox b)
     | ELam(x, t, b) ->
         let (t2, st) = fill st (allocTy t) in
         let (x2, es) = binder st env x (content t2) in let (env2, st) = es in
@@ -912,7 +949,8 @@ def infer : St -> Env -> Term ->{Diverge, Panic} R =
           | _ -> inferApp st env tm (unbox f) (unbox a) }) ) })
     | ELet(x, e, b) ->
         (case infer st env (unbox e) of { R(e2, te, ee, st) ->
-         let (x2, es) = binder st env x te in let (env2, st) = es in
+         let ive = orIv (stIv st) (tyIv (envRanges env) (zonk st te)) in
+         let (x2, es) = binderIv st env x te ive in let (env2, st) = es in
          case infer st env2 (unbox b) of { R(b2, tb, eb, st) -> R(ELet(x2, box e2, box b2), tb, sUnion ee eb, st) } })
     | ESeq(a, b) ->
         (case check st env (unbox a) TUnit of { C(a2, ea, st) ->
@@ -992,7 +1030,10 @@ def inferIf : St -> Env -> Box Term -> Box Term -> Box Term ->{Diverge, Panic} R
   \st env c a b.
     case check st env (unbox c) TBool of { C(c2, ec, st) ->
     case infer st env (unbox a) of { R(a2, ta, ea, st) ->
-    case check st env (unbox b) ta of { C(b2, eb, st) -> R(EIf(box c2, box a2, box b2), ta, sUnion ec (sUnion ea eb), st) } } }
+    let iva = stIv st in
+    case check st env (unbox b) ta of { C(b2, eb, st) ->
+    let ivb = stIv st in
+    R(EIf(box c2, box a2, box b2), ta, sUnion ec (sUnion ea eb), setIv st (joinIv iva ivb)) } } }
 
 -- The parser writes a >= b and a <= b as if a < b then false else true (bare literal
 -- branches, which no written if has), maybe with the operands bound first. notLess marks the
@@ -1064,7 +1105,7 @@ def applyFn : St -> Env -> Term -> Term ->{Diverge, Panic} R =
       case a of
         { EBorrow(x) -> borrowArg st env f2 (sUnion ef latent) r p x false
         | EBorrowMut(x) -> borrowArg st env f2 (sUnion ef latent) r p x true
-        | _ -> case check st env a p of { C(a2, ea, st) -> R(EApp(box f2, box a2), r, sUnion ef (sUnion ea latent), st) } } }
+        | _ -> case check st env a p of { C(a2, ea, st) -> R(EApp(box f2, box a2), r, sUnion ef (sUnion ea latent), setIv st (tyIv (envRanges env) (zonk st r))) } } }
 
 -- A borrow argument f(&x) or f(&mut x): the parameter must be a reference to x's type.
 def borrowArg : St -> Env -> Term -> List (List u8) -> Ty -> Ty -> List u8 -> Bool ->{Diverge, Panic} R =
@@ -1072,7 +1113,7 @@ def borrowArg : St -> Env -> Term -> List (List u8) -> Ty -> Ty -> List u8 -> Bo
     { None -> R(f2, TUnit, Nil, failSt st "NotAPlace" (append x " is not a local variable"))
     | Some(xt) -> let (x2, t) = xt in
         let st = rel st false p (if isMut then TMut(box t) else TRef(box t)) in
-        R(EApp(box f2, box (if isMut then EBorrowMut(x2) else EBorrow(x2))), r, eff, st) }
+        R(EApp(box f2, box (if isMut then EBorrowMut(x2) else EBorrow(x2))), r, eff, setIv st (tyIv (envRanges env) (zonk st r))) }
 
 -- arena (\u. e) is typed as the call (\u. e) () (Keel.Infer); the core term keeps arena at its
 -- head, and the core check types it the same way.
@@ -1163,8 +1204,12 @@ def checkAlts : St -> Env -> List u8 -> List Ty -> Ty -> List Alt ->{Diverge, Pa
                  else
                    (let (xs2, es) = binders st env (zipL xs (instFields (envSig env) d tys fields)) in let (env2, st) = es in
                     case check st env2 b resTy of { C(b2, eb, st) -> CA(ty1Alt (Alt(c, xs2, b2)), eb, st) })) in
-            case one of { CA(a1, e1, st) -> case checkAlts st env d tys resTy (unbox more) of
-              { CA(rest, er, st) -> CA(append a1 rest, sUnion e1 er, st) } } } }
+            case one of { CA(a1, e1, st) ->
+              let iv1 = stIv st in
+              case unbox more of
+                { Nil -> CA(a1, e1, setIv st iv1)
+                | restAlts -> case checkAlts st env d tys resTy restAlts of
+                    { CA(rest, er, st) -> CA(append a1 rest, sUnion e1 er, setIv st (joinIv iv1 (stIv st))) } } } } }
 
 def binders : St -> Env -> List (List u8, Ty) ->{Diverge, Panic} (List (List u8), (Env, St)) =
   \st env xts. case xts of
@@ -1209,22 +1254,339 @@ def findField : List u8 -> List Field -> Option (u64, u64) =
 def bitMap : List Decl ->{Diverge} map.Map (List u8) (List u8, List Field) =
   \ds. fromPairs (concatMap (\d. case d of { DBitdata(n, it, fs) -> Cons((n, (it, fs)), box Nil) | _ -> Nil }) ds)
 
--- Bitdata types are their underlying integers in the output (Keel.Infer.resolveBits).
-def resolveBits : map.Map (List u8) (List u8, List Field) -> Ty ->{Diverge} Ty =
-  \bn t. case t of
+-- range types by name, as Keel.Infer's RangeInfo.
+def rangeMap : List Decl ->{Diverge} map.Map (List u8) RangeInfo =
+  \ds. fromPairs (concatMap (\d. case d of { DRange(n, it, ln, lv, hn, hv) -> Cons((n, RangeInfo(it, ln, lv, hn, hv)), box Nil) | _ -> Nil }) ds)
+
+-- Bitdata and range types are their underlying integers in the output (Keel.Infer.resolveSurface).
+def resolveSurface : map.Map (List u8) (List u8, List Field) -> map.Map (List u8) RangeInfo -> Ty ->{Diverge} Ty =
+  \bn rn t. case t of
     { TData(d, ts) -> (case unbox ts of
-        { Nil -> (case get d bn of { Some(info) -> let (it, fs) = info in TInt(it) | None -> t })
-        | more -> TData(d, box (map (\a. resolveBits bn a) more)) })
-    | TFun(p, e, r) -> TFun(box (resolveBits bn (unbox p)), e, box (resolveBits bn (unbox r)))
-    | TLFun(p, e, r) -> TLFun(box (resolveBits bn (unbox p)), e, box (resolveBits bn (unbox r)))
-    | TBox(a) -> TBox(box (resolveBits bn (unbox a)))
-    | TPair(a, b) -> TPair(box (resolveBits bn (unbox a)), box (resolveBits bn (unbox b)))
-    | TRef(a) -> TRef(box (resolveBits bn (unbox a)))
-    | TMut(a) -> TMut(box (resolveBits bn (unbox a)))
-    | TForall(vs, es, b) -> TForall(vs, es, box (resolveBits bn (unbox b)))
+        { Nil -> (case get d bn of
+            { Some(info) -> let (it, fs) = info in TInt(it)
+            | None -> case get d rn of { Some(ri) -> case ri of { RangeInfo(it, a, b, c, e) -> TInt(it) } | None -> t } })
+        | more -> TData(d, box (map (\a. resolveSurface bn rn a) more)) })
+    | TFun(p, e, r) -> TFun(box (resolveSurface bn rn (unbox p)), e, box (resolveSurface bn rn (unbox r)))
+    | TLFun(p, e, r) -> TLFun(box (resolveSurface bn rn (unbox p)), e, box (resolveSurface bn rn (unbox r)))
+    | TBox(a) -> TBox(box (resolveSurface bn rn (unbox a)))
+    | TPair(a, b) -> TPair(box (resolveSurface bn rn (unbox a)), box (resolveSurface bn rn (unbox b)))
+    | TRef(a) -> TRef(box (resolveSurface bn rn (unbox a)))
+    | TMut(a) -> TMut(box (resolveSurface bn rn (unbox a)))
+    | TForall(vs, es, b) -> TForall(vs, es, box (resolveSurface bn rn (unbox b)))
     | _ -> t }
 
-def stBits : St -> map.Map (List u8) (List u8, List Field) = \st. case st of { St(n, ts, es, used, lits, e, bn) -> bn }
+def stBits : St -> map.Map (List u8) (List u8, List Field) =
+  \st. case st of { St(n, ts, es, used, lits, e, sf) -> case sf of { Surf(bn, rn, iv, ov) -> bn } }
+
+def stRanges : St -> map.Map (List u8) RangeInfo =
+  \st. case st of { St(n, ts, es, used, lits, e, sf) -> case sf of { Surf(bn, rn, iv, ov) -> rn } }
+
+def stIv : St -> Option Iv =
+  \st. case st of { St(n, ts, es, used, lits, e, sf) -> case sf of { Surf(bn, rn, iv, ov) -> iv } }
+
+def setIv : St -> Option Iv -> St =
+  \st iv. case st of { St(n, ts, es, used, lits, e, sf) -> case sf of { Surf(bn, rn, old, ov) -> St(n, ts, es, used, lits, e, Surf(bn, rn, iv, ov)) } }
+
+def stOv : St -> Option (List u8) =
+  \st. case st of { St(n, ts, es, used, lits, e, sf) -> case sf of { Surf(bn, rn, iv, ov) -> ov } }
+
+def setOv : St -> Option (List u8) -> St =
+  \st ov. case st of { St(n, ts, es, used, lits, e, sf) -> case sf of { Surf(bn, rn, iv, old) -> St(n, ts, es, used, lits, e, Surf(bn, rn, iv, ov)) } }
+
+def recordOv : St -> List u8 ->{Diverge} St =
+  \st msg. setOv st (orErr (stOv st) (Some(errLine "EffectMismatch" msg)))
+
+def ivFromRange : Iv -> Bool = \iv. case iv of { Iv(lo, hi, r) -> r }
+
+-- Range intervals and checked conversions (Keel.Infer) -------------------------------------
+
+def orIv : Option Iv -> Option Iv -> Option Iv =
+  \a b. case a of { Some(x) -> Some(x) | None -> b }
+
+def minI64 : i64 -> i64 -> i64 = \a b. if a < b then a else b
+def maxI64 : i64 -> i64 -> i64 = \a b. if a > b then a else b
+
+def joinIv : Option Iv -> Option Iv -> Option Iv =
+  \a b. case (a, b) of
+    { (Some(Iv(a1, a2, r1)), Some(Iv(b1, b2, r2))) -> Some(Iv(minI64 a1 b1, maxI64 a2 b2, r1 || r2))
+    | _ -> None }
+
+def fitsIv : Iv -> Iv -> Bool =
+  \x r. case (x, r) of { (Iv(lo, hi, f1), Iv(tlo, thi, f2)) -> tlo <= lo && hi <= thi }
+
+def clampIv : Iv -> Iv -> Iv =
+  \x r. case (x, r) of { (Iv(lo, hi, f1), Iv(tlo, thi, f2)) -> Iv(maxI64 tlo (minI64 thi lo), maxI64 tlo (minI64 thi hi), f1) }
+
+def signedVal : Bool -> u64 -> Option i64 =
+  \neg mag.
+    if not neg then (if mag <= 9223372036854775807u64 then Some(mag as i64) else None)
+    else if mag == 0u64 then Some(0)
+    else if mag <= 9223372036854775807u64 then Some(0 -% (mag as i64))
+    else if mag == 9223372036854775808u64 then Some(0 -% 9223372036854775807 -% 1)
+    else None
+
+def numIv : Bool -> u64 -> Option Iv =
+  \neg mag. case signedVal neg mag of { Some(v) -> Some(Iv(v, v, false)) | None -> None }
+
+def cmpBound : Bool -> u64 -> Bool -> u64 -> i64 =
+  \n1 m1 n2 m2.
+    let s1 = n1 && m1 != 0u64 in
+    let s2 = n2 && m2 != 0u64 in
+    if s1 && not s2 then -1
+    else if not s1 && s2 then 1
+    else if s1 then (if m1 > m2 then -1 else if m1 < m2 then 1 else 0)
+    else (if m1 < m2 then -1 else if m1 > m2 then 1 else 0)
+
+def inRange : RangeInfo -> Bool -> u64 -> Bool =
+  \ri neg mag. case ri of
+    { RangeInfo(it, ln, lv, hn, hv) -> cmpBound ln lv neg mag <= 0 && cmpBound neg mag hn hv <= 0 }
+
+def rangeIv : RangeInfo -> Option Iv =
+  \ri. case ri of
+    { RangeInfo(it, ln, lv, hn, hv) -> case (signedVal ln lv, signedVal hn hv) of
+        { (Some(lo), Some(hi)) -> Some(Iv(lo, hi, true))
+        | _ -> None } }
+
+def rangeErr : Decl ->{Diverge, Panic} Option (List u8) =
+  \d. case d of
+    { DRange(n, it, ln, lv, hn, hv) ->
+        if cmpBound ln lv hn hv > 0 then Some(errLine "Mismatch" (append "type " (append n ": lower bound is greater than upper bound")))
+        else if not (fits it ln lv) || not (fits it hn hv) then Some(errLine "Mismatch" (append "type " (append n (append ": range does not fit in " it))))
+        else None
+    | _ -> None }
+
+def safeBounds : List u8 -> Option Iv =
+  \it.
+    if eq it "i8" then Some(Iv(-128, 127, false))
+    else if eq it "i16" then Some(Iv(-32768, 32767, false))
+    else if eq it "i32" then Some(Iv(-2147483648, 2147483647, false))
+    else if eq it "i64" then Some(Iv(0 -% 9223372036854775807 -% 1, 9223372036854775807, false))
+    else if eq it "u8" then Some(Iv(0, 255, false))
+    else if eq it "u16" then Some(Iv(0, 65535, false))
+    else if eq it "u32" || eq it "usize" then Some(Iv(0, 4294967295, false))
+    else None
+
+def fullBounds : List u8 -> Option Iv =
+  \it. if eq it "usize" then None else safeBounds it
+
+def intBase : map.Map (List u8) RangeInfo -> Ty ->{Diverge} Option (List u8) =
+  \rn t. case t of
+    { TInt(n) -> if eq n "f64" then None else Some(n)
+    | TData(r, ts) -> if isNil (unbox ts) then (case get r rn of { Some(RangeInfo(it, a, b, c, e)) -> Some(it) | None -> None }) else None
+    | _ -> None }
+
+def isIntOrRange : map.Map (List u8) RangeInfo -> Ty ->{Diverge} Bool =
+  \rn t. isSome (intBase rn t)
+
+def tyIv : map.Map (List u8) RangeInfo -> Ty ->{Diverge} Option Iv =
+  \rn t. case t of
+    { TInt(n) -> if eq n "f64" then None else fullBounds n
+    | TData(r, ts) -> if isNil (unbox ts) then (case get r rn of { Some(ri) -> rangeIv ri | None -> None }) else None
+    | _ -> None }
+
+def toNum : i64 -> List u8 -> Term =
+  \v it. if v < 0 then ENum(true, ((0 -% (v +% 1)) as u64) +% 1u64, it) else ENum(false, v as u64, it)
+
+def isArithOrBit : List u8 ->{Diverge} Bool =
+  \op. elem op (string.split ' ' "+ - * / % +% -% *% +| -| *| land lor lxor lsl lsr")
+
+def arithIv : List u8 -> Iv -> Iv -> Option Iv =
+  \op a b. case (a, b) of
+    { (Iv(alo, ahi, r1), Iv(blo, bhi, r2)) ->
+        let r = r1 || r2 in
+        if eq op "+" then (case (alo +? blo, ahi +? bhi) of { (Some(lo), Some(hi)) -> Some(Iv(lo, hi, r)) | _ -> None })
+        else if eq op "-" then (case (alo -? bhi, ahi -? blo) of { (Some(lo), Some(hi)) -> Some(Iv(lo, hi, r)) | _ -> None })
+        else if eq op "*" then
+          (case (alo *? blo, (alo *? bhi, (ahi *? blo, ahi *? bhi))) of
+            { (Some(p1), (Some(p2), (Some(p3), Some(p4)))) ->
+                Some(Iv(minI64 (minI64 p1 p2) (minI64 p3 p4), maxI64 (maxI64 p1 p2) (maxI64 p3 p4), r))
+            | _ -> None })
+        else None }
+
+def bitIv : List u8 -> List u8 -> Option Iv -> Option Iv ->{Panic} Option Iv =
+  \op it a b. case (a, b) of
+    { (Some(Iv(alo, ahi, r1)), Some(Iv(blo, bhi, r2))) ->
+        let r = r1 || r2 in
+        let w = if eq it "usize" then 32 else (intBits it as i64) in
+        if eq op "land" && blo == bhi && blo >= 0 then Some(Iv(0, if alo >= 0 then minI64 ahi blo else blo, r))
+        else if eq op "land" && alo == ahi && alo >= 0 then Some(Iv(0, if blo >= 0 then minI64 bhi alo else alo, r))
+        else if eq op "lsr" && blo == bhi && blo >= 0 && blo < w then Some(Iv(alo lsr blo, ahi lsr blo, r))
+        else if eq op "lsl" && blo == bhi && blo >= 0 && blo < w && alo >= 0 then
+          let m = 1 lsl blo in
+          (case (alo *? m, ahi *? m) of
+            { (Some(lo), Some(hi)) -> (case safeBounds it of
+                { Some(sb) -> if fitsIv (Iv(lo, hi, r)) sb then Some(Iv(lo, hi, r)) else fullBounds it
+                | None -> fullBounds it })
+            | _ -> fullBounds it })
+        else fullBounds it
+    | _ -> fullBounds it }
+
+def inferConvert : St -> Env -> Term -> List u8 -> Term ->{Diverge, Panic} R =
+  \st env tm to e.
+    let rn = envRanges env in
+    if elem to (string.split ' ' "i8 i16 i32 i64 u8 u16 u32 u64 usize f64") then
+      (case infer st env e of { R(e2, te, ee, st) ->
+        let ive = stIv st in
+        let z = zonk st te in
+        if eq to "f64" then
+          (case z of
+            { TInt(n) -> if eq n "f64" then R(tm, TUnit, Nil, failSt st "Mismatch" "e as f64: e is already f64")
+                else R(EConvert(to, box e2), TInt(to), ee, setIv st None)
+            | TVar(v) -> if isMeta v then R(EConvert(to, box e2), TInt(to), ee, setIv st None) else R(tm, TUnit, Nil, failSt st "Mismatch" "conversion of non-integer")
+            | _ -> if isIntOrRange rn z then R(EConvert(to, box e2), TInt(to), ee, setIv st None)
+                   else R(tm, TUnit, Nil, failSt st "Mismatch" (append "conversion of non-integer " (showTy z))) })
+        else
+          (case intBase rn z of
+            { Some(base) ->
+                let iv = case (orIv ive (tyIv rn z), fullBounds to) of
+                  { (Some(r), Some(fb)) -> if fitsIv r fb then Some(r) else Some(fb)
+                  | (_, fb) -> fb } in
+                R(if eq base to then e2 else EConvert(to, box e2), TInt(to), ee, setIv st iv)
+            | None -> case z of
+                { TInt(n) -> R(EConvert(to, box e2), TInt(to), ee, setIv st (fullBounds to))
+                | TVar(v) -> if isMeta v then R(EConvert(to, box e2), TInt(to), ee, setIv st (fullBounds to))
+                             else R(tm, TUnit, Nil, failSt st "Mismatch" "conversion of non-integer")
+                | _ -> R(tm, TUnit, Nil, failSt st "Mismatch" (append "conversion of non-integer " (showTy z))) } }) })
+    else
+      case get to rn of
+        { None -> R(tm, TUnit, Nil, failSt st "Unbound" (append "range type " to))
+        | Some(ri) -> case ri of
+            { RangeInfo(it, loN, loV, hiN, hiV) ->
+                case infer st env e of { R(e2, te, ee, st) ->
+                  let ive = stIv st in
+                  let z = zonk st te in
+                  let rIv = rangeIv ri in
+                  let src = case intBase rn z of
+                    { Some(base) -> (e2, (base, (orIv ive (tyIv rn z), st)))
+                    | None -> case z of
+                        { TInt(n) -> (EConvert(it, box e2), (it, (fullBounds it, st)))
+                        | TVar(v) ->
+                            if isMeta v then
+                              (let target = case (ive, rIv) of
+                                 { (Some(iv), Some(riv)) -> if fitsIv iv riv then it else "i64"
+                                 | _ -> it } in
+                               (e2, (target, (ive, rel st false z (TInt(target))))))
+                            else (e2, (it, (None, failSt st "Mismatch" "conversion of non-integer")))
+                        | _ -> (e2, (it, (None, failSt st "Mismatch" (append "conversion of non-integer " (showTy z))))) } } in
+                  let (srcTerm, rest1) = src in let (srcIt, rest2) = rest1 in let (srcIv, st) = rest2 in
+                  let safe = case (srcIv, rIv) of { (Some(siv), Some(riv)) -> fitsIv siv riv | _ -> false } in
+                  if safe then
+                    let outIv = case srcIv of { Some(Iv(a, b, r)) -> Some(Iv(a, b, true)) | None -> None } in
+                    R(if eq srcIt it then srcTerm else EConvert(it, box srcTerm), TData(to, box Nil), ee, setIv st outIv)
+                  else
+                    let st = recordOv st (append "conversion to " (append to " can fail; this makes the function Panic")) in
+                    let (tmp, es) = binder st env "rng%" (TInt(srcIt)) in let (envTmp, st) = es in
+                    let panicVal = EConvert(it, box (mPrim "-" (ENum(false, 0u64, "u8")) (ENum(false, 1u64, "u8")))) in
+                    let okVal = if eq srcIt it then EVar(tmp) else EConvert(it, box (EVar(tmp))) in
+                    let checked = case (rIv, fullBounds srcIt) of
+                      { (Some(Iv(lo, hi, f1)), Some(Iv(slo, shi, f2))) ->
+                          if hi < slo || lo > shi then ELet(tmp, box srcTerm, box panicVal)
+                          else
+                            let lo2 = maxI64 lo slo in let hi2 = minI64 hi shi in
+                            let hiCheck = if hi2 < shi then mIf (mPrim "<" (toNum hi2 srcIt) (EVar(tmp))) panicVal okVal else okVal in
+                            let loCheck = if lo2 > slo then mIf (mPrim "<" (EVar(tmp)) (toNum lo2 srcIt)) panicVal hiCheck else hiCheck in
+                            ELet(tmp, box srcTerm, box loCheck)
+                      | _ ->
+                          let hiCheck = mIf (mPrim "<" (ENum(hiN, hiV, srcIt)) (EVar(tmp))) panicVal okVal in
+                          let loCheck = mIf (mPrim "<" (EVar(tmp)) (ENum(loN, loV, srcIt))) panicVal hiCheck in
+                          ELet(tmp, box srcTerm, box loCheck) } in
+                    R(checked, TData(to, box Nil), sInsert "Panic" ee, setIv st rIv) } } }
+
+def checkCompat : St -> Env -> Ty -> Term ->{Diverge, Panic} C =
+  \st env ta b. case b of
+    { EAt(f, l, c, b1) -> (case checkCompat st env ta (unbox b1) of
+        { C(b2, eb, st2) -> C(EAt(f, l, c, box b2), eb, placeSt (stErr st) f l c st2) })
+    | _ ->
+        let rn = envRanges env in
+        let za = zonk st ta in
+        case intBase rn za of
+          { Some(it) -> case unAt b of
+              { ENum(neg, mag, suf) -> if isNil suf then check st env b (TInt(it)) else checkCompatInfer st env za it b
+              | _ -> checkCompatInfer st env za it b }
+          | None -> case za of
+              { TVar(v) ->
+                  if isMeta v then
+                    (case infer st env b of { R(b2, tb, eb, st) ->
+                      let ivb = stIv st in
+                      let zb = zonk st tb in
+                      case intBase rn zb of
+                        { Some(it) -> C(b2, eb, setIv (rel st false ta (TInt(it))) (orIv ivb (tyIv rn zb)))
+                        | None -> C(b2, eb, setIv (rel st false tb ta) ivb) } })
+                  else check st env b ta
+              | _ -> check st env b ta } } }
+
+def checkCompatInfer : St -> Env -> Ty -> List u8 -> Term ->{Diverge, Panic} C =
+  \st env za it b.
+    let rn = envRanges env in
+    case infer st env b of { R(b2, tb, eb, st) ->
+      let ivb = stIv st in
+      let zb = zonk st tb in
+      case intBase rn zb of
+        { Some(it2) ->
+            if eq it it2 then C(b2, eb, setIv st (orIv ivb (tyIv rn zb)))
+            else C(b2, eb, failSt st "Mismatch" (append "expected " (append it (append ", got " (showTy zb)))))
+        | None -> case zb of
+            { TVar(v) -> if isMeta v then C(b2, eb, setIv (rel st false tb (TInt(it))) (orIv ivb (fullBounds it)))
+                         else C(b2, eb, rel st false tb za)
+            | _ -> C(b2, eb, rel st false tb za) } } }
+
+def inferPrim : St -> Env -> Option (List u8) -> List u8 -> Term -> Term ->{Diverge, Panic} R =
+  \st env hint op a b.
+    let rn = envRanges env in
+    let ra = case (hint, unAt a) of
+      { (Some(it), ENum(neg, mag, suf)) ->
+          if isNil suf then (case check st env a (TInt(it)) of { C(a2, ea, st) -> R(a2, TInt(it), ea, st) })
+          else infer st env a
+      | _ -> infer st env a } in
+    case ra of { R(a2, ta, ea, st) ->
+    let iva = stIv st in
+    case checkCompat st env ta b of { C(b2, eb, st) ->
+    let ivb = stIv st in
+    let za = zonk st ta in
+    if eq op "%ge" then
+      (if tyEq za (TInt("f64")) then R(EPrim(">=", box a2, box b2), TBool, sUnion ea eb, setIv st None)
+       else R(mIf (EPrim("<", box a2, box b2)) (EBool(false)) (EBool(true)), TBool, sUnion ea eb, setIv st None))
+    else case intBase rn za of
+      { Some(it) ->
+          let aIv = orIv iva (tyIv rn za) in
+          let bIv = orIv ivb (fullBounds it) in
+          let eff = sUnion ea eb in
+          if eq op "==" || eq op "<" then R(EPrim(op, box a2, box b2), TBool, eff, setIv st None)
+          else if eq op "+" || eq op "-" || eq op "*" then
+            (let safe = case (aIv, (bIv, safeBounds it)) of
+               { (Some(ia), (Some(ib), Some(sb))) -> (case arithIv op ia ib of
+                   { Some(r) -> if fitsIv r sb then Some(r) else None
+                   | None -> None })
+               | _ -> None } in
+             case safe of
+               { Some(r) -> R(EPrim(append op "%", box a2, box b2), TInt(it), eff, setIv st (Some(r)))
+               | None ->
+                   let hasR = (case aIv of { Some(ia) -> ivFromRange ia | None -> false }) || (case bIv of { Some(ib) -> ivFromRange ib | None -> false }) in
+                   let st = if hasR then recordOv st (append "arithmetic can overflow " (append it "; this makes the function Panic")) else st in
+                   R(EPrim(op, box a2, box b2), TInt(it), sInsert "Panic" eff, setIv st (fullBounds it)) })
+          else if eq op "/" || eq op "%" then R(EPrim(op, box a2, box b2), TInt(it), sInsert "Panic" eff, setIv st (fullBounds it))
+          else if eq op "+%" || eq op "-%" || eq op "*%" then
+            let baseOp = case op of { Cons(c, rest) -> Cons(c, box Nil) | Nil -> op } in
+            let iv = case (aIv, (bIv, fullBounds it)) of
+              { (Some(ia), (Some(ib), Some(fb))) -> (case arithIv baseOp ia ib of
+                  { Some(r) -> if fitsIv r fb then Some(r) else Some(fb)
+                  | None -> Some(fb) })
+              | (_, (_, fb)) -> fb } in
+            R(EPrim(op, box a2, box b2), TInt(it), eff, setIv st iv)
+          else if eq op "+|" || eq op "-|" || eq op "*|" then
+            let baseOp = case op of { Cons(c, rest) -> Cons(c, box Nil) | Nil -> op } in
+            let iv = case (aIv, (bIv, fullBounds it)) of
+              { (Some(ia), (Some(ib), Some(fb))) -> (case arithIv baseOp ia ib of
+                  { Some(r) -> Some(clampIv r fb)
+                  | None -> Some(fb) })
+              | (_, (_, fb)) -> fb } in
+            R(EPrim(op, box a2, box b2), TInt(it), eff, setIv st iv)
+          else if lastIs '?' op then R(EPrim(op, box a2, box b2), TData("Option", box (ty1 (TInt(it)))), eff, setIv st None)
+          else R(EPrim(op, box a2, box b2), TInt(it), eff, setIv st (bitIv op it aIv bIv))
+      | None ->
+          let te = primType op ta in let (t, extra) = te in
+          let extra = if tyEq za (TInt("f64")) then Nil else extra in
+          R(EPrim(op, box a2, box b2), t, sUnion ea (sUnion eb extra), setIv st None) } } }
 
 -- Status(x): a bitdata value from its raw integer, which is its core term.
 def bitsCon : St -> Env -> List u8 -> List u8 -> Term ->{Diverge, Panic} R =
@@ -1300,18 +1662,33 @@ def cellAccess : St -> Env -> List u8 -> List u8 -> List u8 -> Bool -> u64 -> u6
     let shared = one "Shared" in
     let bad = R(EUnit, TUnit, Nil, failSt st "Mismatch" (cellUse c arr)) in
     let slot = \i. mPrim "-" (num (off +% n -% 1u64) "usize") (mPrim "-" (num (n -% 1u64) "usize") i) in
+    let safeSlot = \i. mPrim "+%" (num off "usize") i in
+    let inBounds = \iv. case (iv, signedVal false (n -% 1u64)) of
+      { (Some(x), Some(hi)) -> fitsIv x (Iv(0, hi, false))
+      | _ -> false } in
+    let markOob = \st ok iv.
+      if ok then st
+      else case iv of
+        { Some(x) -> if ivFromRange x then recordOv st (append acc (append "(" (append c ", …) can be out of bounds; this makes the function Panic"))) else st
+        | None -> st } in
     if eq acc "get" && not arr then
-      (case args of { Nil -> R(cellLd it (num off "usize"), TInt(it), shared, st) | _ -> bad })
+      (case args of { Nil -> R(cellLd it (num off "usize"), TInt(it), shared, setIv st (fullBounds it)) | _ -> bad })
     else if eq acc "set" && not arr then
       (case args of
         { Cons(v, rest) -> if isNil (unbox rest) then
-            (case check st env v (TInt(it)) of { C(v2, ev, st) -> R(cellSt (num off "usize") v2, TUnit, sUnion shared ev, st) })
+            (case check st env v (TInt(it)) of { C(v2, ev, st) -> R(cellSt (num off "usize") v2, TUnit, sUnion shared ev, setIv st None) })
           else bad
         | Nil -> bad })
     else if eq acc "getAt" && arr then
       (case args of
         { Cons(i, rest) -> if isNil (unbox rest) then
-            (case cellIndex st env acc c i of { C(i2, ei, st) -> R(cellLd it (slot i2), TInt(it), sInsert "Panic" (sUnion shared ei), st) })
+            (case cellIndex st env acc c i of { C(i2, ei, st) ->
+              let iv = stIv st in
+              let ok = inBounds iv in
+              let st = markOob st ok iv in
+              let s = if ok then safeSlot i2 else slot i2 in
+              let ef = if ok then sUnion shared ei else sInsert "Panic" (sUnion shared ei) in
+              R(cellLd it s, TInt(it), ef, setIv st (fullBounds it)) })
           else bad
         | Nil -> bad })
     else if eq acc "setAt" && arr then
@@ -1319,7 +1696,13 @@ def cellAccess : St -> Env -> List u8 -> List u8 -> List u8 -> Bool -> u64 -> u6
         { Cons(i, r1) -> (case unbox r1 of
             { Cons(v, r2) -> if isNil (unbox r2) then
                 (case cellIndex st env acc c i of { C(i2, ei, st) ->
-                 case check st env v (TInt(it)) of { C(v2, ev, st) -> R(cellSt (slot i2) v2, TUnit, sInsert "Panic" (sUnion shared (sUnion ei ev)), st) } })
+                 let iv = stIv st in
+                 let ok = inBounds iv in
+                 let st = markOob st ok iv in
+                 let s = if ok then safeSlot i2 else slot i2 in
+                 case check st env v (TInt(it)) of { C(v2, ev, st) ->
+                   let ef = sUnion shared (sUnion ei ev) in
+                   R(cellSt s v2, TUnit, if ok then ef else sInsert "Panic" ef, setIv st None) } })
               else bad
             | Nil -> bad })
         | Nil -> bad })
@@ -1334,9 +1717,11 @@ def cellIndex : St -> Env -> List u8 -> List u8 -> Term ->{Diverge, Panic} C =
 def cellIndexOf : St -> Env -> List u8 -> List u8 -> Term ->{Diverge, Panic} C =
   \st env acc c i. case infer st env i of
     { R(i2, ti, ei, st) ->
+        let ivi = stIv st in
         let z = zonk st ti in
-        if isIntTy z then C(mConv "usize" i2, ei, st)
-        else C(i2, ei, failSt st "Mismatch" (append "the index of " (append acc (append "(" (append c (append ", …) is a " (append (showTy z) ", not an integer"))))))) }
+        case intBase (envRanges env) z of
+          { Some(base) -> C(if eq base "usize" then i2 else mConv "usize" i2, ei, setIv st (orIv ivi (tyIv (envRanges env) z)))
+          | None -> C(i2, ei, failSt st "Mismatch" (append "the index of " (append acc (append "(" (append c (append ", …) is a " (append (showTy z) ", not an integer"))))))) } }
 
 -- post(q, C(e, …)): the arguments, then the tag and fields in the slot at head, then head
 -- moves on; a full queue counts the message as lost.
@@ -1481,7 +1866,7 @@ def xsOf : Sig -> List Decl ->{Diverge, Panic} Xs =
     let (slots, end) = foldl (\acc d. let (cs, o) = acc in case d of
       { DCell(n, it, arr, len, v) -> (Cons((n, (it, (arr, (len, o)))), box cs), o +% (if arr then len else 1u64))
       | _ -> acc }) (Nil, 0u64) (cellDecls s user) in
-    Xs(bitMap user, fromPairs slots, fromPairs queues)
+    Xs(bitMap user, fromPairs slots, fromPairs queues, rangeMap user, map.Tip)
 
 -- The program's cells in declaration order, each queue's (Keel.Syntax.queueCells) in its place.
 def cellDecls : Sig -> List Decl ->{Diverge, Panic} List Decl =
@@ -1547,7 +1932,7 @@ def finish : St -> Term ->{Diverge, Panic} (Term, St) =
                | _ -> st }) st lits in
     zonkTerm st tm
 
-def finalTy : St -> Ty ->{Diverge} Ty = \st t. resolveBits (stBits st) (deflt st (zonk st t))
+def finalTy : St -> Ty ->{Diverge} Ty = \st t. resolveSurface (stBits st) (stRanges st) (deflt st (zonk st t))
 
 def deflt : St -> Ty ->{Diverge} Ty =
   \st t. case t of
@@ -1569,6 +1954,15 @@ def zonkTerm : St -> Term ->{Diverge, Panic} (Term, St) =
     { ENum(neg, mag, suffix) ->
         if isMeta suffix then (case zonk st (TVar(suffix)) of
           { TInt(n) -> if eq n "f64" then (tm, failSt st "Mismatch" "integer literal used as f64") else (ENum(neg, mag, n), st)
+          | TData(r, ts) ->
+              if isNil (unbox ts) then
+                (case get r (stRanges st) of
+                  { Some(ri) -> case ri of
+                      { RangeInfo(it, ln, lv, hn, hv) ->
+                          if inRange ri neg mag then (ENum(neg, mag, it), st)
+                          else (tm, failSt st "Mismatch" (append "literal is out of range for " r)) }
+                  | None -> (tm, failSt st "Mismatch" (append "integer literal used as " r)) })
+              else (tm, failSt st "Mismatch" (append "integer literal used as " r))
           | TVar(v) -> if isMeta v then (ENum(neg, mag, "i64"), st) else (tm, failSt st "Mismatch" (append "integer literal used as " v))
           | z -> (tm, failSt st "Mismatch" (append "integer literal used as " (showTy z))) })
         else (tm, st)
@@ -2269,7 +2663,8 @@ def declared : Decl ->{Diverge} List (List u8) =
     | DDef(f, t, e) -> one f
     | DBitdata(n, it, fs) -> one n
     | DCell(n, it, isArr, len, v) -> one n
-    | DQueue(n, dn, len) -> one n }
+    | DQueue(n, dn, len) -> one n
+    | DRange(n, it, ln, lv, hn, hv) -> one n }
 
 def tyNames : Ty ->{Diverge} List (List u8) =
   \t. case t of
@@ -2342,29 +2737,32 @@ def inferAll : Sig -> List Decl -> Term ->{Diverge, Panic} (List Decl, (Term, Op
     let defNames = fromPairs (map (\fe. let (f, e) = fe in (f, true)) (map.toList (sigDefs s))) in
     let xs = xsOf s user in
     let bm = bitMap user in
-    let fresh = \st. case st of { St(n, ts, es, used, lits, e, bn) -> St(n, ts, es, defNames, lits, e, bn) } in
+    let rm = rangeMap user in
+    let fresh = \st. case st of { St(n, ts, es, used, lits, e, sf) -> St(n, ts, es, defNames, lits, e, Surf(bm, rm, None, None)) } in
     let step = \acc d. let (ds, st) = acc in case d of
       { DDef(f, t, e) ->
           let (tv, rest) = unForall t in let (ev, body) = rest in
           let env = Env(withVars tv ev s, map.Tip, lookupNames f groups, xs) in
           let st = fresh st in
           (case check st env e body of { C(e2, eff, st) ->
-             let (e3, st) = finish st e2 in (append ds (Cons(DDef(f, resolveBits bm t, e3), box Nil)), st) })
+             let st = if elem "Panic" eff then withErr st (stOv st) else st in
+             let (e3, st) = finish st e2 in (append ds (Cons(DDef(f, resolveSurface bm rm t, e3), box Nil)), st) })
       | DBitdata(n, it, fs) -> (ds, st)
+      | DRange(n, it, ln, lv, hn, hv) -> (ds, withErr st (rangeErr d))
       | DQueue(n, dn, len) -> (append ds (cellDecls s (Cons(d, box Nil))), st)
       | DCell(n, it, arr, len, v) -> (append ds (Cons(d, box Nil)), withErr st (cellErr n it arr len v))
-      | DData(lin, n, ps, cs) -> (append ds (Cons(DData(lin, n, ps, map (\c. resolveCtor bm c) cs), box Nil)), st)
-      | DCodata(n, ps, os) -> (append ds (Cons(DCodata(n, ps, map (\c. resolveCtor bm c) os), box Nil)), st)
-      | DEffect(l, os) -> (append ds (Cons(DEffect(l, map (\c. resolveCtor bm c) os), box Nil)), st) } in
-    let st0 = withErr (St(0, map.Tip, map.Tip, map.Tip, Nil, None, bm)) (firstErr (\qd. let (q, dn) = qd in let (d, n) = dn in queueErr s q d n) (queueDecls user)) in
-    let st0 = case xs of { Xs(b, c, q) -> withErr st0 (sidesErr q user prog) } in
+      | DData(lin, n, ps, cs) -> (append ds (Cons(DData(lin, n, ps, map (\c. resolveCtor bm rm c) cs), box Nil)), st)
+      | DCodata(n, ps, os) -> (append ds (Cons(DCodata(n, ps, map (\c. resolveCtor bm rm c) os), box Nil)), st)
+      | DEffect(l, os) -> (append ds (Cons(DEffect(l, map (\c. resolveCtor bm rm c) os), box Nil)), st) } in
+    let st0 = withErr (St(0, map.Tip, map.Tip, map.Tip, Nil, None, Surf(bm, rm, None, None))) (firstErr (\qd. let (q, dn) = qd in let (d, n) = dn in queueErr s q d n) (queueDecls user)) in
+    let st0 = case xs of { Xs(b, c, q, r, ivs) -> withErr st0 (sidesErr q user prog) } in
     let (ds, st) = foldl step (Nil, st0) user in
     let st = fresh st in
     case infer st (Env(s, map.Tip, Nil, xs)) prog of
       { R(m2, t, eff, st) -> let (m3, st) = finish st m2 in (ds, (m3, stErr st)) }
 
-def resolveCtor : map.Map (List u8) (List u8, List Field) -> Ctor ->{Diverge} Ctor =
-  \bm c. case c of { Ctor(n, fs) -> Ctor(n, map (\t. resolveBits bm t) fs) }
+def resolveCtor : map.Map (List u8) (List u8, List Field) -> map.Map (List u8) RangeInfo -> Ctor ->{Diverge} Ctor =
+  \bm rm c. case c of { Ctor(n, fs) -> Ctor(n, map (\t. resolveSurface bm rm t) fs) }
 
 -- An elaborated program (every declaration, the prelude's first, and main) with main's type
 -- and effects, or the first error.

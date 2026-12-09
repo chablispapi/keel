@@ -41,6 +41,7 @@ A file is a list of declarations followed by `main = expression`. Comments are `
 [linear] data List a = Nil | Cons(a, Box (List a))
 codata Ord a { lt : a -> a -> Bool }
 bitdata LineStatus : u8 { thr_empty @ 5 ; parity @ 1..2 }
+type Altitude = u16 in 0 .. 50000   -- range type over an integer base type
 effect MMIO { read : i64 => i64 ; write : W => Unit }
 cell head : u32 = 0                 -- static state: one integer, or [u8; 64] for an array
 queue rx : [Rx; 16]                 -- messages from def interrupt to main (below)
@@ -86,6 +87,23 @@ first thing in the body that allocates (`def f is !Alloc, but it builds a pair`)
 `test/memory/noalloc.kl` is an example. `Alloc` may also be written out, as `keelc check`
 prints it, and means the same as leaving it out.
 
+**Range types.** `type Altitude = u16 in 0 .. 50000` declares a new `Free` type stored as its
+base integer (`u16`), constrained to a closed interval inside that integer's range (`type` is a
+keyword only at the start of a declaration). Values enter a range type through a literal that
+fits or through `e as Altitude`, which checks the bounds at `e`'s width (with `Panic`) unless
+inference already knows `e`'s interval fits `0 .. 50000`, in which case it has no `Panic`.
+Conversions out (`e as u16`, `e as i32`) work as for plain integers and preserve intervals that
+fit the target type.
+
+Inference tracks intervals alongside types from range types, literals, `let` bindings,
+bit-masks/shifts (`land`, `lsr`, `lsl`), wrapping/saturating arithmetic, and `if`/`case` joins
+(deliberately not from branch conditions like `if x < 10`, keeping types predictable; mutable
+`var`s keep their type's interval). For `+ - *`, when the operands share a base integer type and
+the result's interval fits it (for `usize`, `u32` so proofs hold on 32-bit targets too), the
+operation has no `Panic` and elaborates to `+% -% *%`; otherwise it stays checked and reports
+both intervals when a range-typed operand can overflow. Range types are erased to their base
+integer before Keel Core (`test/assurance/ranges.kl`).
+
 ## Expressions
 
 | Syntax | Core |
@@ -112,6 +130,7 @@ prints it, and means the same as leaving it out.
 | `/`, `%` | division truncating toward zero, remainder; panic on division by zero and `min / -1` |
 | `x land y`, `lor`, `lxor`, `lsl`, `lsr` | bitwise and, or, xor, shifts (logical for unsigned types, arithmetic for signed) |
 | `e as u8` | wrapping conversion between integer types |
+| `e as Altitude` | conversion to a range type: unchecked when `e`'s interval fits, otherwise checked with `Panic` |
 | `n as f64`, `x as i32` | integer to `f64` (rounded to nearest); `f64` to integer (toward zero, saturating, NaN gives 0) |
 | `s.thr_empty`, `s.raw`, `LineStatus(x)`, `LineStatus { thr_empty = 1 }` | bitdata field, raw value, from raw, from fields |
 | `+ - *`, `+% -% *%`, `+\| -\| *\|`, `+? -? *?` | checked, wrapping, saturating, Option arithmetic |
@@ -448,7 +467,7 @@ effect `Shared`:
 | Access | Type |
 |---|---|
 | `get(c)`, `set(c, v)` | `τ ! Shared`, `Unit ! Shared` |
-| `getAt(c, i)`, `setAt(c, i, v)` | the same, `! Shared, Panic`: an index of any integer type, panicking past the end (`arithmetic overflow: … in u64`, from computing the slot) |
+| `getAt(c, i)`, `setAt(c, i, v)` | the same, `! Shared, Panic`: an index of any integer type, panicking past the end (`arithmetic overflow: … in u64`, from computing the slot); drops the bounds check and `Panic` when `i`'s interval fits `0 .. n-1` |
 
 A cell isn't a value: `n + 1` with `n` a cell is an error that names the accesses. Accesses
 don't allocate, so they work in `!Alloc` code, and a function that reads a cell says

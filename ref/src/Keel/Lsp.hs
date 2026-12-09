@@ -237,6 +237,7 @@ hover overlay file line col = do
              , named w c
              ]
           ++ [w ++ " : " ++ prettyTy a ++ " ⇒ " ++ prettyTy b ++ "  (effect " ++ l ++ ")" | Effect l ops <- decls, (o, a, b) <- ops, named w o]
+          ++ ["type " ++ w ++ " = " ++ prettyTy (TInt it) ++ " in " ++ show lo ++ " .. " ++ show hi | RangeType rn it lo hi <- decls, named w rn]
 
 -- | Where the name under the cursor is declared: in this file, else in an imported module
 -- (the one its qualifier names, if it has one). On an @import@ line, the imported file.

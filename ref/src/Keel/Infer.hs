@@ -18,12 +18,14 @@
 -- unification; an effect variable is solved by the union of the effects flowing into it.
 module Keel.Infer (inferProgram, freeVars) where
 
+import Control.Applicative ((<|>))
 import Control.Monad (forM, forM_, unless, when, zipWithM, zipWithM_)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.State.Strict (StateT (..), evalStateT, get, gets, modify, put)
 import Data.Bits ((.&.))
 import Data.List (isPrefixOf)
 import Data.Map.Strict qualified as M
+import Data.Maybe (fromMaybe)
 import Data.Set qualified as S
 import Keel.Check (ErrKind (..), TypeError (..), atPos, recursiveGroups)
 import Keel.Syntax
@@ -36,12 +38,20 @@ data Sig = Sig
   , sDefs :: M.Map String Ty
   , sOps :: M.Map String (String, Ty, Ty) -- ^ operation ↦ (label, argument, result)
   , sBits :: BitsInfo
+  , sRanges :: RangeInfo
   , sCells :: M.Map String (Integer, IntTy, Maybe Integer) -- ^ 'cellSlots'
   , sQueues :: M.Map String (Integer, String, [(String, [IntTy])]) -- ^ queue ↦ (capacity, message type, its constructors)
   }
 
 -- | bitdata name ↦ (underlying integer, fields with low bit and width).
 type BitsInfo = M.Map String (IntTy, [(String, Int, Int)])
+
+-- | range type name ↦ (base integer, lo, hi).
+type RangeInfo = M.Map String (IntTy, Integer, Integer)
+
+-- | A closed integer interval [lo, hi]; ivRange is True when narrowed by a range type.
+data Iv = Iv {ivLo :: Integer, ivHi :: Integer, ivRange :: Bool}
+  deriving (Eq, Show)
 
 data St = St
   { stNext :: Int
@@ -51,6 +61,9 @@ data St = St
   , stBinders :: M.Map String Ty     -- ^ types of the binders of the current definition
   , stLits :: [Int]                  -- ^ type variables of width-inferred literals
   , stBits :: BitsInfo
+  , stRanges :: RangeInfo
+  , stPos :: Maybe Pos               -- ^ innermost source position
+  , stOverflows :: [(Maybe Pos, String)] -- ^ range-involved Panic causes in the current arrow
   }
 
 type I = StateT St (Either TypeError)
@@ -58,6 +71,7 @@ type I = StateT St (Either TypeError)
 data Env = Env
   { eSig :: Sig
   , eLocals :: M.Map String (String, Ty) -- ^ source name ↦ (core name, type)
+  , eIvs :: M.Map String Iv              -- ^ source name ↦ known interval (when integer-typed)
   , eRec :: S.Set String                 -- ^ recursive group of the current definition
   , eTv :: M.Map String Kind
   }
@@ -67,7 +81,12 @@ failWith k msg = lift (Left (TypeError k msg Nothing))
 
 -- | Run an inference step, attaching this position to its error if it has none.
 located :: Pos -> I a -> I a
-located p m = StateT $ \s -> atPos p (runStateT m s)
+located p m = do
+  old <- gets stPos
+  modify (\s -> s {stPos = Just p})
+  r <- StateT $ \s -> atPos p (runStateT m s)
+  modify (\s -> s {stPos = old})
+  pure r
 
 -- | Infer a surface program; the result is a λK₃ program for "Keel.Mono".compile.
 inferProgram :: Program -> Either TypeError Program
@@ -129,10 +148,11 @@ unAt (At _ e) = unAt e
 unAt e = e
 
 inferDecls :: M.Map String (Integer, String, [(String, [IntTy])]) -> [Decl] -> Term -> Either TypeError Program
-inferDecls queues userDecls main = evalStateT go (St 0 M.empty M.empty S.empty M.empty [] bitsInfo)
+inferDecls queues userDecls main = evalStateT go (St 0 M.empty M.empty S.empty M.empty [] bitsInfo rangeInfo Nothing [])
   where
     decls = optionDecl : arrayDecl : userDecls
     bitsInfo = M.fromList [(b, (it, fs)) | Bitdata b it fs <- userDecls]
+    rangeInfo = M.fromList [(r, (it, lo, hi)) | RangeType r it lo hi <- userDecls]
     sig =
       Sig
         { sData = M.fromList [(d, (lin, ps, cs)) | Data lin d ps cs <- decls]
@@ -141,21 +161,31 @@ inferDecls queues userDecls main = evalStateT go (St 0 M.empty M.empty S.empty M
         , sDefs = M.fromList [(f, t) | Def f t _ <- userDecls]
         , sOps = M.fromList [(op, (l, a, r)) | (l, ops) <- builtinEffects ++ [(l, os) | Effect l os <- decls], (op, a, r) <- ops]
         , sBits = bitsInfo
+        , sRanges = rangeInfo
         , sCells = cellSlots userDecls
         , sQueues = queues
         }
     groups = terminatingGroups userDecls (recursiveGroups userDecls)
+    resolve = resolveSurface bitsInfo rangeInfo
     go = do
+      forM_ [(n, it, lo, hi) | RangeType n it lo hi <- userDecls] $ \(n, it, lo, hi) -> do
+        let (tlo, thi) = intRange it
+        when (lo > hi) $
+          failWith Mismatch ("type " ++ n ++ ": lower bound " ++ show lo ++ " is greater than upper bound " ++ show hi)
+        when (lo < tlo || hi > thi) $
+          failWith Mismatch ("type " ++ n ++ ": " ++ show lo ++ ".." ++ show hi ++ " does not fit in " ++ prettyTy (TInt it))
       decls' <- forM userDecls $ \d -> case d of
         Def f t e -> do
           let (vs, _, body) = case t of
                 TForall vs' es' b -> (vs', es', b)
                 _ -> ([], [], t)
-              env = Env sig M.empty (M.findWithDefault S.empty f groups) (M.fromList vs)
+              env = Env sig M.empty M.empty (M.findWithDefault S.empty f groups) (M.fromList vs)
           startDef
-          (e', _) <- check env e body
-          Just . Def f (resolveBits bitsInfo t) <$> finish env e'
+          (e', eff, _) <- check env e body
+          when (panicE `S.member` eff) checkOverflows
+          Just . Def f (resolve t) <$> finish env e'
         Bitdata {} -> pure Nothing
+        RangeType {} -> pure Nothing
         Queue {} -> pure Nothing -- made into cells above
         -- ponytail: a cell element is one word slot, so at most 32 bits (or usize) to fit on
         -- RV32 too; i64 cells need two slots there.
@@ -164,14 +194,14 @@ inferDecls queues userDecls main = evalStateT go (St 0 M.empty M.empty S.empty M
           | v > snd (intRange it) -> failWith Mismatch ("cell " ++ n ++ ": " ++ show v ++ " does not fit in " ++ prettyTy (TInt it))
           | len == Just 0 -> failWith Mismatch ("cell " ++ n ++ ": an array cell needs at least one element")
           | otherwise -> pure (Just d)
-        Data lin n ps cs -> pure (Just (Data lin n ps [(c, map (resolveBits bitsInfo) fs) | (c, fs) <- cs]))
-        Codata n ps os -> pure (Just (Codata n ps [(o, resolveBits bitsInfo ot) | (o, ot) <- os]))
-        Effect l ops -> pure (Just (Effect l [(op, resolveBits bitsInfo a, resolveBits bitsInfo r) | (op, a, r) <- ops]))
+        Data lin n ps cs -> pure (Just (Data lin n ps [(c, map resolve fs) | (c, fs) <- cs]))
+        Codata n ps os -> pure (Just (Codata n ps [(o, resolve ot) | (o, ot) <- os]))
+        Effect l ops -> pure (Just (Effect l [(op, resolve a, resolve r) | (op, a, r) <- ops]))
       startDef
-      let env = Env sig M.empty S.empty M.empty
-      (m, _, _) <- infer env main
+      let env = Env sig M.empty M.empty S.empty M.empty
+      (m, _, _, _) <- infer env main
       Program [d | Just d <- decls'] <$> finish env m
-    startDef = modify (\s -> s {stUsed = M.keysSet (sDefs sig), stBinders = M.empty})
+    startDef = modify (\s -> s {stUsed = M.keysSet (sDefs sig), stBinders = M.empty, stOverflows = []})
 
 -- | How a cell is used, for errors.
 cellUse :: String -> Maybe Integer -> String
@@ -310,7 +340,8 @@ expand e0 = do
   pure (go S.empty e0)
 
 -- | @actual ⊆ expected@: labels not already in @expected@ flow into its first effect variable.
--- With no variable to absorb them, the core checker reports the missing effect.
+-- With no variable to absorb them, the core checker reports the missing effect — except when a
+-- range-typed operation caused an unexpected Panic, where inference has the intervals to explain it.
 effLE :: Eff -> Eff -> I ()
 effLE actual expected = do
   a <- expand actual
@@ -318,16 +349,31 @@ effLE actual expected = do
   let extra = a S.\\ e
   case filter isEffMeta (S.toList expected) of
     v : _ | not (S.null extra) -> modify (\s -> s {stEff = M.insertWith S.union (effId v) extra (stEff s)})
+    [] | panicE `S.member` extra -> checkOverflows
     _ -> pure ()
+
+checkOverflows :: I ()
+checkOverflows = do
+  ovs <- gets stOverflows
+  case reverse ovs of
+    (p, msg) : _ -> lift (Left (TypeError EffectMismatch msg p))
+    [] -> pure ()
+
+recordOverflow :: String -> I ()
+recordOverflow msg = do
+  p <- gets stPos
+  modify (\s -> s {stOverflows = (p, msg) : stOverflows s})
 
 bindMeta :: Int -> Ty -> I ()
 bindMeta n t = do
   t' <- zonk t
   when (occurs t') $ failWith Mismatch ("infinite type: ?" ++ show n ++ " = " ++ prettyTy t')
-  -- The type of an integer literal can only become an integer type: say so where it happens.
+  -- The type of an integer literal can only become an integer or range type: say so where it happens.
   lits <- gets stLits
+  ranges <- gets stRanges
   when (n `elem` lits) $ case t' of
     TInt _ -> pure ()
+    TData r [] | M.member r ranges -> pure ()
     TMeta m -> modify (\s -> s {stLits = m : stLits s})
     _ -> failWith Mismatch ("expected " ++ prettyTy t' ++ ", got an integer")
   modify (\s -> s {stTy = M.insert n t' (stTy s)})
@@ -379,55 +425,70 @@ rel sub a b = do
 -- | Bring a binder into scope under a name not yet taken in this definition.
 binder :: Env -> String -> Ty -> I (String, Env)
 binder env x t = do
+  zt <- zonk t
+  binderIv env x t (tyIv (sRanges (eSig env)) zt)
+
+-- | Like 'binder', with a known interval for an immutable local.
+binderIv :: Env -> String -> Ty -> Maybe Iv -> I (String, Env)
+binderIv env x t miv = do
   s <- get
   let x' = case dropWhile (`S.member` stUsed s) (x : [x ++ "~" ++ show i | i <- [1 :: Int ..]]) of
         n : _ -> n
         [] -> x -- unreachable: the candidates are infinite
+      ivs' = maybe (M.delete x) (M.insert x) miv (eIvs env)
   put s {stUsed = S.insert x' (stUsed s), stBinders = M.insert x' t (stBinders s)}
-  pure (x', env {eLocals = M.insert x (x', t) (eLocals env)})
+  pure (x', env {eLocals = M.insert x (x', t) (eLocals env), eIvs = ivs'})
 
 local :: Env -> String -> I (String, Ty)
 local env x = maybe (failWith NotAPlace (x ++ " is not a local variable")) pure (M.lookup x (eLocals env))
 
 -- Inference -------------------------------------------------------------------------------
 
-check :: Env -> Term -> Ty -> I (Term, Eff)
+check :: Env -> Term -> Ty -> I (Term, Eff, Maybe Iv)
 check env (At p e) expected = located p $ do
-  (e', eff) <- check env e expected
-  pure (At p e', eff)
+  (e', eff, iv) <- check env e expected
+  pure (At p e', eff, iv)
 check env tm expected = do
   ex <- shallow expected
   case (tm, ex) of
     (Lam x t b, TFun p e r) -> lamAgainst Lam x t b p e r
     (Lam x t b, TLFun p e r) -> lamAgainst Lam x t b p e r
-    (NumLit Nothing n, TInt _) -> pure (NumLit (Just ex) n, S.empty)
-    (If c (BoolLit False) (BoolLit True), _) | Just _ <- notLess c -> do
-      (tm', t, eff) <- infer env tm
+    (NumLit Nothing n, TInt _) -> pure (NumLit (Just ex) n, S.empty, Just (Iv n n False))
+    (NumLit Nothing n, TData r []) | Just (it, lo, hi) <- M.lookup r (sRanges sig) ->
+      if lo <= n && n <= hi
+        then pure (IntLit it n, S.empty, Just (Iv n n True))
+        else failWith Mismatch ("literal " ++ show n ++ " is out of range for " ++ r ++ " (" ++ show lo ++ ".." ++ show hi ++ ")")
+    (Prim op a b, TInt it) | isArithOrBit op -> do
+      (tm', t, eff, iv) <- inferPrim env (Just it) op a b
       rel True t ex
-      pure (tm', eff)
+      pure (tm', eff, iv)
+    (If c (BoolLit False) (BoolLit True), _) | Just _ <- notLess c -> do
+      (tm', t, eff, iv) <- infer env tm
+      rel True t ex
+      pure (tm', eff, iv)
     (Con c [] args, TData d tys) | Just (d', _) <- M.lookup c (sCons sig), d == d' -> conTerm c tys args
     (Cocase d [] bs, TData d' tys) | d == d' -> cocaseTerm d tys bs
     (If c a b, _) -> do
-      (c', ec) <- check env c TBool
-      (a', ea) <- check env a ex
-      (b', eb) <- check env b ex
-      pure (If c' a' b', S.unions [ec, ea, eb])
+      (c', ec, _) <- check env c TBool
+      (a', ea, iva) <- check env a ex
+      (b', eb, ivb) <- check env b ex
+      pure (If c' a' b', S.unions [ec, ea, eb], joinIv iva ivb)
     (Let x e b, _) -> do
-      (e', te, ee) <- infer env e
-      (x', env') <- binder env x te
-      (b', eb) <- check env' b ex
-      pure (Let x' e' b', ee <> eb)
+      (e', te, ee, ive) <- infer env e
+      (x', env') <- binderIv env x te (ive <|> tyIv (sRanges sig) te)
+      (b', eb, ivb) <- check env' b ex
+      pure (Let x' e' b', ee <> eb, ivb)
     (Seq a b, _) -> do
-      (a', ea) <- check env a TUnit
-      (b', eb) <- check env b ex
-      pure (Seq a' b', ea <> eb)
+      (a', ea, _) <- check env a TUnit
+      (b', eb, ivb) <- check env b ex
+      pure (Seq a' b', ea <> eb, ivb)
     (Case e alts, _)
       | Just q <- receiveOf env e -> receiveTerm env q alts >>= \r -> check env r ex
       | otherwise -> caseTerm e alts (Just ex)
     _ -> do
-      (tm', t, eff) <- infer env tm
+      (tm', t, eff, iv) <- infer env tm
       rel True t ex
-      pure (tm', eff)
+      pure (tm', eff, iv)
   where
     sig = eSig env
     lamAgainst mk x t b p e r = do
@@ -435,24 +496,27 @@ check env tm expected = do
       rel False t' p
       zt <- zonk t'
       (x', env') <- binder env x (content zt)
-      (b', eb) <- check env' b r
+      oldOv <- gets stOverflows
+      modify (\s -> s {stOverflows = []})
+      (b', eb, _) <- check env' b r
       effLE eb e
-      pure (mk x' t' b', S.empty)
+      modify (\s -> s {stOverflows = oldOv})
+      pure (mk x' t' b', S.empty, Nothing)
     conTerm c tys args = do
       (_, fields, tys') <- conInfo env c tys
       noFields c fields args
       rs <- zipWithM (check env) args (map (inst env c tys') fields)
-      pure (Con c tys' (map fst rs), S.unions (map snd rs))
+      pure (Con c tys' [e | (e, _, _) <- rs], S.unions [ef | (_, ef, _) <- rs], Nothing)
     cocaseTerm d tys bs = do
       (ps, obs) <- codataInfo env d
       bs' <- forM bs $ \(o, b) -> do
         ot <- maybe (failWith NonExhaustive (d ++ " has no observation " ++ o)) pure (lookup o obs)
-        (b', _) <- check env b (substTy (M.fromList (zip ps tys)) M.empty ot)
+        (b', _, _) <- check env b (substTy (M.fromList (zip ps tys)) M.empty ot)
         pure (o, b')
-      pure (Cocase d tys bs', S.empty)
+      pure (Cocase d tys bs', S.empty, Nothing)
     caseTerm e alts mex = do
-      (_, c', eff) <- caseOf env e alts mex
-      pure (c', eff)
+      (_, c', eff, iv) <- caseOf env e alts mex
+      pure (c', eff, iv)
 
 -- | The type a binder has: a reference parameter binds its contents.
 content :: Ty -> Ty
@@ -483,9 +547,9 @@ codataInfo :: Env -> String -> I ([String], [(String, Ty)])
 codataInfo env d = maybe (failWith Unbound ("codata " ++ d)) pure (M.lookup d (sCodata (eSig env)))
 
 -- | Infer a case expression; with an expected type, branches are checked against it.
-caseOf :: Env -> Term -> [(String, [String], Term)] -> Maybe Ty -> I (Ty, Term, Eff)
+caseOf :: Env -> Term -> [(String, [String], Term)] -> Maybe Ty -> I (Ty, Term, Eff, Maybe Iv)
 caseOf env e alts mex = do
-  (e0, te0, ee) <- infer env e
+  (e0, te0, ee, _) <- infer env e
   -- A case on a box is a case on its contents (how nested patterns look inside Box fields).
   (e', te) <- shallow te0 >>= \t -> pure (case t of { TBox c -> (Unbox e0, c); _ -> (e0, te0) })
   (c0, _, _) <- case alts of
@@ -504,14 +568,17 @@ caseOf env e alts mex = do
         | c == "_", null rest' = []
         | otherwise = [(c, xs, b)]
   rs <- forM (concatMap unlisted alts) $ \(c, xs, b) -> case c of
-    "_" -> (\(b', eb) -> (("_", [], b'), eb)) <$> check env b resTy
+    "_" -> (\(b', eb, iv) -> (("_", [], b'), eb, iv)) <$> check env b resTy
     _ -> do
      (_, fields, _) <- conInfo env c []
      when (length xs /= length fields) $ failWith Mismatch (c ++ ": wrong number of pattern variables")
      (xs', env') <- binders env (zip xs (map (inst env c tys) fields))
-     (b', eb) <- check env' b resTy
-     pure ((c, xs', b'), eb)
-  pure (resTy, Case e' (map fst rs), S.unions (ee : map snd rs))
+     (b', eb, iv) <- check env' b resTy
+     pure ((c, xs', b'), eb, iv)
+  let iv = case [i | (_, _, i) <- rs] of
+        [] -> Nothing
+        is -> foldr1 joinIv is
+  pure (resTy, Case e' [a | (a, _, _) <- rs], S.unions (ee : [ef | (_, ef, _) <- rs]), iv)
 
 binders :: Env -> [(String, Ty)] -> I ([String], Env)
 binders env [] = pure ([], env)
@@ -520,25 +587,27 @@ binders env ((x, t) : rest) = do
   (xs', env'') <- binders env' rest
   pure (x' : xs', env'')
 
-infer :: Env -> Term -> I (Term, Ty, Eff)
+infer :: Env -> Term -> I (Term, Ty, Eff, Maybe Iv)
 infer env tm = case tm of
   At p e -> located p $ do
-    (e', t, eff) <- infer env e
-    pure (At p e', t, eff)
+    (e', t, eff, iv) <- infer env e
+    pure (At p e', t, eff, iv)
   Var x
-    | Just (x', t) <- M.lookup x (eLocals env) -> pure (Var x', t, S.empty)
+    | Just (x', t) <- M.lookup x (eLocals env) -> do
+        zt <- zonk t
+        pure (Var x', t, S.empty, M.lookup x (eIvs env) <|> tyIv ranges zt)
     | Just t <- M.lookup x (sDefs sig) -> case t of
         TForall vs es body -> do
           tys <- mapM (const freshTy) vs
           effs <- mapM (const freshEff) es
           let ty = substTy (M.fromList (zip (map fst vs) tys)) (M.fromList (zip es (map S.singleton effs))) body
-          pure (TyApp x tys (map S.singleton effs), ty, diverge x)
-        _ -> pure (Var x, t, diverge x)
+          pure (TyApp x tys (map S.singleton effs), ty, diverge x, tyIv ranges ty)
+        _ -> pure (Var x, t, diverge x, tyIv ranges t)
     | M.member x (sOps sig) -> failWith Mismatch ("operation " ++ x ++ " must be applied: " ++ x ++ "(…)")
     | Just (_, _, len) <- M.lookup x (sCells sig) -> failWith Mismatch (cellUse x len)
     | Just AEmpty <- lookup x arrayOps -> do
         elemTy <- freshTy
-        pure (ArrayPrim AEmpty elemTy [], TData "Array" [elemTy], S.empty)
+        pure (ArrayPrim AEmpty elemTy [], TData "Array" [elemTy], S.empty, Nothing)
     | Just op <- lookup x arrayOps -> arrayArity op >>= \n -> failWith Mismatch (x ++ " must be applied to its " ++ show n ++ " arguments (std.array has it as a function)")
     | Just op <- lookup x floatOps -> failWith Mismatch (x ++ " must be applied to its " ++ show (length (fst (floatOpType op))) ++ " arguments (std.float has it as a function)")
     | otherwise -> failWith Unbound x
@@ -547,65 +616,96 @@ infer env tm = case tm of
       tys' <- mapM fill tys
       effs' <- if null effs then mapM (fmap S.singleton . const freshEff) es else pure effs
       let ty = substTy (M.fromList (zip (map fst vs) tys')) (M.fromList (zip es effs')) body
-      pure (TyApp f tys' effs', ty, diverge f)
+      pure (TyApp f tys' effs', ty, diverge f, tyIv ranges ty)
     _ -> failWith Mismatch (f ++ ": wrong type arguments")
-  UnitLit -> pure (tm, TUnit, S.empty)
-  BoolLit _ -> pure (tm, TBool, S.empty)
-  IntLit t _ -> pure (tm, TInt t, S.empty)
+  UnitLit -> pure (tm, TUnit, S.empty, Nothing)
+  BoolLit _ -> pure (tm, TBool, S.empty, Nothing)
+  IntLit t n -> pure (tm, TInt t, S.empty, Just (Iv n n False))
   NumLit Nothing n -> do
     m <- freshTy
     case m of
       TMeta k -> modify (\s -> s {stLits = k : stLits s})
       _ -> pure ()
-    pure (NumLit (Just m) n, m, S.empty)
-  NumLit (Just t) _ -> pure (tm, t, S.empty)
-  FloatLit _ _ -> pure (tm, TFloat, S.empty)
+    pure (NumLit (Just m) n, m, S.empty, Just (Iv n n False))
+  NumLit (Just t) n -> pure (tm, t, S.empty, Just (Iv n n False))
+  FloatLit _ _ -> pure (tm, TFloat, S.empty, Nothing)
   Convert to e -> do
-    (e', te, ee) <- infer env e
+    (e', te, ee, ive) <- infer env e
     zt <- zonk te
     case zt of
-      TInt _ -> pure (Convert to e', TInt to, ee)
-      TMeta _ -> pure (Convert to e', TInt to, ee) -- a literal: defaults to i64
-      TFloat -> pure (FloatPrim (FToInt to) [e'], TInt to, ee)
+      _ | Just base <- intBase ranges zt ->
+        let iv = case ive <|> tyIv ranges zt of
+              Just r | fitsIv r (intRange to) -> Just r
+              _ -> Just (fullIv to)
+         in pure (if base == to then e' else Convert to e', TInt to, ee, iv)
+      TMeta _ ->
+        let iv = case ive of
+              Just r | fitsIv r (intRange to) -> Just r
+              _ -> Just (fullIv to)
+         in pure (Convert to e', TInt to, ee, iv) -- a literal: defaults to i64
+      TFloat -> pure (FloatPrim (FToInt to) [e'], TInt to, ee, Just (fullIv to))
       _ -> failWith Mismatch ("conversion of non-integer " ++ prettyTy zt)
+  ConvertRange r e -> case M.lookup r ranges of
+    Nothing -> failWith Unbound ("range type " ++ r)
+    Just (it, lo, hi) -> do
+      (e', te, ee, ive) <- infer env e
+      zt <- zonk te
+      (srcTerm, srcIt, srcIv) <- case zt of
+        _ | Just base <- intBase ranges zt ->
+          pure (e', base, fromMaybe (fullIv base) (ive <|> tyIv ranges zt))
+        TMeta _ -> case ive of
+          Just iv@(Iv n n' _) | n == n' ->
+            let target = if fitsIv iv (lo, hi) then it else i64
+             in rel False zt (TInt target) >> pure (e', target, iv)
+          _ -> rel False zt (TInt it) >> pure (e', it, fullIv it)
+        TFloat -> pure (FloatPrim (FToInt it) [e'], it, fullIv it)
+        _ -> failWith Mismatch ("conversion of non-integer " ++ prettyTy zt)
+      if fitsIv srcIv (lo, hi)
+        then
+          let res = if srcIt == it then srcTerm else Convert it srcTerm
+           in pure (res, TData r [], ee, Just (srcIv {ivRange = True}))
+        else do
+          recordOverflow (descTerm e ++ " as " ++ r ++ " can fail: " ++ showIv srcIv ++ " does not fit " ++ show lo ++ ".." ++ show hi ++ "; this makes the function Panic")
+          (tmp, _) <- binder env "rng%" (TInt srcIt)
+          let (slo, shi) = intRange srcIt
+              panicVal = Convert it (Prim (Arith Checked Sub) (IntLit u8 0) (IntLit u8 1))
+              checked =
+                if hi < slo || lo > shi
+                  then Let tmp srcTerm panicVal
+                  else
+                    let lo' = max lo slo
+                        hi' = min hi shi
+                        okVal = if srcIt == it then Var tmp else Convert it (Var tmp)
+                        hiCheck = if hi' < shi then If (Prim Lt (IntLit srcIt hi') (Var tmp)) panicVal okVal else okVal
+                        loCheck = if lo' > slo then If (Prim Lt (Var tmp) (IntLit srcIt lo')) panicVal hiCheck else hiCheck
+                     in Let tmp srcTerm loCheck
+          pure (checked, TData r [], S.insert panicE ee, Just (Iv lo hi True))
   FloatPrim FOfInt [e] -> do
-    (e', te, ee) <- infer env e
+    (e', te, ee, _) <- infer env e
     zt <- zonk te
     case zt of
-      TInt _ -> pure (FloatPrim FOfInt [e'], TFloat, ee)
-      TMeta _ -> pure (FloatPrim FOfInt [e'], TFloat, ee)
+      _ | Just _ <- intBase ranges zt -> pure (FloatPrim FOfInt [e'], TFloat, ee, Nothing)
+      TMeta _ -> pure (FloatPrim FOfInt [e'], TFloat, ee, Nothing)
       TFloat -> failWith Mismatch "e as f64: e is already f64"
       _ -> failWith Mismatch ("conversion of non-integer " ++ prettyTy zt)
   -- a >= b and a <= b, which the parser wrote as not (a < b): at f64, IEEE's >=.
   FloatPrim FGe [a, b] -> do
-    (a', ta, ea) <- infer env a
-    (b', eb) <- check env b ta
+    (a', ta, ea, _) <- infer env a
+    (b', eb, _) <- checkCompat env a' ta b
     za <- zonk ta
-    pure (if za == TFloat then FloatPrim FGe [a', b'] else If (Prim Lt a' b') (BoolLit False) (BoolLit True), TBool, S.union ea eb)
+    pure (if za == TFloat then FloatPrim FGe [a', b'] else If (Prim Lt a' b') (BoolLit False) (BoolLit True), TBool, S.union ea eb, Nothing)
   If c (BoolLit False) (BoolLit True) | Just ge <- notLess c -> infer env ge
   FloatPrim op args -> infer env (foldl App (Var (concat [n | (n, o) <- floatOps, o == op])) args)
-  Prim op a b -> do
-    (a', ta, ea) <- infer env a
-    (b', eb) <- check env b ta
-    za <- zonk ta
-    let (t, extra) = case op of
-          Eq -> (TBool, S.empty)
-          Lt -> (TBool, S.empty)
-          Arith Checked _ | za == TFloat -> (ta, S.empty) -- IEEE: inf and NaN, no panics
-          Arith Checked _ -> (ta, S.singleton panicE)
-          Arith Optional _ -> (TData "Option" [ta], S.empty)
-          Arith _ _ -> (ta, S.empty)
-          Bits _ -> (ta, S.empty)
-    pure (Prim op a' b', t, S.unions [ea, eb, extra])
+  Prim op a b -> inferPrim env Nothing op a b
   If c a b -> do
-    (c', ec) <- check env c TBool
-    (a', ta, ea) <- infer env a
-    (b', eb) <- check env b ta
-    pure (If c' a' b', ta, S.unions [ec, ea, eb])
+    (c', ec, _) <- check env c TBool
+    (a', ta, ea, iva) <- infer env a
+    (b', eb, ivb) <- check env b ta
+    pure (If c' a' b', ta, S.unions [ec, ea, eb], joinIv iva ivb)
   Lam x t b -> lam Lam TFun x t b
   LLam x t b -> lam LLam TLFun x t b
   -- Cells: get(c), set(c, v), getAt(c, i), setAt(c, i, v) read and write word slots; an
-  -- index past the end panics (the checked subtraction that computes the slot).
+  -- index past the end panics unless its interval proves it fits 0..n-1.
   App (Var acc) a
     | acc `elem` ["get", "set", "getAt", "setAt"]
     , Nothing <- M.lookup acc (eLocals env)
@@ -616,27 +716,36 @@ infer env tm = case tm of
         let load s = Convert it (Perform "%cellLoad" s)
             store s v = Perform "%cellStore" (Pair s (Convert usize v))
             slot n i = Prim (Arith Checked Sub) (IntLit usize (off + n - 1)) (Prim (Arith Checked Sub) (IntLit usize (n - 1)) i)
+            safeSlot i = Prim (Arith Wrap Add) (IntLit usize off) i
             index i = case stripAt i of
               NumLit Nothing _ -> check env i (TInt usize)
               _ -> do
-                (i', ti, ei) <- infer env i
+                (i', ti, ei, ivi) <- infer env i
                 ti' <- zonk ti
-                case ti' of
-                  TInt _ -> pure (Convert usize i', ei)
-                  _ -> failWith Mismatch ("the index of " ++ acc ++ "(" ++ c ++ ", …) is a " ++ prettyTy ti' ++ ", not an integer")
+                case intBase ranges ti' of
+                  Just base -> pure (if base == usize then i' else Convert usize i', ei, ivi <|> tyIv ranges ti')
+                  Nothing -> failWith Mismatch ("the index of " ++ acc ++ "(" ++ c ++ ", …) is a " ++ prettyTy ti' ++ ", not an integer")
             shared = S.singleton sharedE
+            indexed n i = do
+              (i', ei, ivi) <- index i
+              let safe = maybe False (\iv -> fitsIv iv (0, n - 1)) ivi
+              unless safe $ case ivi of
+                Just iv | ivRange iv ->
+                  recordOverflow (acc ++ "(" ++ c ++ ", " ++ descTerm i ++ ") can be out of bounds: " ++ showIv iv ++ " does not fit 0.." ++ show (n - 1) ++ "; this makes the function Panic")
+                _ -> pure ()
+              pure (if safe then safeSlot i' else slot n i', if safe then shared <> ei else S.insert panicE (shared <> ei))
         case (acc, len, args) of
-          ("get", Nothing, []) -> pure (load (IntLit usize off), TInt it, shared)
+          ("get", Nothing, []) -> pure (load (IntLit usize off), TInt it, shared, Just (fullIv it))
           ("set", Nothing, [v]) -> do
-            (v', ev) <- check env v (TInt it)
-            pure (store (IntLit usize off) v', TUnit, shared <> ev)
+            (v', ev, _) <- check env v (TInt it)
+            pure (store (IntLit usize off) v', TUnit, shared <> ev, Nothing)
           ("getAt", Just n, [i]) -> do
-            (i', ei) <- index i
-            pure (load (slot n i'), TInt it, S.insert panicE (shared <> ei))
+            (s, ef) <- indexed n i
+            pure (load s, TInt it, ef, Just (fullIv it))
           ("setAt", Just n, [i, v]) -> do
-            (i', ei) <- index i
-            (v', ev) <- check env v (TInt it)
-            pure (store (slot n i') v', TUnit, S.insert panicE (shared <> ei <> ev))
+            (s, ef) <- indexed n i
+            (v', ev, _) <- check env v (TInt it)
+            pure (store s v', TUnit, ef <> ev, Nothing)
           _ -> failWith Mismatch (cellUse c len)
   -- post(q, C(e, …)) (spec/surface.md, "Queues"): the arguments, then the tag and fields
   -- in the slot at head, then head moves on; a full queue counts the message as lost.
@@ -665,7 +774,7 @@ infer env tm = case tm of
                     : [store (at ("f" ++ show i)) (Var x) | (i, x) <- zip [0 :: Int ..] xs]
                     ++ [store (IntLit usize (off "head")) (wrapAdd (Var h))]
               body = Let h (load "head") (If full (store (IntLit usize (off "lost")) (wrapAdd (load "lost"))) put')
-          pure (foldr (\(x, (e', _)) b -> Let x e' b) body (zip xs rs), TUnit, S.insert sharedE (S.unions (map snd rs)))
+          pure (foldr (\(x, (e', _, _)) b -> Let x e' b) body (zip xs rs), TUnit, S.insert sharedE (S.unions [ef | (_, ef, _) <- rs]), Nothing)
         _ -> failWith Mismatch ("post(" ++ q ++ ", m): m is a " ++ d ++ " constructor written out there, as in post(" ++ q ++ ", " ++ concat (take 1 (map fst cs)) ++ "(…))")
   App (Var "receive") a
     | Nothing <- M.lookup "receive" (eLocals env)
@@ -676,21 +785,21 @@ infer env tm = case tm of
     | Nothing <- M.lookup op (eLocals env)
     , not (M.member op (sDefs sig))
     , Just (l, ta, tr) <- M.lookup op (sOps sig) -> do
-        (a', ea) <- check env a ta
-        pure (Perform op a', tr, S.insert l ea)
+        (a', ea, _) <- check env a ta
+        pure (Perform op a', tr, S.insert l ea, tyIv ranges tr)
   Perform op a -> infer env (App (Var op) a)
   ArrayPrim op _ args -> infer env (foldl App (Var (concat [n | (n, o) <- arrayOps, o == op])) args)
   ArrayLit t args -> do
     rs <- mapM (\a -> check env a t) args
-    pure (ArrayLit t (map fst rs), TData "Array" [t], S.unions (map snd rs))
+    pure (ArrayLit t [e | (e, _, _) <- rs], TData "Array" [t], S.unions [ef | (_, ef, _) <- rs], Nothing)
   -- arena f is typed as f (); Lower checks that nothing allocated inside can escape.
   App (Var x) f
     | Nothing <- M.lookup x (eLocals env)
     , not (M.member x (sDefs sig))
     , Just AArena <- lookup x arrayOps -> do
-        (call, r, eff) <- infer env (App f UnitLit)
+        (call, r, eff, iv) <- infer env (App f UnitLit)
         case call of
-          App f' _ -> pure (ArrayPrim AArena r [f'], r, eff)
+          App f' _ -> pure (ArrayPrim AArena r [f'], r, eff, iv)
           _ -> failWith Mismatch "arena takes a function of Unit: arena (\\u. e)"
   App _ _
     | (Var x, args) <- appSpine tm
@@ -701,7 +810,7 @@ infer env tm = case tm of
         when (length args /= length tys) $
           failWith Mismatch (x ++ " takes " ++ show (length tys) ++ " arguments, given " ++ show (length args))
         rs <- zipWithM (check env) args tys
-        pure (FloatPrim op (map fst rs), r, S.unions (map snd rs))
+        pure (FloatPrim op [e | (e, _, _) <- rs], r, S.unions [ef | (_, ef, _) <- rs], tyIv ranges r)
   App _ _
     | (Var x, args) <- appSpine tm
     , Nothing <- M.lookup x (eLocals env)
@@ -712,9 +821,10 @@ infer env tm = case tm of
         when (length args /= length tys) $
           failWith Mismatch (x ++ " takes " ++ show (length tys) ++ " arguments, given " ++ show (length args))
         rs <- zipWithM (check env) args tys
-        pure (ArrayPrim op elemTy (map fst rs), r, S.unions (eff : map snd rs))
+        zr <- zonk r
+        pure (ArrayPrim op elemTy [e | (e, _, _) <- rs], r, S.unions (eff : [ef | (_, ef, _) <- rs]), tyIv ranges zr)
   App f a -> do
-    (f', tf, ef) <- infer env f
+    (f', tf, ef, _) <- infer env f
     tf' <- shallow tf
     (p, latent, r) <- case tf' of
       TFun p e r -> pure (p, e, r)
@@ -731,113 +841,117 @@ infer env tm = case tm of
     (a', ea) <- case a of
       Borrow x -> borrow TRef Borrow x p
       BorrowMut x -> borrow TMut BorrowMut x p
-      _ -> check env a p
-    pure (App f' a', r, S.unions [ef, ea, latent])
+      _ -> (\(e', eff, _) -> (e', eff)) <$> check env a p
+    zr <- zonk r
+    pure (App f' a', r, S.unions [ef, ea, latent], tyIv ranges zr)
   Let x e b -> do
-    (e', te, ee) <- infer env e
-    (x', env') <- binder env x te
-    (b', tb, eb) <- infer env' b
-    pure (Let x' e' b', tb, ee <> eb)
+    (e', te, ee, ive) <- infer env e
+    (x', env') <- binderIv env x te (ive <|> tyIv ranges te)
+    (b', tb, eb, ivb) <- infer env' b
+    pure (Let x' e' b', tb, ee <> eb, ivb)
   LetVar x e b -> do
-    (e', te, ee) <- infer env e
+    (e', te, ee, _) <- infer env e
     (x', env') <- binder env x te
-    (b', tb, eb) <- infer env' b
-    pure (LetVar x' e' b', tb, ee <> eb)
+    (b', tb, eb, ivb) <- infer env' b
+    pure (LetVar x' e' b', tb, ee <> eb, ivb)
   Assign x e -> do
     (x', t) <- local env x
-    (e', ee) <- check env e t
-    pure (Assign x' e', TUnit, ee)
+    (e', ee, _) <- check env e t
+    pure (Assign x' e', TUnit, ee, Nothing)
   Seq a b -> do
-    (a', ea) <- check env a TUnit
-    (b', tb, eb) <- infer env b
-    pure (Seq a' b', tb, ea <> eb)
+    (a', ea, _) <- check env a TUnit
+    (b', tb, eb, ivb) <- infer env b
+    pure (Seq a' b', tb, ea <> eb, ivb)
   -- Status(x): a bitdata value from its raw integer.
   Con c [] [x] | Just (it, _) <- M.lookup c (sBits sig) -> do
-    (x', ex) <- check env x (TInt it)
-    pure (x', TData c [], ex)
+    (x', ex, _) <- check env x (TInt it)
+    pure (x', TData c [], ex, Nothing)
   BitsLit b fs -> case M.lookup b (sBits sig) of
     Nothing -> failWith Unbound ("bitdata " ++ b)
     Just (it, fields) -> do
       parts <- forM fs $ \(f, e) -> case [(lo, w) | (f', lo, w) <- fields, f' == f] of
         (lo, w) : _ -> do
-          (e', ee) <- check env e (TInt it)
+          (e', ee, _) <- check env e (TInt it)
           pure (Prim (Bits Shl) (Prim (Bits And) e' (IntLit it (mask w))) (IntLit it (toInteger lo)), ee)
         [] -> failWith Unbound (b ++ " has no field " ++ f)
-      pure (foldl (Prim (Bits Or)) (IntLit it 0) (map fst parts), TData b [], S.unions (map snd parts))
+      pure (foldl (Prim (Bits Or)) (IntLit it 0) (map fst parts), TData b [], S.unions (map snd parts), Nothing)
   Con c tys args -> do
     (d, fields, tys') <- conInfo env c tys
     noFields c fields args
     rs <- zipWithM (check env) args (map (inst env c tys') fields)
-    pure (Con c tys' (map fst rs), TData d tys', S.unions (map snd rs))
+    pure (Con c tys' [e | (e, _, _) <- rs], TData d tys', S.unions [ef | (_, ef, _) <- rs], Nothing)
   Case e alts | Just q <- receiveOf env e -> receiveTerm env q alts >>= infer env
   Case e alts -> do
-    (t, c', eff) <- caseOf env e alts Nothing
-    pure (c', t, eff)
+    (t, c', eff, iv) <- caseOf env e alts Nothing
+    pure (c', t, eff, iv)
   Box e -> do
-    (e', t, eff) <- infer env e
-    pure (Box e', TBox t, eff)
+    (e', t, eff, _) <- infer env e
+    pure (Box e', TBox t, eff, Nothing)
   Unbox e -> do
-    (e', t, eff) <- infer env e
+    (e', t, eff, _) <- infer env e
     m <- freshTy
     rel False t (TBox m)
-    pure (Unbox e', m, eff)
+    zm <- zonk m
+    pure (Unbox e', m, eff, tyIv ranges zm)
   Pair a b -> do
-    (a', ta, ea) <- infer env a
-    (b', tb, eb) <- infer env b
-    pure (Pair a' b', TPair ta tb, ea <> eb)
+    (a', ta, ea, _) <- infer env a
+    (b', tb, eb, _) <- infer env b
+    pure (Pair a' b', TPair ta tb, ea <> eb, Nothing)
   LetPair x y e b -> do
-    (e', te, ee) <- infer env e
+    (e', te, ee, _) <- infer env e
     m1 <- freshTy
     m2 <- freshTy
     rel False te (TPair m1 m2)
     (x', env1) <- binder env x m1
     (y', env') <- binder env1 y m2
-    (b', tb, eb) <- infer env' b
-    pure (LetPair x' y' e' b', tb, ee <> eb)
+    (b', tb, eb, ivb) <- infer env' b
+    pure (LetPair x' y' e' b', tb, ee <> eb, ivb)
   Handle l body cs -> do
-    (b', tb, eb) <- infer env body
+    (b', tb, eb, ivb) <- infer env body
     cs' <- forM cs $ \(op, x, e) -> do
       (_, ta, tr) <- maybe (failWith Unbound ("operation " ++ op)) pure (M.lookup op (sOps sig))
       (x', env') <- binder env x ta
-      (e', ee) <- check env' e tr
+      (e', ee, _) <- check env' e tr
       pure ((op, x', e'), ee)
     eb' <- expand eb
-    pure (Handle l b' (map fst cs'), tb, S.unions (S.delete l eb' : map snd cs'))
+    pure (Handle l b' (map fst cs'), tb, S.unions (S.delete l eb' : map snd cs'), ivb)
   Cocase d tys bs -> do
     (ps, _) <- codataInfo env d
     tys' <- if null tys then mapM (const freshTy) ps else mapM fill tys
-    (tm', _) <- check env (Cocase d [] bs) (TData d tys')
-    pure (tm', TData d tys', S.empty)
+    (tm', _, _) <- check env (Cocase d [] bs) (TData d tys')
+    pure (tm', TData d tys', S.empty, Nothing)
   Proj e o -> do
-    (e', te, ee) <- infer env e
+    (e', te, ee, _) <- infer env e
     zt <- zonk te
     case zt of
       TData b []
         | Just (it, fields) <- M.lookup b (sBits sig) -> case [(lo, w) | (f, lo, w) <- fields, f == o] of
-            _ | o == "raw" -> pure (e', TInt it, ee)
-            (lo, w) : _ -> pure (Prim (Bits And) (Prim (Bits Shr) e' (IntLit it (toInteger lo))) (IntLit it (mask w)), TInt it, ee)
+            _ | o == "raw" -> pure (e', TInt it, ee, Just (fullIv it))
+            (lo, w) : _ -> pure (Prim (Bits And) (Prim (Bits Shr) e' (IntLit it (toInteger lo))) (IntLit it (mask w)), TInt it, ee, Just (Iv 0 (mask w) False))
             [] -> failWith Unbound (b ++ " has no field " ++ o)
       TData d tys
         | Just (ps, obs) <- M.lookup d (sCodata sig)
         , Just t <- lookup o obs ->
-            pure (Proj e' o, substTy (M.fromList (zip ps tys)) M.empty t, ee)
+            let rt = substTy (M.fromList (zip ps tys)) M.empty t
+             in pure (Proj e' o, rt, ee, tyIv ranges rt)
       _ -> failWith Mismatch ("can't tell the type before ." ++ o ++ " (got " ++ prettyTy zt ++ "); add a type annotation")
   Borrow x -> do
     (x', t) <- local env x
-    pure (Borrow x', t, S.empty) -- outside an argument: rejected later (RefEscape)
+    pure (Borrow x', t, S.empty, M.lookup x (eIvs env)) -- outside an argument: rejected later (RefEscape)
   BorrowMut x -> do
     (x', t) <- local env x
-    pure (BorrowMut x', t, S.empty)
+    pure (BorrowMut x', t, S.empty, M.lookup x (eIvs env))
   where
     sig = eSig env
+    ranges = sRanges sig
     diverge x = if x `S.member` eRec env then S.singleton divergeE else S.empty
 
     lam mk arrow x t b = do
       t' <- fill t
       (x', env') <- binder env x (content t')
-      (b', tb, eb) <- infer env' b
+      (b', tb, eb, _) <- infer env' b
       -- An arrow nobody wrote allows Alloc, as a written one does (implicitAlloc).
-      pure (mk x' t' b', arrow t' (S.insert allocE eb) tb, S.empty)
+      pure (mk x' t' b', arrow t' (S.insert allocE eb) tb, S.empty, Nothing)
 
     -- A borrow argument: the parameter must be a reference to the variable's type.
     borrow refTy ctor x p = do
@@ -877,7 +991,8 @@ finalTy :: Ty -> I Ty
 finalTy t = do
   z <- zonk t
   bits <- gets stBits
-  resolveBits bits <$> deflt z
+  ranges <- gets stRanges
+  resolveSurface bits ranges <$> deflt z
   where
     deflt u = case u of
       TMeta _ -> pure TUnit
@@ -897,6 +1012,7 @@ finalEff e = do
 
 zonkTerm :: Term -> I Term
 zonkTerm tm = do
+  ranges <- gets stRanges
   here <- case tm of
     Lam x t b -> (\t' -> Lam x t' b) <$> finalTy t
     LLam x t b -> (\t' -> LLam x t' b) <$> finalTy t
@@ -909,6 +1025,10 @@ zonkTerm tm = do
       z <- zonk t
       case z of
         TInt it -> pure (IntLit it n)
+        TData r [] | Just (it, lo, hi) <- M.lookup r ranges ->
+          if lo <= n && n <= hi
+            then pure (IntLit it n)
+            else failWith Mismatch ("literal " ++ show n ++ " is out of range for " ++ r ++ " (" ++ show lo ++ ".." ++ show hi ++ ")")
         TMeta _ -> pure (IntLit i64 n)
         _ -> failWith Mismatch ("integer literal " ++ show n ++ " used as " ++ prettyTy z)
     NumLit Nothing n -> pure (IntLit i64 n)
@@ -919,10 +1039,11 @@ zonkTerm tm = do
 mask :: Int -> Integer
 mask w = 2 ^ w - 1
 
--- | bitdata types are their underlying integers in the output.
-resolveBits :: BitsInfo -> Ty -> Ty
-resolveBits bits t = case t of
+-- | bitdata and range types are their underlying integers in the output.
+resolveSurface :: BitsInfo -> RangeInfo -> Ty -> Ty
+resolveSurface bits ranges t = case t of
   TData b [] | Just (it, _) <- M.lookup b bits -> TInt it
+  TData r [] | Just (it, _, _) <- M.lookup r ranges -> TInt it
   TFun a e r -> TFun (go a) e (go r)
   TLFun a e r -> TLFun (go a) e (go r)
   TData d as -> TData d (map go as)
@@ -933,7 +1054,171 @@ resolveBits bits t = case t of
   TForall vs es b -> TForall vs es (go b)
   _ -> t
   where
-    go = resolveBits bits
+    go = resolveSurface bits ranges
+
+-- Range intervals -------------------------------------------------------------------------
+
+-- | Smallest and largest values an integer type fits portably (usize must fit u32 too, for RV32).
+safeRange :: IntTy -> (Integer, Integer)
+safeRange (IntTy False 0) = intRange u32
+safeRange it = intRange it
+
+fullIv :: IntTy -> Iv
+fullIv it = let (lo, hi) = intRange it in Iv lo hi False
+
+fitsIv :: Iv -> (Integer, Integer) -> Bool
+fitsIv (Iv lo hi _) (tlo, thi) = tlo <= lo && hi <= thi
+
+joinIv :: Maybe Iv -> Maybe Iv -> Maybe Iv
+joinIv (Just (Iv a b r1)) (Just (Iv c d r2)) = Just (Iv (min a c) (max b d) (r1 || r2))
+joinIv _ _ = Nothing
+
+clampIv :: Iv -> (Integer, Integer) -> Iv
+clampIv (Iv lo hi r) (tlo, thi) = Iv (max tlo (min thi lo)) (max tlo (min thi hi)) r
+
+tyIv :: RangeInfo -> Ty -> Maybe Iv
+tyIv ranges t = case t of
+  TInt it -> Just (fullIv it)
+  TData r [] | Just (_, lo, hi) <- M.lookup r ranges -> Just (Iv lo hi True)
+  _ -> Nothing
+
+intBase :: RangeInfo -> Ty -> Maybe IntTy
+intBase ranges t = case t of
+  TInt it -> Just it
+  TData r [] | Just (it, _, _) <- M.lookup r ranges -> Just it
+  _ -> Nothing
+
+isArithOrBit :: Prim -> Bool
+isArithOrBit (Arith ov _) = ov /= Optional
+isArithOrBit (Bits _) = True
+isArithOrBit _ = False
+
+arithIv :: ArithOp -> Iv -> Iv -> Iv
+arithIv op (Iv alo ahi r1) (Iv blo bhi r2) = case op of
+  Add -> Iv (alo + blo) (ahi + bhi) r
+  Sub -> Iv (alo - bhi) (ahi - blo) r
+  Mul -> let ps = [alo * blo, alo * bhi, ahi * blo, ahi * bhi] in Iv (minimum ps) (maximum ps) r
+  _ -> Iv alo ahi r
+  where
+    r = r1 || r2
+
+bitIv :: BitOp -> IntTy -> Maybe Iv -> Maybe Iv -> Maybe Iv
+bitIv bop it (Just (Iv alo ahi ar)) (Just (Iv blo bhi br)) = case bop of
+  And | blo == bhi, blo >= 0 -> Just (Iv 0 (if alo >= 0 then min ahi blo else blo) r)
+  And | alo == ahi, alo >= 0 -> Just (Iv 0 (if blo >= 0 then min bhi alo else alo) r)
+  Shr | blo == bhi, blo >= 0, blo < toInteger w ->
+    let d = 2 ^ blo
+     in Just (Iv (alo `div` d) (ahi `div` d) r)
+  Shl | blo == bhi, blo >= 0, blo < toInteger w, alo >= 0 ->
+    let m = 2 ^ blo
+        res = Iv (alo * m) (ahi * m) r
+     in if fitsIv res (safeRange it) then Just res else Just (fullIv it)
+  _ -> Just (fullIv it)
+  where
+    w = if bits it == 0 then 32 else bits it
+    r = ar || br
+bitIv _ it _ _ = Just (fullIv it)
+
+arithSym :: ArithOp -> String
+arithSym op = case op of Add -> "+"; Sub -> "-"; Mul -> "*"; Div -> "/"; Rem -> "%"
+
+showIv :: Iv -> String
+showIv (Iv lo hi _) = show lo ++ ".." ++ show hi
+
+descTerm :: Term -> String
+descTerm tm = case stripAt tm of
+  Var x -> x
+  NumLit _ n -> show n
+  IntLit _ n -> show n
+  Convert it e -> descTerm e ++ " as " ++ prettyTy (TInt it)
+  ConvertRange r e -> descTerm e ++ " as " ++ r
+  Prim (Arith _ op) a b -> descTerm a ++ " " ++ arithSym op ++ " " ++ descTerm b
+  _ -> "expression"
+
+-- | Check the right operand of a binary primitive against the left's type, allowing two range
+-- types (or a range type and a plain integer / literal) with the same base integer type.
+checkCompat :: Env -> Term -> Ty -> Term -> I (Term, Eff, Maybe Iv)
+checkCompat env a' ta (At p b) = located p $ do
+  (b', eb, ivb) <- checkCompat env a' ta b
+  pure (At p b', eb, ivb)
+checkCompat env _ ta b = do
+  let ranges = sRanges (eSig env)
+  za <- zonk ta
+  case za of
+    _ | Just it <- intBase ranges za -> case stripAt b of
+      NumLit Nothing _ -> check env b (TInt it)
+      _ -> do
+        (b', tb, eb, ivb) <- infer env b
+        zb <- zonk tb
+        case zb of
+          _ | Just it' <- intBase ranges zb ->
+            if it' == it
+              then pure (b', eb, ivb <|> tyIv ranges zb)
+              else failWith Mismatch ("expected " ++ prettyTy (TInt it) ++ ", got " ++ prettyTy zb)
+          TMeta _ -> rel False tb (TInt it) >> pure (b', eb, ivb <|> Just (fullIv it))
+          _ -> rel False tb za >> pure (b', eb, ivb)
+    TMeta _ -> do
+      (b', tb, eb, ivb) <- infer env b
+      zb <- zonk tb
+      case intBase ranges zb of
+        Just it -> rel False ta (TInt it) >> pure (b', eb, ivb <|> tyIv ranges zb)
+        Nothing -> rel False tb ta >> pure (b', eb, ivb)
+    _ -> check env b ta
+
+-- | Infer a binary primitive, proving checked + - * overflow-free when the operands' intervals fit.
+inferPrim :: Env -> Maybe IntTy -> Prim -> Term -> Term -> I (Term, Ty, Eff, Maybe Iv)
+inferPrim env hint op a b = do
+  let ranges = sRanges (eSig env)
+  (a', ta, ea, iva) <- case (hint, stripAt a) of
+    (Just it, NumLit Nothing _) -> do
+      (a1, ea1, iva1) <- check env a (TInt it)
+      pure (a1, TInt it, ea1, iva1)
+    _ -> infer env a
+  (b', eb, ivb) <- checkCompat env a' ta b
+  za <- zonk ta
+  case intBase ranges za of
+    Just it -> do
+      let aIv = iva <|> tyIv ranges za
+          bIv = ivb <|> Just (fullIv it)
+          baseEff = ea <> eb
+      case op of
+        Eq -> pure (Prim op a' b', TBool, baseEff, Nothing)
+        Lt -> pure (Prim op a' b', TBool, baseEff, Nothing)
+        Arith Checked aop | aop `elem` [Add, Sub, Mul] -> case (aIv, bIv) of
+          (Just ia, Just ib) ->
+            let r = arithIv aop ia ib
+             in if fitsIv r (safeRange it)
+                  then pure (Prim (Arith Wrap aop) a' b', TInt it, baseEff, Just r)
+                  else do
+                    when (ivRange r) $ do
+                      let (_, thi) = safeRange it
+                          extreme = if ivHi r > thi then ivHi r else ivLo r
+                      recordOverflow (descTerm a ++ " " ++ arithSym aop ++ " " ++ descTerm b ++ " can overflow " ++ prettyTy (TInt it) ++ ": " ++ showIv ia ++ " " ++ arithSym aop ++ " " ++ showIv ib ++ " reaches " ++ show extreme ++ "; this makes the function Panic")
+                    pure (Prim op a' b', TInt it, S.insert panicE baseEff, Just (fullIv it))
+          _ -> pure (Prim op a' b', TInt it, S.insert panicE baseEff, Just (fullIv it))
+        Arith Checked _ -> pure (Prim op a' b', TInt it, S.insert panicE baseEff, Just (fullIv it))
+        Arith Wrap aop ->
+          let iv = case arithIv aop <$> aIv <*> bIv of
+                Just r | fitsIv r (intRange it) -> Just r
+                _ -> Just (fullIv it)
+           in pure (Prim op a' b', TInt it, baseEff, iv)
+        Arith Saturate aop ->
+          let iv = case arithIv aop <$> aIv <*> bIv of
+                Just r -> Just (clampIv r (intRange it))
+                _ -> Just (fullIv it)
+           in pure (Prim op a' b', TInt it, baseEff, iv)
+        Arith Optional _ -> pure (Prim op a' b', TData "Option" [TInt it], baseEff, Nothing)
+        Bits bop -> pure (Prim op a' b', TInt it, baseEff, bitIv bop it aIv bIv)
+    Nothing -> do
+      let (t, extra) = case op of
+            Eq -> (TBool, S.empty)
+            Lt -> (TBool, S.empty)
+            Arith Checked _ | za == TFloat -> (ta, S.empty) -- IEEE: inf and NaN, no panics
+            Arith Checked _ -> (ta, S.singleton panicE)
+            Arith Optional _ -> (TData "Option" [ta], S.empty)
+            Arith _ _ -> (ta, S.empty)
+            Bits _ -> (ta, S.empty)
+      pure (Prim op a' b', t, S.unions [ea, eb, extra], Nothing)
 
 -- | λ captures a linear value ⇒ λ°.
 linearize :: Env -> M.Map String Ty -> Term -> Term

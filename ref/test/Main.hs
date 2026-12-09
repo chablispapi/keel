@@ -90,4 +90,24 @@ positionCases =
     , PlaceCapture
     , (1, 33)
     )
+  , ( "position: range overflow in addition"
+    , "type Altitude = u16 in 0 .. 50000\ndef bad : Altitude -> Altitude ->{!Alloc} u16 = \\a b. a + b\nmain = bad 1 2\n"
+    , EffectMismatch
+    , (2, 55)
+    )
+  , ( "position: range conversion can fail"
+    , "type Altitude = u16 in 0 .. 50000\ndef bad : u16 ->{!Alloc} Altitude = \\x. x as Altitude\nmain = (bad 1) as u16\n"
+    , EffectMismatch
+    , (2, 41)
+    )
+  , ( "position: range literal out of bounds"
+    , "type Altitude = u16 in 0 .. 50000\ndef use : Altitude ->{!Alloc} u16 = \\a. a as u16\nmain = use 50001\n"
+    , Mismatch
+    , (3, 8)
+    )
+  , ( "position: range cell index out of bounds"
+    , "type BadIdx = usize in 0 .. 4\ncell buf : [u8; 4]\ndef bad : BadIdx ->{Shared, !Alloc} u8 = \\i. getAt(buf, i)\nmain = bad 0\n"
+    , EffectMismatch
+    , (3, 46)
+    )
   ]

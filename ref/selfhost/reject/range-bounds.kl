@@ -1,0 +1,4 @@
+-- Range bounds must fit the base integer type.
+type Bad = u16 in 0 .. 70000
+
+main = 0

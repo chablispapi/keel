@@ -158,7 +158,7 @@ def term : Res -> List (List u8) -> Term ->{Diverge} Term =
     | ESeq(a, b) -> ESeq(box (term r bound (unbox a)), box (term r bound (unbox b)))
     | EIf(c, a, b) -> EIf(box (term r bound (unbox c)), box (term r bound (unbox a)), box (term r bound (unbox b)))
     | EPrim(op, a, b) -> EPrim(op, box (term r bound (unbox a)), box (term r bound (unbox b)))
-    | EConvert(to, e) -> EConvert(to, box (term r bound (unbox e)))
+    | EConvert(to, e) -> EConvert(if isPrimConv to then to else name r to, box (term r bound (unbox e)))
     | EBox(e) -> EBox(box (term r bound (unbox e)))
     | EUnbox(e) -> EUnbox(box (term r bound (unbox e)))
     | EPair(a, b) -> EPair(box (term r bound (unbox a)), box (term r bound (unbox b)))
@@ -184,7 +184,11 @@ def decl : Res -> Decl ->{Diverge} Decl =
     | DDef(f, t, e) -> DDef(plain r f, ty r t, term r Nil e)
     | DBitdata(n, it, fs) -> DBitdata(plain r n, it, fs)
     | DCell(n, it, isArr, len, v) -> DCell(plain r n, it, isArr, len, v)
-    | DQueue(n, dn, len) -> DQueue(plain r n, name r dn, len) }
+    | DQueue(n, dn, len) -> DQueue(plain r n, name r dn, len)
+    | DRange(n, it, loNeg, lo, hiNeg, hi) -> DRange(plain r n, it, loNeg, lo, hiNeg, hi) }
+
+def isPrimConv : List u8 ->{Diverge} Bool =
+  \t. checker.elem t (string.split ' ' "i8 i16 i32 i64 u8 u16 u32 u64 usize f64")
 
 -- A module's declarations and main, under program-wide names.
 def resolve : Scope -> (List u8, (List u8, Module)) ->{Diverge} (List Decl, Option Term) =

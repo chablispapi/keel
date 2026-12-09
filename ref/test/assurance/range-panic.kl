@@ -1,0 +1,11 @@
+-- A checked conversion e as R panics when e's runtime value is out of range (checked before
+-- narrowing, so 65536i64 does not wrap to 0 and silently pass as u16 in 0..4095).
+
+type Reading = u16 in 0 .. 4095
+
+def toReading : i64 ->{Panic, !Alloc} Reading = \x. x as Reading
+
+main =
+  out((toReading 4095) as i64);
+  out((toReading 65536) as i64);
+  0

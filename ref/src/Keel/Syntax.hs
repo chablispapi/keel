@@ -148,6 +148,7 @@ data Term
   | IntLit IntTy Integer
   | NumLit (Maybe Ty) Integer -- ^ literal whose width is inferred, front end only
   | Convert IntTy Term        -- ^ e as ι: wrapping conversion between integer types
+  | ConvertRange String Term  -- ^ e as R: checked conversion to a range type, front end only
   | FloatLit Integer Integer  -- ^ m·10^e, as written: @1.50@ is 150·10^-2
   | FloatPrim FloatOp [Term]  -- ^ a float operation applied to all its arguments
   | BoolLit Bool
@@ -216,6 +217,7 @@ children tm = case tm of
   Cocase _ _ bs -> map snd bs
   Proj e _ -> [e]
   Convert _ e -> [e]
+  ConvertRange _ e -> [e]
   Assign _ e -> [e]
   Seq a b -> [a, b]
   LetVar _ e b -> [e, b]
@@ -245,6 +247,7 @@ descend f tm = case tm of
   Cocase d ts bs -> Cocase d ts [(o, f b) | (o, b) <- bs]
   Proj e o -> Proj (f e) o
   Convert t e -> Convert t (f e)
+  ConvertRange r e -> ConvertRange r (f e)
   Assign x e -> Assign x (f e)
   Seq a b -> Seq (f a) (f b)
   LetVar x e b -> LetVar x (f e) (f b)
@@ -274,6 +277,7 @@ descendM f tm = case tm of
   Cocase d ts bs -> Cocase d ts <$> mapM (\(o, b) -> (o,) <$> f b) bs
   Proj e o -> (`Proj` o) <$> f e
   Convert t e -> Convert t <$> f e
+  ConvertRange r e -> ConvertRange r <$> f e
   Assign x e -> Assign x <$> f e
   Seq a b -> Seq <$> f a <*> f b
   LetVar x e b -> LetVar x <$> f e <*> f b
@@ -332,6 +336,7 @@ resolveWord w (Program decls main) = mapTys (resolveTyWord w) (Program (map decl
     decl d = case d of
       Def f t e -> Def f t (term e)
       Bitdata n i fs -> Bitdata n (it i) fs
+      RangeType n i lo hi -> RangeType n (it i) lo hi
       Cell n i len v -> Cell n (it i) len v
       _ -> d
     term tm = descend term $ case tm of
@@ -424,6 +429,7 @@ data Decl
   | Effect String [(String, Ty, Ty)]           -- ^ label, operations with argument and result types
   | Def String Ty Term
   | Bitdata String IntTy [(String, Int, Int)] -- ^ name, underlying integer, fields (low bit, width); front end only
+  | RangeType String IntTy Integer Integer -- ^ name, base integer, lo, hi; front end only
   | Cell String IntTy (Maybe Integer) Integer -- ^ name, element type, array length (Nothing: one), initial value
   | Queue String String Integer -- ^ name, message data type, capacity; front end only ("Keel.Infer" makes it cells)
   deriving (Eq, Show)

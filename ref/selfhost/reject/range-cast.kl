@@ -1,0 +1,6 @@
+-- Converting a wider integer to a range type can fail and requires Panic.
+type Altitude = u16 in 0 .. 50000
+
+def bad : u16 ->{!Alloc} Altitude = \x. x as Altitude
+
+main = (bad 1) as u16

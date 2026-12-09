@@ -89,6 +89,11 @@ main = printInt (area (Rect(3, 4))); putc('\n'); 0
   newline). Numbers become text with `string.fromInt n`.
 - **Integers:** widths are inferred from context, otherwise `i64`. Convert with `e as u8`, which
   wraps. Use `+%` to wrap, `+|` to saturate, `+?` to get an `Option`.
+- **Range types:** `type Altitude = u16 in 0 .. 50000` declares a bounded integer stored like
+  `u16`. Enter via a fitting literal or `e as Altitude` (unchecked when `e`'s interval already
+  fits, otherwise checked with `Panic`). `+ - *` drop `Panic` when the operands' intervals fit
+  the base type, and `getAt`/`setAt` on `cell buf : [τ; n]` drop `Panic` when the index's
+  interval fits `0 .. n-1` (`test/assurance/ranges.kl`).
 - **Floats:** `f64` only, with literals `1.5`, `2.0`, `1e-9`. `+ - * /` and comparisons never
   panic (IEEE: `inf`, `NaN`). Convert with `n as f64` and `x as i64` (truncates, saturates).
   `import std.float` for `float.sqrt`, `abs`, `min`, `max`, `isNaN`, and on hosted targets
@@ -127,6 +132,10 @@ Each of these has tripped up someone who had the spec open:
 | a `forall 'e` function that handles `Log` around a `'e` argument, called with a `Log`-performing function | `quiet handles Log around code with effect 'e, and here 'e has Log` | handle the argument's `Log` before passing it: `quiet (\u. handle … with Log { … })` |
 | `write8 p` with `p` a pair variable, in a `!Alloc` function | `… is !Alloc, but it uses p, which holds a heap block` | write the pair at the call, `write8(a, v)`: then the two words go in registers |
 | `p.x` on data | `can't tell the type before .x (got P); add a type annotation`. Ignore the hint: `.obs` is only for codata, and data has no field access | match: `case p of { P(x, _) -> x }` |
+| `a + b` on range types that can overflow their base type, without `Panic` | `a + b can overflow u16: 0..50000 + 0..50000 reaches 100000; this makes the function Panic` | widen first (`(a as u32) + (b as u32)`), tighten the range, or add `Panic` |
+| `x as Altitude` from a wider integer, without `Panic` | `x as Altitude can fail: 0..65535 does not fit 0..50000; this makes the function Panic` | add `Panic` at the input boundary, or narrow `x`'s type or interval first |
+| `50001` where `Altitude` (`0 .. 50000`) is expected | `literal 50001 is out of range for Altitude (0..50000)` | use a literal inside the declared interval |
+| `getAt(buf, i)` on `cell buf : [u8; 4]` with `i : usize in 0 .. 4`, without `Panic` | `getAt(buf, i) can be out of bounds: 0..4 does not fit 0..3; this makes the function Panic` | use `0 .. 3` (the upper bound is inclusive) |
 
 ## Idioms
 

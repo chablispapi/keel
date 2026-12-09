@@ -22,6 +22,7 @@ decl d = case d of
   Effect n ops -> list (["effect", n] ++ [list [o, ty a, ty b] | (o, a, b) <- ops])
   Def f t e -> list ["def", f, ty t, term e]
   Bitdata n it fs -> list (["bitdata", n, intTy it] ++ [list [f, show lo, show w] | (f, lo, w) <- fs])
+  RangeType n it lo hi -> list ["type", n, intTy it, show lo, show hi]
   Cell n it len v -> list ["cell", n, intTy it, maybe "-" show len, show v]
   Queue n dn len -> list ["queue", n, dn, show len]
 
@@ -53,6 +54,7 @@ term tm = case tm of
   IntLit it n -> list ["int", intTy it, show n]
   NumLit _ n -> show n
   Convert it e -> list ["as", intTy it, term e]
+  ConvertRange r e -> list ["as", r, term e]
   FloatLit m e -> list ["float", show m, show e]
   FloatPrim FOfInt [e] -> list ["as", "f64", term e]
   FloatPrim {} -> error "the parser makes no other float primitives"

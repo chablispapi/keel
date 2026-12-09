@@ -166,7 +166,7 @@ moduleP = do
 
 -- | A declaration, and where each name it declares is written.
 decl :: Parser (Decl, [(String, Pos)])
-decl = dataDecl <|> codataDecl <|> effectDecl <|> bitdataDecl <|> cellDecl <|> queueDecl <|> defDecl
+decl = dataDecl <|> codataDecl <|> effectDecl <|> bitdataDecl <|> cellDecl <|> queueDecl <|> rangeDecl <|> defDecl
   where
     -- A declared name and its position.
     site p = do
@@ -198,6 +198,18 @@ decl = dataDecl <|> codataDecl <|> effectDecl <|> bitdataDecl <|> cellDecl <|> q
       op ":"
       (d, n) <- brackets ((,) <$> qualUpper <* op ";" <*> natural)
       pure (Queue name d n, [s])
+    -- type Altitude = u16 in 0 .. 50000; type is a keyword only here
+    rangeDecl = do
+      reserved' "type"
+      (name, s) <- site upper
+      op "="
+      it <- intTy
+      reserved "in"
+      lo <- intBound
+      op ".."
+      hi <- intBound
+      pure (RangeType name it lo hi, [s])
+    intBound = option id (op "-" $> negate) <*> natural
     natural = number >>= \n -> case n of
       NumLit _ v -> pure v
       IntLit _ v -> pure v
@@ -469,12 +481,17 @@ divOp :: Parser (Term -> Term -> Term)
 divOp = (op "/" $> Prim (Arith Checked Div)) <|> (op "%" $> Prim (Arith Checked Rem))
 
 -- | @e as u8@: wrapping integer conversion, binding tighter than the operators. @e as f64@
--- converts an integer to a float; @e as ι@ of a float is sorted out by inference.
+-- converts an integer to a float; @e as ι@ of a float is sorted out by inference. @e as R@
+-- converts into a range type (checked unless the interval already fits).
 convE :: Parser Term
 convE = do
   e <- appE
-  ts <- many (reserved "as" >> choice [try (do n <- lower; maybe (if n == "f64" then pure Nothing else unexpected n) (pure . Just) (lookup n intTypes))])
-  pure (foldl (\x t -> maybe (FloatPrim FOfInt [x]) (`Convert` x) t) e ts)
+  ts <- many (reserved "as" >> convTarget)
+  pure (foldl (\x f -> f x) e ts)
+  where
+    convTarget =
+      try (do n <- lower; maybe (if n == "f64" then pure (\x -> FloatPrim FOfInt [x]) else unexpected n) (pure . Convert) (lookup n intTypes))
+        <|> (ConvertRange <$> qualUpper)
 
 -- | Bitwise operators, written as words (as in OCaml) since @&@ is a borrow.
 bitOp :: Parser (Term -> Term -> Term)

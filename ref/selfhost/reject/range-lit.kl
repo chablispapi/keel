@@ -1,0 +1,6 @@
+-- A literal outside a range type's interval is rejected.
+type Altitude = u16 in 0 .. 50000
+
+def use : Altitude ->{!Alloc} u16 = \a. a as u16
+
+main = use 50001

@@ -1,0 +1,50 @@
+-- High-assurance range types (spec/assurance.md step 1): a fixed-point PID controller and
+-- ring buffer whose arithmetic, conversions and cell accesses are proven panic-free and
+-- allocation-free (!Alloc, no Panic).
+
+type Reading  = u16 in 0 .. 4095
+type Gain     = i32 in 0 .. 256
+type Error    = i32 in -4095 .. 4095
+type Integral = i32 in -65536 .. 65536
+type Control  = i16 in -16381 .. 16381
+type HalfAlt  = u16 in 0 .. 32767
+type Slot     = usize in 0 .. 7
+
+cell history : [u16; 8]
+
+-- One PID step over range-typed sensor inputs: no Panic, no Alloc.
+def pidStep : Reading -> Reading -> Error -> Integral -> Gain -> Gain -> Gain ->{!Alloc} Control =
+  \target sensor prevErr integ kp ki kd.
+    let err = (target as i32) - (sensor as i32) in
+    let p = (kp * err) lsr 8 in
+    let iTerm = (ki * integ) lsr 12 in
+    let d = (kd * (err - (prevErr as i32))) lsr 8 in
+    let total = p + iTerm + d in
+    total as Control
+
+-- Adding two HalfAlts stays within u16 (0..65534 <= 65535): no Panic, no Alloc.
+def sumAlt : HalfAlt -> HalfAlt ->{!Alloc} u16 = \a b. a + b
+
+-- Indexing a [u16; 8] cell with Slot (usize in 0..7) drops the bounds check and Panic.
+def record : Slot -> Reading ->{Shared, !Alloc} u16 =
+  \idx r.
+    setAt(history, idx, r as u16);
+    getAt(history, idx)
+
+-- Boundary validation: raw external input enters Reading through a checked conversion (Panic).
+def parseReading : i64 ->{Panic, !Alloc} Reading = \raw. raw as Reading
+
+main =
+  let r0 = parseReading 1000 in
+  let r1 = parseReading 1250 in
+  let u0 = pidStep 2000 r0 0 0 128 64 32 in
+  let u1 = pidStep 2000 r1 1000 1000 128 64 32 in
+  let u2 = pidStep 0 4095 (-4095) (-65536) 256 256 256 in
+  let h = record 3 r1 in
+  let s = sumAlt 30000 32767 in
+  out(u0 as i64);
+  out(u1 as i64);
+  out(u2 as i64);
+  out(h as i64);
+  out(s as i64);
+  (u0 as i64) + (u1 as i64) + (u2 as i64) + (h as i64) + (s as i64)

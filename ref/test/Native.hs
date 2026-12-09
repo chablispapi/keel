@@ -254,6 +254,8 @@ exampleFiles =
   , ("test/cells/cells.kl", (Just "301", "12\n-3\n1\n"))
   , ("test/cells/bounds.kl", (Nothing, "9\n"))
   , ("test/cells/queue.kl", (Just "0", "314\n-1\n10\n100\n"))
+  , ("test/assurance/ranges.kl", (Just "56809", "625\n358\n-8191\n1250\n62767\n"))
+  , ("test/assurance/range-panic.kl", (Nothing, "4095\n"))
   , ("test/syntax/const-ops.kl", (Just "930031494736259442", ""))
   , ("test/memory/array32.kl", (Just "142081499369", ""))
   , ("test/memory/array32-print.kl", (Just "[-5, -5, 2147483647, -2147483648]", ""))
@@ -884,6 +886,8 @@ runCase dir debug i (name, prog) = case (compile prog, compileNativeWith debug p
             ++ [failMsg ("expected the handlers to be eliminated: " ++ show stats) | name == "test/opt/handlers.kl", maybe True ((/= 0) . allocs) stats]
             -- Constant calls returning data become static blocks at build time.
             ++ [failMsg ("expected the constant calls to be folded: " ++ show stats) | name == "test/opt/constant-calls.kl", maybe True ((/= 0) . allocs) stats]
+            -- High-assurance PID controller over range types: zero allocation.
+            ++ [failMsg ("expected no allocation in ranges.kl: " ++ show stats) | name == "test/assurance/ranges.kl", maybe True ((/= 0) . allocs) stats]
   where
     failMsg msg = "FAIL " ++ name ++ (if debug then " (-g)" else "") ++ ": " ++ msg
 

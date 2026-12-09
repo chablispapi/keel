@@ -32,7 +32,7 @@ metatheory and the Agda proofs need little or no change.
 
 ## Steps
 
-### Step 1: range types, so the type checker can show that no check fails
+### Step 1: range types, so the type checker can show that no check fails (done)
 
 ```
 type Altitude = u16 in 0 .. 50000
@@ -78,6 +78,12 @@ type Index    = usize in 0 .. 63
 **Done when:** `test/assurance/ranges.kl`, a PID controller over range-typed sensor values,
 type-checks as `->{!Alloc} …` with no `Panic`. Changing one range by one value makes the
 checker report the overflow.
+
+**Status:** Implemented in `ref/src/Keel/{Syntax,Parser,Modules,Prelude,Infer,Elab,Lsp}.hs` and
+`ref/selfhost/{parser,sexp,load,checker}.kl`, erased in inference before Keel Core. Verified by
+`test/assurance/ranges.kl` (`!Alloc`, no `Panic`, `allocs=0`, `live=0`),
+`test/assurance/range-panic.kl` (checked `as R` panics before narrowing), and
+`selfhost/reject/range-{overflow,bounds,lit,cast,cell}.kl`.
 
 ### Step 2: the `Recurse` effect and static stack bounds
 
