@@ -31,6 +31,7 @@ module Keel.Opt (foldConstants, optimize, optimizeWith) where
 
 import Control.Monad (forM)
 import Control.Monad.Trans.State.Strict (State, evalState, get, gets, modify, put, runState, state)
+import Data.Foldable (toList)
 import Data.List (intercalate)
 import Data.Map.Strict qualified as M
 import Data.Maybe (fromMaybe)
@@ -493,11 +494,12 @@ removeDead (Program decls main) = Program [d | d <- decls, keep d] main
 -- Constant calls ------------------------------------------------------------------------------
 
 -- | Evaluate calls of top-level functions whose arguments are all constants
--- (@string.split ' ' "data def let"@, @keywords ()@) at build time, when they return plain
--- data (integers, Bool, Unit, constructors, boxes, pairs) within a budget: lowering makes such
--- a value a static block, so the program neither builds nor frees it. A call that panics,
--- runs out of fuel or performs an operation it doesn't handle itself stays a call. Runs on a
--- program resolved for its word size ('resolveWord'), as the evaluator expects.
+-- (@string.split ' ' "data def let"@, @bytes.fromList "let"@, @keywords ()@) at build time,
+-- when they return plain data or arrays (integers, Bool, Unit, constructors, boxes, pairs,
+-- arrays) within a budget: lowering makes such a value a static block, so the program neither
+-- builds nor frees it. A call that panics, runs out of fuel or performs an operation it doesn't
+-- handle itself stays a call. Runs on a program resolved for its word size ('resolveWord'), as
+-- the evaluator expects.
 foldConstants :: Program -> Program
 foldConstants prog@(Program decls main) = case buildSig decls of
   Left _ -> prog
@@ -514,7 +516,7 @@ foldConstants prog@(Program decls main) = case buildSig decls of
       Let x e body | Just c <- constant env (stripAt e) ->
         let body' = go sig (M.insert x c env) body
          in if x `S.member` freeVars body' then Let x e body' else body' -- a constant: nothing to run
-      _ -> fromMaybe (descend (go sig env) tm) (fold sig env tm)
+      _ -> let tm' = descend (go sig env) tm in fromMaybe tm' (fold sig env tm')
     fold sig env tm = do
       (Var f, args@(_ : _)) <- pure (spine (stripAt tm))
       True <- pure (M.member f globals && M.notMember f env)
@@ -533,6 +535,8 @@ foldConstants prog@(Program decls main) = case buildSig decls of
       Con c tys as -> Con c tys <$> mapM (constant env . stripAt) as
       Box a -> Box <$> constant env (stripAt a)
       Pair a b -> Pair <$> constant env (stripAt a) <*> constant env (stripAt b)
+      ArrayPrim AEmpty _ [] -> Just tm
+      ArrayLit t as -> ArrayLit t <$> mapM (constant env . stripAt) as
       _ -> Nothing
     toTerm ty v = case (ty, v) of
       (TUnit, VUnit) -> Just UnitLit
@@ -540,6 +544,7 @@ foldConstants prog@(Program decls main) = case buildSig decls of
       (TInt it, VInt _ n) -> Just (IntLit it n)
       (TBox t, VBox a) -> Box <$> toTerm t a
       (TPair a b, VPair x y) -> Pair <$> toTerm a x <*> toTerm b y
+      (TData "Array" [a], VArray xs) -> ArrayLit a <$> mapM (toTerm a) (toList xs)
       (TData d tys, VCon c vs) | Just (d', ps, fs) <- M.lookup c cons, d' == d, length fs == length vs ->
         let inst = substTy (M.fromList (zip ps tys)) M.empty
          in Con c tys <$> sequence (zipWith toTerm (map inst fs) vs)

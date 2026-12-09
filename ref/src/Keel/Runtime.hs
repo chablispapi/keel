@@ -166,7 +166,7 @@ arrayClone a = do
   op a Add (T 2) (T 2) (I 1)
   jump a copy
   label a copied
-  load a (Half32 False) (T 2) (T 0) (-8)
+  load a (Half32 True) (T 2) (T 0) (-8)
   op a Shr (T 3) (T 2) (I 10)
   op a Sub (T 3) (T 3) (I 1)
   branch a Ne (T 3) (I 0) shared
@@ -197,6 +197,7 @@ arrayClone a = do
   op a Add (T 3) (T 3) (I 1)
   jump a dup
   label a dec
+  branch a Lts (T 2) (I 0) done -- immortal (static or overflowed): leave its header alone
   op a Sub (T 2) (T 2) (I 1024)
   store a (Half32 False) (T 2) (T 0) (-8)
   label a done

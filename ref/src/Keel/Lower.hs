@@ -19,7 +19,7 @@ import Control.Applicative ((<|>))
 import Control.Monad (foldM, forM, forM_, unless, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.State.Strict (State, StateT, evalState, get, gets, modify, put, runStateT)
-import Data.Bits (popCount, setBit, testBit, (.&.))
+import Data.Bits (popCount, setBit, shiftL, testBit, (.&.), (.|.))
 import Data.List (delete, elemIndex, nub, sortOn)
 import Data.Map.Strict qualified as M
 import Data.Maybe (fromMaybe, isJust, isNothing)
@@ -468,6 +468,22 @@ expr info env tm k = case tm of
         TFun _ e _ -> e S.\\ S.fromList (panicE : divergeE : map fst builtinEffects)
         _ -> S.empty
   ArrayPrim op t args -> subs args $ \vs -> bindRhs (RArray op (elemOf t) vs)
+  ArrayLit t args -> subs args $ \vs0 ->
+    if not (all constant vs0)
+      then unsupported "non-constant array literal"
+      else
+        let el = elemOf t
+            lid = arrayLayout + elemKind el
+            n = toInteger (length args)
+            wb = iWord info `div` 8
+            build ws =
+              let payload = AInt n : AInt n : ws
+               in constBlock lid (Just (AInt (min 255 (toInteger (length payload))))) payload >>= k
+         in case el of
+              EByte _ -> build (packWords 1 wb vs0)
+              ENarrow _ -> build (packWords 4 wb vs0)
+              EPtr -> build vs0
+              EWord -> halves (zip (repeat t) vs0) build
   -- let x = y: x is another name for y, not a second reference (which would cost a dup and a
   -- drop around every use, e.g. an inlined array.length xs).
   Let x e b | Var y <- stripAt e, Just y' <- M.lookup y env -> expr info (M.insert x y' env) b k
@@ -551,7 +567,8 @@ expr info env tm k = case tm of
         pts = physical (iWord info) ts
     bm <- bitmap 0 (map isPtr pts)
     lid <- layoutId False (-1) (length pts) bm
-    subs [a, b] $ \vs0 -> halves (zip ts vs0) $ \vs -> bindRhs (RAlloc lid Nothing vs)
+    subs [a, b] $ \vs0 -> halves (zip ts vs0) $ \vs ->
+      if all constant vs then constBlock lid Nothing vs >>= k else bindRhs (RAlloc lid Nothing vs)
   LetPair x y e b -> sub e $ \ve -> do
     let (tx, tyy) = case typeOf info env e of
           TPair p q -> (p, q)
@@ -643,6 +660,20 @@ expr info env tm k = case tm of
       AStatic _ -> True
       _ -> False
 
+    -- Pack constant 1- or 4-byte integers little-endian into machine words (padded with 0).
+    packWords :: Int -> Int -> [Atom] -> [Atom]
+    packWords eb wb = go
+      where
+        per = wb `div` eb
+        mask = (1 `shiftL` (8 * eb)) - 1
+        go [] = []
+        go xs =
+          let (chunk, rest) = splitAt per xs
+              w = foldl (\acc (j, a) -> acc .|. ((intVal a .&. mask) `shiftL` (8 * eb * j))) 0 (zip [0 ..] chunk)
+           in AInt w : go rest
+        intVal (AInt n) = n
+        intVal _ = 0
+
     con c = maybe (lift (Left ("unknown constructor " ++ c))) pure (M.lookup c (iCons info))
 
     ptrsOf captured = [ir | (_, ir, t) <- captured, isPtr t]
@@ -693,6 +724,7 @@ typeOf info env tm = case tm of
   Prim (Arith Optional _) a _ -> TData "Option" [go a]
   Prim _ a _ -> go a
   ArrayPrim op t _ -> let (_, r, _) = arrayOpType op t in r
+  ArrayLit t _ -> TData "Array" [t]
   Convert to _ -> TInt to
   FloatLit _ _ -> TFloat
   FloatPrim op _ -> snd (floatOpType op)

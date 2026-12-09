@@ -320,6 +320,24 @@ interp 1,204 → 1,122 ms (−6.8%), repl 596 → 580 ms (−2.6%), selfcheck 53
 parse 54 → 53 ms (−2%); `bench/` microbenchmarks unchanged within noise. Tested in
 `test/memory/enums.kl`.
 
+**Unlocked stdio on hosted targets** (2026-12-09, `spec/m4.md` re-profile item 4). Hosted
+`getc`, `readByte` and `putc` now call `getchar_unlocked`, `getc_unlocked` and
+`putchar_unlocked` on AArch64 and x86-64 (hosted Keel is single-threaded, and the unlocked
+variants share stdio's buffers with `printf`/`fopen`). A/B, interleaved, median (best) of 7:
+parse 32.8 → 23.3 ms (−29.0%, best 32.6 → 23.1 ms −29.1%), selfcheck 313.4 → 298.4 ms (−4.8%,
+best 309.5 → 294.5 ms −4.8%), repl 355.4 → 348.0 ms (−2.1%, best −1.8%), interp unchanged
+(+0.4%); `bench/` microbenchmarks unchanged within noise.
+
+**Static immortal array blocks** (2026-12-09, `spec/packed-strings.md` step 3).
+`Opt.foldConstants` now runs bottom-up, recognizes `arrayEmpty` and `ArrayLit` as constants,
+and folds constant calls returning arrays (such as `bytes.fromList "…"` and
+`map bytes.fromList (string.split …)`) into `ArrayLit`; `Lower` emits them (and constant pairs)
+as immortal static blocks in `lConsts` for every element kind (`EByte`, `ENarrow`, `EWord`,
+`EPtr`) on 64- and 32-bit targets. `_keel_array_clone` now skips decrementing immortal headers
+so updating a static array clones cleanly without touching static memory. Tested in
+`test/opt/constant-calls.kl` (`allocs=0`) and `test/memory/static-arrays.kl` (AArch64, RV64,
+RV32; `live=0`).
+
 ## Not done from the M4 roadmap
 
 SSA form and our own Mach-O/ELF writers (`cc`, `clang` and

@@ -1,11 +1,13 @@
 # Packed strings: proposal (draft, 2026-11-25)
 
-Status: option A, steps 1–2 done (2026-11-25): `Array u8` is byte-packed, and `std.bytes` has
-`compare` and `equal` through the `arrayCompare` built-in, a word at a time. On 2,000
+Status: option A, steps 1–3 done: `Array u8` is byte-packed, `std.bytes` has `compare` and
+`equal` through the `arrayCompare` built-in, a word at a time (2026-11-25), and build-time
+evaluation now folds constant calls returning arrays (such as `bytes.fromList "…"` and
+`map bytes.fromList (string.split …)`) into immortal static array blocks (2026-12-09). On 2,000
 identifier-like keys looked up 500 times each in a `std.map`, `bytes.compare` takes 0.09 s
 against `string.compare`'s 0.21 s. A byte-at-a-time loop in Keel was slower than the list walk
-(0.46 s against 0.33 s): packing pays only with word compares. Next: static array literals,
-then moving the self-hosted front end's names onto `Array u8`.
+(0.46 s against 0.33 s): packing pays only with word compares. Next: moving the self-hosted
+front end's names onto `Array u8` (step 4).
 
 ## The problem
 
@@ -45,10 +47,11 @@ like every narrow array. Changes:
    element loads and stores in the three back ends. The evaluator is unaffected.
 2. **`std.bytes`:** `compare`, `equal`, `fromList`, `toList`, `append`, `slice`, `hash`.
    `compare` and `equal` compare a word (8 bytes) at a time, as runtime routines.
-3. **Literals:** `bytes.fromList "abc"` works today, but builds the array at run time: build-time
-   evaluation (commit 4c0f727) makes static blocks only for data, not arrays. Static array
-   blocks (immortal, like the constant data blocks) are a follow-up, needed before `"…"` can
-   become packed.
+3. **Literals (done 2026-12-09):** `Opt.foldConstants` now folds constant calls returning arrays
+   into `ArrayLit` (bottom-up, with `arrayEmpty` constant), and `Lower` emits them as immortal
+   static array blocks (`lConsts`) across all back ends; `_keel_array_clone` leaves immortal
+   headers untouched so mutating a static array clones cleanly without modifying static memory.
+   Tested in `test/opt/constant-calls.kl` (`allocs=0`) and `test/memory/static-arrays.kl`.
 4. **Using it:** opt-in. The self-hosted front end would keep names as `Array u8` from the
    parser on: a mechanical but large edit (`eval.kl` alone calls a string comparison 64 times),
    and the parser's printed tree must not change.

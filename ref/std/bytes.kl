@@ -4,7 +4,7 @@
 --   import std.bytes
 --   map.insert bytes.compare (bytes.fromList "key") 1 m
 --
--- fromList on a literal still builds the array when it runs (the literal itself is static).
+-- fromList on a literal folds at build time into an immortal static array block.
 -- append updates its first argument in place when nothing else references it.
 
 def fromList : List u8 -> Array u8 = \l. pushAll arrayEmpty l

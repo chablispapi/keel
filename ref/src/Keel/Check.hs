@@ -257,6 +257,7 @@ allocError s f e declared
       Con c _ (_ : _) -> Just (p, "it builds " ++ c ++ "(…), a heap block")
       Cocase d _ _ -> Just (p, "it builds a " ++ d ++ " value, a heap block")
       ArrayPrim {} -> Just (p, "it uses an array")
+      ArrayLit {} -> Just (p, "it uses an array")
       App {} -> first p (args ++ [h | not (knownHead h)]) <|> call
         where
           (h, args) = spine tm
@@ -544,6 +545,12 @@ infer s rec ctx tm = case tm of
     rs <- mapM (uncurry expect) (zip tys args)
     u <- foldM join2 S.empty (map snd rs)
     pure (r, S.unions (S.singleton allocE : eff : map fst rs), u)
+  ArrayLit a args -> do
+    wfTy s a
+    when (kindOf s a == Lin) $ err KindMismatch ("array elements must be Free, got linear " ++ prettyTy a)
+    rs <- mapM (expect a) args
+    u <- foldM join2 S.empty (map snd rs)
+    pure (TData "Array" [a], S.unions (S.singleton allocE : map fst rs), u)
   Convert to e -> do
     (te, ee, ue) <- infer s rec ctx e
     case te of

@@ -153,6 +153,7 @@ data Term
   | BoolLit Bool
   | Prim Prim Term Term
   | ArrayPrim ArrayOp Ty [Term] -- ^ an array operation at an element type, applied to all its arguments
+  | ArrayLit Ty [Term]          -- ^ constant array literal, produced by Opt.foldConstants
   | If Term Term Term
   | Lam String Ty Term   -- ^ λ(x:τ). e
   | LLam String Ty Term  -- ^ λ°(x:τ). e
@@ -197,6 +198,7 @@ children :: Term -> [Term]
 children tm = case tm of
   Prim _ a b -> [a, b]
   ArrayPrim _ _ as -> as
+  ArrayLit _ as -> as
   FloatPrim _ as -> as
   If c a b -> [c, a, b]
   Lam _ _ b -> [b]
@@ -225,6 +227,7 @@ descend :: (Term -> Term) -> Term -> Term
 descend f tm = case tm of
   Prim op a b -> Prim op (f a) (f b)
   ArrayPrim op t as -> ArrayPrim op t (map f as)
+  ArrayLit t as -> ArrayLit t (map f as)
   FloatPrim op as -> FloatPrim op (map f as)
   If c a b -> If (f c) (f a) (f b)
   Lam x t b -> Lam x t (f b)
@@ -253,6 +256,7 @@ descendM :: (Monad m) => (Term -> m Term) -> Term -> m Term
 descendM f tm = case tm of
   Prim op a b -> Prim op <$> f a <*> f b
   ArrayPrim op t as -> ArrayPrim op t <$> mapM f as
+  ArrayLit t as -> ArrayLit t <$> mapM f as
   FloatPrim op as -> FloatPrim op <$> mapM f as
   If c a b -> If <$> f c <*> f a <*> f b
   Lam x t b -> Lam x t <$> f b
@@ -314,6 +318,7 @@ substTerm tv ev = go
       LLam x t b -> LLam x (st t) b
       Con c ts as -> Con c (map st ts) as
       ArrayPrim op t as -> ArrayPrim op (st t) as
+      ArrayLit t as -> ArrayLit (st t) as
       TyApp f ts es -> TyApp f (map st ts) (map (substEff ev) es)
       Cocase d ts bs -> Cocase d (map st ts) bs
       _ -> tm
@@ -350,6 +355,7 @@ mapTys ty (Program decls main) = Program (map decl decls) (term main)
       LLam x t b -> LLam x (ty t) b
       Con c ts as -> Con c (map ty ts) as
       ArrayPrim op t as -> ArrayPrim op (ty t) as
+      ArrayLit t as -> ArrayLit (ty t) as
       TyApp f ts es -> TyApp f (map ty ts) es
       Cocase d ts bs -> Cocase d (map ty ts) bs
       _ -> tm
@@ -461,6 +467,7 @@ implicitAlloc (Program decls main) = Program (map decl decls) (term main)
       LLam x t b -> LLam x (ty t) b
       Con c ts as -> Con c (map ty ts) as
       ArrayPrim op t as -> ArrayPrim op (ty t) as
+      ArrayLit t as -> ArrayLit (ty t) as
       TyApp f ts es -> TyApp f (map ty ts) (map (S.delete noAlloc) es)
       Cocase d ts bs -> Cocase d (map ty ts) bs
       NumLit (Just t) n -> NumLit (Just (ty t)) n

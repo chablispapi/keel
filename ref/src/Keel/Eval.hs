@@ -158,6 +158,7 @@ eval hs env tm = case tm of
     prim op va vb
   ArrayPrim AArena _ [f] -> eval hs env (App f UnitLit)
   ArrayPrim op _ args -> mapM (eval hs env) args >>= array op
+  ArrayLit _ args -> VArray . Seq.fromList <$> mapM (eval hs env) args
   If c a b -> do
     vc <- eval hs env c
     case vc of

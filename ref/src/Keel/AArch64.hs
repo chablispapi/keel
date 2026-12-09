@@ -1778,13 +1778,13 @@ emitRuntime used = do
   when (performs "putc") $ do
     line "L_perform_putc:"
     ins "mov x0, x1"
-    ins "bl _putchar"
+    ins "bl _putchar_unlocked"
     ins "mov x0, #0"
     ins "ldp x29, x30, [sp], #32"
     ins "ret"
   when (performs "getc") $ do
     line "L_perform_getc:"
-    ins "bl _getchar" -- a byte, or EOF (-1)
+    ins "bl _getchar_unlocked" -- a byte, or EOF (-1)
     ins "sxtw x0, w0"
     ins "ldp x29, x30, [sp], #32"
     ins "ret"
@@ -1829,7 +1829,7 @@ emitRuntime used = do
   when (performs "readByte") $ do
     line "L_perform_read:"
     ins "mov x0, x1"
-    ins "bl _fgetc" -- a byte, or EOF (-1)
+    ins "bl _getc_unlocked" -- a byte, or EOF (-1)
     ins "sxtw x0, w0"
     ins "ldp x29, x30, [sp], #32"
     ins "ret"

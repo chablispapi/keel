@@ -680,6 +680,9 @@ infer env tm = case tm of
         pure (Perform op a', tr, S.insert l ea)
   Perform op a -> infer env (App (Var op) a)
   ArrayPrim op _ args -> infer env (foldl App (Var (concat [n | (n, o) <- arrayOps, o == op])) args)
+  ArrayLit t args -> do
+    rs <- mapM (\a -> check env a t) args
+    pure (ArrayLit t (map fst rs), TData "Array" [t], S.unions (map snd rs))
   -- arena f is typed as f (); Lower checks that nothing allocated inside can escape.
   App (Var x) f
     | Nothing <- M.lookup x (eLocals env)
@@ -899,6 +902,7 @@ zonkTerm tm = do
     LLam x t b -> (\t' -> LLam x t' b) <$> finalTy t
     Con c tys as -> (\tys' -> Con c tys' as) <$> mapM finalTy tys
     ArrayPrim op t as -> (\t' -> ArrayPrim op t' as) <$> finalTy t
+    ArrayLit t as -> (\t' -> ArrayLit t' as) <$> finalTy t
     TyApp f tys effs -> TyApp f <$> mapM finalTy tys <*> mapM finalEff effs
     Cocase d tys bs -> (\tys' -> Cocase d tys' bs) <$> mapM finalTy tys
     NumLit (Just t) n -> do

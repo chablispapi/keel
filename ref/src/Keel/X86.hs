@@ -1340,12 +1340,12 @@ emitRuntime used = do
   ins "jmp .L_perform_ret"
   when (performs "putc") $ do
     line ".L_perform_putc:"
-    ins "call putchar"
+    ins "call putchar_unlocked"
     ins "xor eax, eax"
     ins "jmp .L_perform_ret"
   when (performs "getc") $ do
     line ".L_perform_getc:"
-    ins "call getchar" -- a byte, or EOF (-1)
+    ins "call getchar_unlocked" -- a byte, or EOF (-1)
     ins "cdqe"
     ins "jmp .L_perform_ret"
   when (any performs ["openFile", "createFile", "appendFile"]) $ do
@@ -1390,7 +1390,7 @@ emitRuntime used = do
     ins "jmp .L_perform_ret"
   when (performs "readByte") $ do
     line ".L_perform_read:"
-    ins "call fgetc" -- a byte, or EOF (-1)
+    ins "call getc_unlocked" -- a byte, or EOF (-1)
     ins "cdqe"
     ins "jmp .L_perform_ret"
   when (performs "closeFile") $ do

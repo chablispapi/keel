@@ -70,10 +70,13 @@ word, or, with no words, in the header's high half (in words from itself).
 
 Top-level definitions are static blocks in the data section with an immortal header: counting
 skips them. So is each constructor without fields (`Nil`, `None`, `Leaf`): one static block
-per layout, shared by every use. So is a constructor whose fields are all constants (integers,
-fieldless constructors, other such blocks): a string literal is a chain of static cells, built
-when assembling, with equal blocks shared. Reuse never takes one (its count is never 1), so
-code that rebuilds a literal copies it. A packed slot is the difference of two labels, so a
+per layout, shared by every use. So are constructors, pairs, and constant-folded arrays whose
+fields or elements are all constants (integers, fieldless constructors, other such blocks): a
+string literal is a chain of static cells, and a constant `bytes.fromList "…"` or
+`array.fromList …` is a static immortal array block (elements packed into words just as at run
+time), built when assembling, with equal blocks shared. Reuse and in-place array updates never
+take an immortal block (its count is never 1), so code that rebuilds or updates a static block
+copies it without touching its header. A packed slot is the difference of two labels, so a
 static packed block's children are static blocks of the same kind, fieldless ones included.
 
 A data type whose constructors **all** have no fields (an enum: `Ordering`, `data Color = Red |

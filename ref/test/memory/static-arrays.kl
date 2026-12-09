@@ -1,0 +1,64 @@
+-- Constant arrays of every element kind (byte, narrow, word, pointer) fold into immortal
+-- static blocks in the data section: readable on 64- and 32-bit targets, deduplicated, and
+-- cloned cleanly on set/push/pop/append without mutating or decrementing the static header.
+import std.array
+import std.bytes
+
+def sumU8 : Array u8 -> i64 -> i64 ->{Panic, Diverge} i64 =
+  \xs i acc. if i == array.length xs then acc else sumU8 xs (i + 1) (acc + (array.get xs i as i64))
+
+def sumI8 : Array i8 -> i64 -> i64 ->{Panic, Diverge} i64 =
+  \xs i acc. if i == array.length xs then acc else sumI8 xs (i + 1) (acc + (array.get xs i as i64))
+
+def sumI32 : Array i32 -> i64 -> i64 ->{Panic, Diverge} i64 =
+  \xs i acc. if i == array.length xs then acc else sumI32 xs (i + 1) (acc + (array.get xs i as i64))
+
+def sumI64 : Array i64 -> i64 -> i64 ->{Panic, Diverge} i64 =
+  \xs i acc. if i == array.length xs then acc else sumI64 xs (i + 1) (acc + array.get xs i)
+
+def countTrue : Array Bool -> i64 -> i64 ->{Panic, Diverge} i64 =
+  \xs i acc. if i == array.length xs then acc else countTrue xs (i + 1) (acc + (if array.get xs i then 1 else 0))
+
+main =
+  -- EByte (u8): empty, short, exact 8 bytes with high bit in byte 7, >8 bytes.
+  let emptyB = bytes.fromList "" in
+  let hi8 = bytes.fromList (Cons(1, box Cons(2, box Cons(3, box Cons(4, box Cons(5, box Cons(6, box Cons(7, box Cons(255, box Nil))))))))) in
+  let longB = bytes.fromList "abcdefghijk" in
+  out(sumU8 hi8 0 0);
+  out(if bytes.equal hi8 (bytes.fromList (Cons(1, box Cons(2, box Cons(3, box Cons(4, box Cons(5, box Cons(6, box Cons(7, box Cons(255, box Nil)))))))))) then 1 else 0);
+  out(bytes.length emptyB);
+  -- Cloning static byte arrays (including empty) twice must leave the static blocks intact.
+  let p1 = array.push emptyB ('Z' as u8) in
+  let p2 = array.push emptyB ('A' as u8) in
+  let m1 = array.set longB 0 ('X' as u8) in
+  let m2 = array.pop longB in
+  let joined = bytes.append longB (bytes.fromList "!") in
+  out(bytes.length emptyB);
+  out(sumU8 p1 0 0 + sumU8 p2 0 0);
+  out(sumU8 m1 0 0 - sumU8 longB 0 0);
+  out(bytes.length m2 * 100 + bytes.length joined);
+  -- Inside an arena: cloning a static array at run time works and frees the copy on close.
+  out(arena (\u. bytes.length (array.push (bytes.fromList "abcdefghijk") ('!' as u8))));
+  -- EByte (i8): negative bytes sign-extend properly.
+  let s8 = array.fromList (Cons((-128) as i8, box Cons((-1) as i8, box Cons(127 as i8, box Cons((-5) as i8, box Cons(10 as i8, box Nil)))))) in
+  out(sumI8 s8 0 0);
+  -- ENarrow (i32, Bool): odd length, negative values, cloning on set.
+  let s32 = array.fromList (Cons((-1) as i32, box Cons((-1000000) as i32, box Cons(42 as i32, box Nil)))) in
+  let s32b = array.set s32 1 (500 as i32) in
+  out(sumI32 s32 0 0);
+  out(sumI32 s32b 0 0);
+  let bs = array.fromList (Cons(true, box Cons(false, box Cons(true, box Nil)))) in
+  out(countTrue bs 0 0);
+  -- EWord (i64): >32-bit and negative values (two-word split on RV32).
+  let s64 = array.fromList (Cons((-1) as i64, box Cons(5000000000, box Cons((-5000000000), box Nil)))) in
+  let s64b = array.push s64 7 in
+  out(sumI64 s64 0 0);
+  out(sumI64 s64b 0 0);
+  -- EPtr (List u8, including Nil nullary constructor): read and clone.
+  let ws = array.fromList (Cons("", box Cons("keel", box Cons("bytes", box Nil)))) in
+  let ws2 = array.set ws 0 "ok" in
+  let ws3 = array.push ws "!" in
+  println (array.get ws 1);
+  println (array.get ws2 0);
+  println (array.get ws3 3);
+  (longB, (s8, (s32, (s64, ws))))
