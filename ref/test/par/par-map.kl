@@ -1,0 +1,42 @@
+-- parMap over scalar (i64, i32, u8, i8) and pointer (List u8) arrays, plus arena inside workers.
+import std.array
+import std.par
+
+def mkI64 : i64 -> i64 -> Array i64 ->{Panic, Diverge} Array i64 =
+  \i n acc. if i >= n then acc else mkI64 (i + 1) n (arrayPush acc i)
+
+def mkU8 : i64 -> i64 -> Array u8 ->{Panic, Diverge} Array u8 =
+  \i n acc. if i >= n then acc else mkU8 (i + 1) n (arrayPush acc ((i % 200) as u8))
+
+def mkI8 : i64 -> i64 -> Array i8 ->{Panic, Diverge} Array i8 =
+  \i n acc. if i >= n then acc else mkI8 (i + 1) n (arrayPush acc (((i % 100) - 50) as i8))
+
+def mkI32 : i64 -> i64 -> Array i32 ->{Panic, Diverge} Array i32 =
+  \i n acc. if i >= n then acc else mkI32 (i + 1) n (arrayPush acc (((i % 40) - 20) as i32))
+
+def buildList : i64 -> List i64 ->{Panic, Diverge} List i64 =
+  \n acc. if n <= 0 then acc else buildList (n - 1) (Cons(n, box acc))
+
+def sumList : List i64 -> i64 ->{Panic} i64 =
+  \xs acc. case xs of { Nil -> acc | Cons(x, rest) -> sumList (unbox rest) (acc + x) }
+
+def mkLists : i64 -> i64 -> Array (List i64) ->{Panic, Diverge} Array (List i64) =
+  \i n acc. if i >= n then acc else mkLists (i + 1) n (arrayPush acc (buildList (i % 15 + 1) Nil))
+
+main =
+  let a64 = mkI64 0 256 arrayEmpty in
+  let b64 = par.map (\x. arena (\u. sumList (buildList (x % 20 + 1) Nil) 0)) a64 in
+  let s64 = par.reduce (\x y. x + y) 0 b64 in
+  let au8 = mkU8 0 128 arrayEmpty in
+  let bu8 = parMap (\b. (b as i64) * 3) au8 in
+  let su8 = array.foldl (\acc x. acc + x) 0 bu8 in
+  let ai8 = mkI8 0 128 arrayEmpty in
+  let bi8 = parMap (\b. b as i64) ai8 in
+  let si8 = array.foldl (\acc x. acc + x) 0 bi8 in
+  let ai32 = mkI32 0 128 arrayEmpty in
+  let bi32 = parMap (\x. (x as i64) * 2) ai32 in
+  let si32 = array.foldl (\acc x. acc + x) 0 bi32 in
+  let al = mkLists 0 64 arrayEmpty in
+  let bl = parMap (\xs. prelude.map (\x. x + 1) xs) al in
+  let sl = array.foldl (\acc xs. acc + sumList xs 0) 0 bl in
+  s64 + su8 + si8 + si32 + sl

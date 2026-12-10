@@ -63,6 +63,7 @@ type variables, operations and observations.
 | `&a -> b`, `&mut a -> b` | reference parameters (only as a parameter) |
 | `List a`, `Box a`, `(a, b)` | data / codata types, boxes, pairs |
 | `Array a` | built-in growable array of `Free` elements (see the standard library) |
+| `Task a`, `Sender a`, `Receiver a` | built-in linear thread handles and channel endpoints (see "Threads and channels" below) |
 | `forall a (b : Free) 'e. type` | polymorphic definition type; kind defaults to `Lin` |
 
 Arrows associate to the right. Effect variables start with `'`.
@@ -235,6 +236,8 @@ other: `import std.map`, then `map.insert`.
 | `std.loop` | an event loop: `run init step` drives a pure `step : s -> Event -> (s, List Command)`. Events: `Start`, `Listening`, `Accepted`, `Connected`, `Failed`, `Received`, `Closed`, `Timer`; commands: `Listen`, `Connect`, `Send`, `Close`, `After`, `Stop`; `ipv4 127 0 0 1` (effect `Net`; `examples/echo.kl`, `examples/timers.kl`) |
 | `std.string` | for `List u8`: `compare`, `equal`, `fromInt`, `fromFloat`, `parseInt` (`Option i64`), `split`, `lines`, `join`, `isDigit`, `isSpace`, `isAlpha` |
 | `std.float` | `f64`: `sqrt`, `abs`, `min`, `max`, `isNaN`, `infinity`, `nan`, `toBits`, `fromBits`; `exp`, `log`, `pow`, `sin`, `cos`, `floor` (hosted targets) |
+| `std.par` | pure structured parallelism: `both` (fork-join pair), `map` (parallel `Array` map), `reduce` (parallel associative fold over an `Array`) |
+| `std.thread` | OS threads and linear channels (effect `Thread`, hosted targets): `spawn`, `join`, `channel`, `send`, `close`, `recv` |
 
 ```
 import std.map
@@ -274,7 +277,42 @@ panics.
 instead of block by block (spec/memory.md, "Arenas"). keelc only accepts it when nothing
 allocated inside can escape: the result and every local `e` uses must not be pointers (data,
 pairs, closures, arrays), and `e` may perform only built-in effects. For example, building a
-tree, measuring it and dropping it: `arena (\u. size (build 20))`.
+tree, measuring it and dropping it: `arena (\u. size (build 20))`. `par`, `parMap`, and
+`Thread` operations cannot run inside an arena (each worker may allocate on its own slab,
+outside the arena's bump mark), though a parallel worker may open its own arena.
+
+**Parallelism:** `par f g` runs two thunks `Unit -o{…} a` and `Unit -o{…} b` concurrently and
+returns `(a, b)`; `parMap f xs` maps a `Free` function `a ->{…} b` over an `Array a` in
+parallel, returning `Array b` (`std.par` wraps these as `par.both`, `par.map`, and `par.reduce`).
+Branches may only have pure effects (`Alloc`, `Panic`, `Diverge`) — no `IO`, `Shared`, `Thread`,
+or user effects — so parallelism is deterministic and requires no `Thread` effect. Because
+closures are linear (`-o`), disjoint linear values can be split between the two branches of
+`par` without copying. On macOS AArch64 and x86-64 Linux, work runs on a caller-helps worker
+pool (sized from CPU count or `KEEL_THREADS`); `keelc run` and freestanding RISC-V execute them
+sequentially with the same semantics (`test/par/par-basic.kl`, `test/par/par-map.kl`).
+
+**Threads and channels:** For concurrent I/O, actor pipelines, and long-lived workers, the
+built-in `Thread` effect provides OS threads and linear unbounded MPSC-style channels via three
+built-in `linear` opaque types: `Task a`, `Sender a`, and `Receiver a` (`std.thread` wraps the
+primitives):
+
+- `threadSpawn : (Unit -o{'e} a) ->{Thread, 'e} Task a` spawns an OS thread. The thunk may use
+  built-in hosted effects (`Alloc`, `Panic`, `Diverge`, `IO`, `Input`, `Files`, `Net`, `Thread`),
+  which propagate into the caller's effect row; user effects and `Shared`/`MMIO`/`Hart` are
+  rejected (handlers and static cells stay thread-local).
+- `threadJoin : Task a ->{Thread} a` blocks until the thread finishes and returns its result,
+  consuming the linear handle (forgetting to join is a linearity error).
+- `chanNew : Unit ->{Thread} (Sender a, Receiver a)` creates a channel carrying values of any
+  type `a` (including linear values, whose ownership transfers across the channel).
+- `chanSend : Sender a -> a -o{Thread} Sender a` enqueues a value and returns the sender for the
+  next send; `chanClose : Sender a ->{Thread} Unit` closes the channel and consumes the sender.
+- `chanRecv : Receiver a ->{Thread} Option (a, Receiver a)` blocks until a message arrives
+  (`Some((v, rx))`) or the channel is closed and drained (`None`, consuming the receiver).
+
+On macOS AArch64 and x86-64 Linux these map directly to `pthread` threads, mutexes, and
+condition variables. `keelc run` simulates threads and channels cooperatively in order so
+programs can be tested deterministically. Freestanding RISC-V rejects `Thread` operations at
+compile time (`test/par/thread-chan.kl`, `test/par/thread-stress.kl`).
 
 ## Error messages
 

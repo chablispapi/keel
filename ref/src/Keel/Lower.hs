@@ -13,7 +13,7 @@
 -- block's layout (which constructor, how many words, which are pointers) in its low half, and
 -- a data block's first narrow field (an integer of at most 32 bits, or a Bool) in its high
 -- half (spec/memory.md). @Box@ is the identity, since data is already behind a pointer.
-module Keel.Lower (Atom (..), Rhs (..), Expr (..), Fun (..), LProg (..), lower, isPtr, enumsOf, enumTy, wideAt, physical, packedBit, packedFrom, reachableFuns, closureRefs, subExprs, arrayLayout, fieldLayouts, optionLayouts, conNumbers, dataLayoutKey, Elem (..), elemKind, elemOf) where
+module Keel.Lower (Atom (..), Rhs (..), Expr (..), Fun (..), LProg (..), lower, isPtr, enumsOf, enumTy, wideAt, physical, packedBit, packedFrom, reachableFuns, closureRefs, subExprs, usesParallel, arrayLayout, fieldLayouts, optionLayouts, conNumbers, dataLayoutKey, Elem (..), elemKind, elemOf) where
 
 import Control.Applicative ((<|>))
 import Control.Monad (foldM, forM, forM_, unless, when)
@@ -99,6 +99,14 @@ data Rhs
   | RFloat FloatOp [Atom]               -- ^ FToInt, FSqrt or a libm call ('FToBits' and 'FFromBits' are copies)
   | RArray ArrayOp Elem [Atom]          -- ^ an array operation, by how the array holds its elements
   | RArena Bool                         -- ^ open (True) or close the innermost arena
+  | RPar Atom Atom Integer              -- ^ par f g: pair layout id (64-bit targets)
+  | RParMap Atom Atom Elem Elem         -- ^ parMap f xs: input elem kind, output elem kind
+  | RThreadSpawn Atom Bool              -- ^ threadSpawn f: closure, result is pointer?
+  | RThreadJoin Atom                    -- ^ threadJoin h -> a
+  | RChanNew Integer                    -- ^ chanNew () -> (Tx a, Rx a) pair layout id
+  | RChanSend Atom Atom Bool            -- ^ chanSend tx v: value is pointer? -> tx
+  | RChanClose Atom                     -- ^ chanClose tx -> Unit
+  | RChanRecv Atom Integer Integer Integer -- ^ chanRecv rx: None, Some, Pair layout ids -> Option (a, Rx a)
   | RIndex Atom Atom Elem               -- ^ element i of an array, known to be in bounds ("Keel.Range")
   | RJoin Atom Atom                     -- ^ a 64-bit integer from its low and high halves (32-bit targets)
   deriving (Show)
@@ -155,6 +163,7 @@ data Info = Info
   , iOps :: M.Map String (Int, Ty, Ty)            -- ^ operation ↦ (number, argument, result)
   , iWord :: Int                                  -- ^ the word size in bits: 64 or 32
   , iEnums :: S.Set String                        -- ^ data types lowered to integers ('enumsOf')
+  , iParDefs :: S.Set String                      -- ^ top-level defs that directly or transitively use par/parMap
   }
 
 -- | Data types whose constructors all have no fields (enums, such as Ordering): their values
@@ -171,7 +180,7 @@ enumTy es = everyTy $ \t -> case t of
 -- | Values that live on the heap and are reference counted.
 isPtr :: Ty -> Bool
 isPtr t = case t of
-  TData _ _ -> True
+  TData d _ -> d `notElem` ["Task", "Sender", "Receiver"]
   TFun {} -> True
   TLFun {} -> True
   TPair _ _ -> True
@@ -323,7 +332,7 @@ lower :: Int -> Program -> Either String LProg
 lower word (Program userDecls0 main0) = do
   let enums = enumsOf userDecls0
       Program userDecls main = mapTys (enumTy enums) (Program userDecls0 main0)
-      decls = optionDecl : arrayDecl : userDecls
+      decls = builtinDataDecls ++ userDecls
       defs = [(f, t, e) | Def f t e <- decls]
       info =
         Info
@@ -336,7 +345,19 @@ lower word (Program userDecls0 main0) = do
           , iOps = M.fromList [(op, (n, a, r)) | (n, (op, a, r)) <- zip [0 ..] allOps]
           , iWord = word
           , iEnums = enums
+          , iParDefs = parDefs
           }
+      parDefs = fixPar (S.fromList [f | (f, _, e) <- defs, hasDirectPar e])
+        where
+          hasDirectPar tm = case tm of
+            ArrayPrim op _ _ | op `elem` [APar, AParMap, AThreadSpawn, AThreadJoin, AChanNew, AChanSend, AChanClose, AChanRecv] -> True
+            _ -> any hasDirectPar (children tm)
+          fixPar s =
+            let s' = S.fromList [f | (f, _, e) <- defs, f `S.member` s || any (`S.member` s) (mentions e)]
+             in if s' == s then s else fixPar s'
+          mentions tm = case tm of
+            Var x -> [x]
+            _ -> concatMap mentions (children tm)
       allOps = [(o, resolveTyWord word a, resolveTyWord word r) | (_, os) <- builtinEffects, (o, a, r) <- os] ++ [o | Effect _ os <- decls, o <- os]
       -- Definitions taking several parameters (λx y. …) also get an uncurried entry point,
       -- numbered right after the definitions, so full applications need no closures.
@@ -453,6 +474,7 @@ expr info env tm k = case tm of
     | (v, vt) : _ <- filter (isPtr . snd) captured ->
         lift (Left ("arena: it uses " ++ v ++ " : " ++ prettyTy vt ++ " from outside; only values that are not pointers can go in"))
     | not (S.null userEffects) -> lift (Left ("arena: it performs " ++ unwords (S.toList userEffects) ++ "; only built-in effects are allowed inside"))
+    | usesParTerm (iParDefs info) f -> lift (Left "arena: par/parMap cannot run inside an arena")
     | otherwise -> do
         open <- newVar "arena" TUnit
         rest <- expr info env body $ \v -> do
@@ -467,6 +489,35 @@ expr info env tm k = case tm of
       userEffects = case typeOf info env f of
         TFun _ e _ -> e S.\\ S.fromList (panicE : divergeE : map fst builtinEffects)
         _ -> S.empty
+      usesParTerm pds t0 = case t0 of
+        ArrayPrim op _ _ | op `elem` [APar, AParMap, AThreadSpawn, AThreadJoin, AChanNew, AChanSend, AChanClose, AChanRecv] -> True
+        Var x -> x `S.member` pds
+        _ -> any (usesParTerm pds) (children t0)
+  ArrayPrim APar (TPair ta tb) [f, g]
+    | iWord info == 32 -> expr info env (Pair (App f UnitLit) (App g UnitLit)) k
+    | otherwise -> do
+        bm <- bitmap 0 [isPtr ta, isPtr tb]
+        lid <- layoutId False (-1) 2 bm
+        sub f $ \vf -> sub g $ \vg -> bindRhs (RPar vf vg lid)
+  ArrayPrim AParMap (TPair ta tb) [f, xs] ->
+    sub f $ \vf -> sub xs $ \vxs -> bindRhs (RParMap vf vxs (elemOf ta) (elemOf tb))
+  ArrayPrim AThreadSpawn ta [f] ->
+    sub f $ \vf -> bindRhs (RThreadSpawn vf (isPtr ta))
+  ArrayPrim AThreadJoin _ [h] ->
+    sub h $ \vh -> bindRhs (RThreadJoin vh)
+  ArrayPrim AChanNew _ [u] -> do
+    pairLid <- layoutId False (-1) 2 0
+    sub u $ \_ -> bindRhs (RChanNew pairLid)
+  ArrayPrim AChanSend a [tx, val] ->
+    sub tx $ \vtx -> sub val $ \vval -> bindRhs (RChanSend vtx vval (isPtr a))
+  ArrayPrim AChanClose _ [tx] ->
+    sub tx $ \vtx -> bindRhs (RChanClose vtx)
+  ArrayPrim AChanRecv a [rx] -> do
+    noneLid <- layoutId False 0 0 0
+    pbm <- bitmap 0 [isPtr a, False]
+    pairLid <- layoutId False (-1) 2 pbm
+    (someLid, _, _) <- dataLayout info 1 [TPair a (TData "Receiver" [a])]
+    sub rx $ \vrx -> bindRhs (RChanRecv vrx noneLid someLid pairLid)
   ArrayPrim op t args -> subs args $ \vs -> bindRhs (RArray op (elemOf t) vs)
   ArrayLit t args -> subs args $ \vs0 ->
     if not (all constant vs0)
@@ -723,6 +774,8 @@ typeOf info env tm = case tm of
   Prim Lt _ _ -> TBool
   Prim (Arith Optional _) a _ -> TData "Option" [go a]
   Prim _ a _ -> go a
+  ArrayPrim APar t _ -> t
+  ArrayPrim AParMap (TPair _ b) _ -> TData "Array" [b]
   ArrayPrim op t _ -> let (_, r, _) = arrayOpType op t in r
   ArrayLit t _ -> TData "Array" [t]
   Convert to _ -> TInt to
@@ -1036,6 +1089,14 @@ rhsAtoms rhs = case rhs of
   RFOfInt _ a -> [a]
   RFloat _ as -> as
   RArray _ _ as -> as
+  RPar f g _ -> [f, g]
+  RParMap f xs _ _ -> [f, xs]
+  RThreadSpawn f _ -> [f]
+  RThreadJoin h -> [h]
+  RChanNew _ -> []
+  RChanSend tx v _ -> [tx, v]
+  RChanClose tx -> [tx]
+  RChanRecv rx _ _ _ -> [rx]
   RIndex a i _ -> [a, i]
   RJoin a b -> [a, b]
   _ -> []
@@ -1118,6 +1179,13 @@ consumedIn sigs rhs = case rhs of
   RPerform2 _ _ a b -> atomVars a ++ atomVars b
   RCell k v -> atomVars k ++ maybe [] atomVars v
   RArray op _ as -> concatMap atomVars (if op == ACompare then [] else if op `elem` [ALength, AGet] then drop 1 as else as)
+  RPar f g _ -> atomVars f ++ atomVars g
+  RParMap f _ _ _ -> atomVars f
+  RThreadSpawn f _ -> atomVars f
+  RThreadJoin h -> atomVars h
+  RChanSend tx v _ -> atomVars tx ++ atomVars v
+  RChanClose tx -> atomVars tx
+  RChanRecv rx _ _ _ -> atomVars rx
   _ -> []
 
 -- | Variables a right-hand side only reads.
@@ -1127,8 +1195,25 @@ borrowedIn _ (RRel a _) = atomVars a
 borrowedIn _ (RHeader a _) = atomVars a
 borrowedIn _ (RArray ACompare _ as) = concatMap atomVars as
 borrowedIn _ (RArray op _ (a : _)) | op `elem` [ALength, AGet] = atomVars a
+borrowedIn _ (RParMap _ xs _ _) = atomVars xs
 borrowedIn sigs (RCallKnown i as) = concat [atomVars a | (a, True) <- zip as (M.findWithDefault [] i sigs)]
 borrowedIn _ _ = []
+
+-- | Whether a lowered program uses any parallel or threading primitive (controls whether
+-- native back ends emit thread-local runtime state and MT reference counting).
+usesParallel :: LProg -> Bool
+usesParallel lp = any funUsesPar (lMain lp : M.elems (lFuns lp))
+  where
+    funUsesPar = any rhsPar . subExprs . funBody
+    rhsPar (Bind _ (RPar {}) _) = True
+    rhsPar (Bind _ (RParMap {}) _) = True
+    rhsPar (Bind _ (RThreadSpawn {}) _) = True
+    rhsPar (Bind _ (RThreadJoin {}) _) = True
+    rhsPar (Bind _ (RChanNew {}) _) = True
+    rhsPar (Bind _ (RChanSend {}) _) = True
+    rhsPar (Bind _ (RChanClose {}) _) = True
+    rhsPar (Bind _ (RChanRecv {}) _) = True
+    rhsPar _ = False
 
 -- | Variables used anywhere in an expression (names are unique, so no shadowing to track).
 fv :: Expr -> S.Set String

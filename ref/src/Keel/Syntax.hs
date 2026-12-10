@@ -117,13 +117,34 @@ floatOpType op = case op of
 -- AArena is not an array operation but is built in the same way: @arena (\u. e)@ evaluates e
 -- and frees everything e allocated at once (spec/memory.md, "Arenas"). ACompare compares two
 -- Array u8 in byte order: -1, 0 or 1 (std.bytes makes it an Ordering).
-data ArrayOp = AEmpty | ANew | ALength | AGet | ASet | APush | APop | AArena | ACompare
+data ArrayOp
+  = AEmpty | ANew | ALength | AGet | ASet | APush | APop | AArena | ACompare
+  | APar | AParMap
+  | AThreadSpawn | AThreadJoin | AChanNew | AChanSend | AChanClose | AChanRecv
   deriving (Eq, Show)
 
 -- | The names array operations are written with, applied to all their arguments
 -- (@arrayGet xs 3@, or just @arrayEmpty@); "std.array" wraps them as ordinary functions.
 arrayOps :: [(String, ArrayOp)]
-arrayOps = [("arrayEmpty", AEmpty), ("arrayNew", ANew), ("arrayLength", ALength), ("arrayGet", AGet), ("arraySet", ASet), ("arrayPush", APush), ("arrayPop", APop), ("arena", AArena), ("arrayCompare", ACompare)]
+arrayOps =
+  [ ("arrayEmpty", AEmpty)
+  , ("arrayNew", ANew)
+  , ("arrayLength", ALength)
+  , ("arrayGet", AGet)
+  , ("arraySet", ASet)
+  , ("arrayPush", APush)
+  , ("arrayPop", APop)
+  , ("arena", AArena)
+  , ("arrayCompare", ACompare)
+  , ("par", APar)
+  , ("parMap", AParMap)
+  , ("threadSpawn", AThreadSpawn)
+  , ("threadJoin", AThreadJoin)
+  , ("chanNew", AChanNew)
+  , ("chanSend", AChanSend)
+  , ("chanClose", AChanClose)
+  , ("chanRecv", AChanRecv)
+  ]
 
 -- | An array operation's argument types, result type and effects, for element type @a@
 -- (which must be Free: the elements are copied in and out).
@@ -138,6 +159,16 @@ arrayOpType op a = case op of
   APop -> ([arr], arr, panic)
   AArena -> ([TFun TUnit S.empty a], a, S.empty) -- only its arity and result: typed as f ()
   ACompare -> ([arr, arr], TInt i64, S.empty) -- a is u8 ("Keel.Infer")
+  APar -> ([TFun TUnit S.empty a, TFun TUnit S.empty a], a, S.empty) -- arity 2; a is TPair t1 t2
+  AParMap -> case a of
+    TPair t1 t2 -> ([TFun t1 S.empty t2, TData "Array" [t1]], TData "Array" [t2], S.empty)
+    _ -> ([TFun a S.empty a, arr], arr, S.empty)
+  AThreadSpawn -> ([TLFun TUnit S.empty a], TData "Task" [a], S.singleton threadE)
+  AThreadJoin -> ([TData "Task" [a]], a, S.singleton threadE)
+  AChanNew -> ([TUnit], TPair (TData "Sender" [a]) (TData "Receiver" [a]), S.singleton threadE)
+  AChanSend -> ([TData "Sender" [a], a], TData "Sender" [a], S.singleton threadE)
+  AChanClose -> ([TData "Sender" [a]], TUnit, S.singleton threadE)
+  AChanRecv -> ([TData "Receiver" [a]], TData "Option" [TPair a (TData "Receiver" [a])], S.singleton threadE)
   where
     arr = TData "Array" [a]
     panic = S.singleton panicE
@@ -441,12 +472,13 @@ data Program = Program [Decl] Term
 -- operations in 'builtinEffects'; @Panic@ and @Diverge@ have none and cannot be handled.
 -- @Shared@'s operations can't be written (inference makes them from cell accesses), so it can't
 -- be handled either.
-ioE, inputE, mmioE, hartE, sharedE, filesE, netE, panicE, divergeE, allocE :: String
+ioE, inputE, mmioE, hartE, sharedE, filesE, netE, threadE, panicE, divergeE, allocE :: String
 sharedE = "Shared"
 ioE = "IO"
 inputE = "Input"
 filesE = "Files"
 netE = "Net"
+threadE = "Thread"
 mmioE = "MMIO"
 hartE = "Hart"
 panicE = "Panic"
@@ -593,3 +625,12 @@ optionDecl = Data False "Option" ["a"] [("None", []), ("Some", [TVar "a"])]
 -- for any data type: an array is linear if its elements are.
 arrayDecl :: Decl
 arrayDecl = Data False "Array" ["a"] []
+
+-- | Built-in linear thread task handle and channel endpoints (opaque runtime pointers).
+taskDecl, senderDecl, receiverDecl :: Decl
+taskDecl = Data True "Task" ["a"] []
+senderDecl = Data True "Sender" ["a"] []
+receiverDecl = Data True "Receiver" ["a"] []
+
+builtinDataDecls :: [Decl]
+builtinDataDecls = [optionDecl, arrayDecl, taskDecl, senderDecl, receiverDecl]

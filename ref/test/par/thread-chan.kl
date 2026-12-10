@@ -1,0 +1,40 @@
+-- Isolated OS threads and linear channels: buffer growth (>16 items), heap lists, and linear payloads.
+import std.thread
+
+linear data Token = Tok(i64)
+
+def spend : Token ->{Panic} i64 = \t. case t of { Tok(n) -> n * 3 }
+
+def sendNums : i64 -> i64 -> Sender (List i64) ->{Thread, Panic, Diverge} Unit =
+  \i n tx.
+    if i >= n then thread.close tx
+    else sendNums (i + 1) n (thread.send tx (Cons(i, box Cons(i * 2, box Nil))))
+
+def sumList : List i64 -> i64 ->{Panic} i64 =
+  \xs acc. case xs of { Nil -> acc | Cons(x, rest) -> sumList (unbox rest) (acc + x) }
+
+def recvNums : Receiver (List i64) -> i64 -o{Thread, Panic, Diverge} i64 =
+  \rx acc. case thread.recv rx of
+    { None -> acc
+    | Some(p) -> let (xs, rx2) = p in recvNums rx2 (acc + sumList xs 0) }
+
+def sendTokens : i64 -> i64 -> Sender Token ->{Thread, Panic, Diverge} Unit =
+  \i n tx.
+    if i >= n then thread.close tx
+    else sendTokens (i + 1) n (thread.send tx (Tok(i)))
+
+def recvTokens : Receiver Token -> i64 -o{Thread, Panic, Diverge} i64 =
+  \rx acc. case thread.recv rx of
+    { None -> acc
+    | Some(p) -> let (tok, rx2) = p in recvTokens rx2 (acc + spend tok) }
+
+main =
+  let (tx1, rx1) = thread.channel () in
+  let h1 = thread.spawn (\u. sendNums 0 40 tx1) in
+  let s1 = recvNums rx1 0 in
+  let u1 = thread.join h1 in
+  let (tx2, rx2) = thread.channel () in
+  let h2 = thread.spawn (\u. sendTokens 1 21 tx2) in
+  let s2 = recvTokens rx2 0 in
+  let u2 = thread.join h2 in
+  s1 + s2

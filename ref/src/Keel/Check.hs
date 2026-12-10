@@ -69,7 +69,13 @@ data Sig = Sig
 -- | Effects @main@ may leave unhandled: the machine provides them (MMIO and Hart only on
 -- freestanding targets; elsewhere their unhandled operations panic at run time).
 topLevelEffects :: Eff
-topLevelEffects = S.fromList [ioE, inputE, mmioE, hartE, sharedE, filesE, netE, panicE, divergeE, allocE]
+topLevelEffects = S.fromList [ioE, inputE, mmioE, hartE, sharedE, filesE, netE, threadE, panicE, divergeE, allocE]
+
+pureParEffects :: Eff
+pureParEffects = S.fromList [allocE, panicE, divergeE]
+
+threadAllowedEffects :: Eff
+threadAllowedEffects = S.fromList [allocE, panicE, divergeE, threadE, ioE, inputE, filesE, netE]
 
 -- | Whether values of a type live in heap blocks that are reference counted (§2.5): data with
 -- a constructor that has fields, pairs, closures, codata. A type variable might be one. Data
@@ -256,6 +262,9 @@ allocError s f e declared
       Pair {} -> Just (p, "it builds a pair")
       Con c _ (_ : _) -> Just (p, "it builds " ++ c ++ "(…), a heap block")
       Cocase d _ _ -> Just (p, "it builds a " ++ d ++ " value, a heap block")
+      ArrayPrim APar _ _ -> Just (p, "it uses par")
+      ArrayPrim AParMap _ _ -> Just (p, "it uses parMap")
+      ArrayPrim op _ _ | op `elem` [AThreadSpawn, AThreadJoin, AChanNew, AChanSend, AChanClose, AChanRecv] -> Just (p, "it uses threads or channels")
       ArrayPrim {} -> Just (p, "it uses an array")
       ArrayLit {} -> Just (p, "it uses an array")
       App {} -> first p (args ++ [h | not (knownHead h)]) <|> call
@@ -340,14 +349,14 @@ reachable refs f0 = go S.empty (next f0)
 
 buildSig :: [Decl] -> TC Sig
 buildSig userDecls = do
-  let decls = optionDecl : arrayDecl : userDecls
+  let decls = builtinDataDecls ++ userDecls
       datas = [(d, (lin, ps, cs)) | Data lin d ps cs <- decls]
       codatas = [(d, (ps, os)) | Codata d ps os <- decls]
       cons = [(c, (fs, d)) | (d, (_, _, cs)) <- datas, (c, fs) <- cs]
       defs = [(f, t) | Def f t _ <- decls]
       effs = builtinEffects ++ [(l, os) | Effect l os <- decls]
       ops = [(op, (l, a, r)) | (l, os) <- effs, (op, a, r) <- os]
-      labels = map fst effs ++ [panicE, divergeE, allocE]
+      labels = map fst effs ++ [threadE, panicE, divergeE, allocE]
       names xs = map fst xs
       unique what ns = when (length ns /= S.size (S.fromList ns)) $ err BadDecl ("duplicate " ++ what ++ " name")
   unique "type" (names datas ++ names codatas)
@@ -460,7 +469,7 @@ wfTy s t = case t of
 
 wfEff :: Sig -> Eff -> TC ()
 wfEff s e = forM_ e $ \l ->
-  unless (M.member l (sigEffs s) || l `elem` [panicE, divergeE, allocE] || l `S.member` sigEv s) $
+  unless (M.member l (sigEffs s) || l `elem` [threadE, panicE, divergeE, allocE] || l `S.member` sigEv s) $
     err Unbound ("effect " ++ l)
 
 -- | @rec@ is the recursive group of the definition being checked: referencing one of its
@@ -537,6 +546,46 @@ infer s rec ctx tm = case tm of
           Bits _ -> (ta, S.empty)
     pure (t, S.unions [ea, eb, extra], u)
   ArrayPrim AArena _ [f] -> infer s rec ctx (App f UnitLit)
+  ArrayPrim APar _ [f, g] -> do
+    (ta, ef, uf) <- infer s rec ctx (App f UnitLit)
+    (tb, eg, ug) <- infer s rec ctx (App g UnitLit)
+    let bad = (ef <> eg) S.\\ pureParEffects
+    unless (S.null bad) $
+      err EffectMismatch ("par: branch performs " ++ unwords (S.toList bad) ++ "; only pure effects (Alloc, Panic, Diverge) are allowed")
+    u <- join2 uf ug
+    pure (TPair ta tb, S.unions [S.singleton allocE, ef, eg], u)
+  ArrayPrim AParMap (TPair a b) [f, xs] -> do
+    wfTy s a
+    wfTy s b
+    when (kindOf s a == Lin) $ err KindMismatch ("parMap elements must be Free, got linear " ++ prettyTy a)
+    when (kindOf s b == Lin) $ err KindMismatch ("parMap elements must be Free, got linear " ++ prettyTy b)
+    (tf, ef, uf) <- infer s rec ctx f
+    (exs, uxs) <- expect (TData "Array" [a]) xs
+    latent <- case tf of
+      TFun p e r -> do
+        when (p /= a) $ err Mismatch ("parMap: expected function taking " ++ prettyTy a ++ ", got " ++ prettyTy p)
+        when (r /= b) $ err Mismatch ("parMap: expected function returning " ++ prettyTy b ++ ", got " ++ prettyTy r)
+        pure e
+      TLFun {} -> err KindMismatch "parMap: function must be Free (not linear -o)"
+      _ -> err Mismatch ("parMap: expected a function, got " ++ prettyTy tf)
+    let bad = latent S.\\ pureParEffects
+    unless (S.null bad) $
+      err EffectMismatch ("parMap: function performs " ++ unwords (S.toList bad) ++ "; only pure effects (Alloc, Panic, Diverge) are allowed")
+    u <- join2 uf uxs
+    pure (TData "Array" [b], S.unions [S.singleton allocE, ef, exs, latent], u)
+  ArrayPrim AThreadSpawn _ [f] -> do
+    (ta, ef, uf) <- infer s rec ctx (App f UnitLit)
+    let bad = ef S.\\ threadAllowedEffects
+    unless (S.null bad) $
+      err EffectMismatch ("threadSpawn: spawned thread performs " ++ unwords (S.toList bad) ++ "; user effects and Shared/MMIO/Hart are not allowed across threads")
+    pure (TData "Task" [ta], S.unions [S.singleton allocE, S.singleton threadE, ef], uf)
+  ArrayPrim op a args | op `elem` [AThreadJoin, AChanNew, AChanSend, AChanClose, AChanRecv] -> do
+    wfTy s a
+    let (tys, r, eff) = arrayOpType op a
+    when (length tys /= length args) $ err Mismatch "thread/channel operation: wrong number of arguments"
+    rs <- mapM (uncurry expect) (zip tys args)
+    u <- foldM join2 S.empty (map snd rs)
+    pure (r, S.unions (S.singleton allocE : eff : map fst rs), u)
   ArrayPrim op a args -> do
     wfTy s a
     when (kindOf s a == Lin) $ err KindMismatch ("array elements must be Free, got linear " ++ prettyTy a)

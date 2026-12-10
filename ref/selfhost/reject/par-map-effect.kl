@@ -1,0 +1,7 @@
+-- parMap rejects functions with non-pure effects like IO.
+import std.array
+
+main =
+  let xs = array.push array.empty 1 in
+  let ys = parMap (\x. out(x); x) xs in
+  array.length ys

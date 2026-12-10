@@ -1,0 +1,8 @@
+-- Spawned threads cannot perform user effects (handler frames live on the parent stack).
+effect Log { log : i64 => Unit }
+
+main =
+  handle
+    let h = threadSpawn (\u. log(1); 2) in
+    threadJoin h
+  with Log { log x -> () }

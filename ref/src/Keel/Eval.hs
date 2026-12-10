@@ -29,6 +29,9 @@ data Value
   | VPair Value Value
   | VCodata Env (M.Map String Term) -- ^ a cocase: each observation runs its branch in the env
   | VArray (Seq.Seq Value)
+  | VHandle Integer
+  | VTx Integer
+  | VRx Integer
 
 type Env = M.Map String Value
 
@@ -45,6 +48,9 @@ instance Show Value where
     VPair a b -> "(" ++ show a ++ ", " ++ show b ++ ")"
     VCodata {} -> "<codata>"
     VArray xs -> "[" ++ (if null xs then "" else commas (map show (toList xs))) ++ "]"
+    VHandle _ -> "<handle>"
+    VTx _ -> "<tx>"
+    VRx _ -> "<rx>"
     where
       commas = foldr1 (\a b -> a ++ ", " ++ b)
 
@@ -73,7 +79,20 @@ data Machine = Machine {mInput :: String, mFiles :: FilePath -> Maybe String, mH
 -- | Evaluation can panic, and changes the world: input not yet read, output written (newest
 -- chunk first), the open files' unread bytes by handle, the files written (Nothing: none can
 -- be) and the handles writing them, and the network (if there is one).
-data World = World {wInput :: String, wOutput :: [String], wFiles :: FilePath -> Maybe String, wOpen :: M.Map Integer String, wWritten :: Maybe (M.Map FilePath String), wWriting :: M.Map Integer FilePath, wNet :: Maybe Net, wCells :: M.Map Integer Value, wFuel :: Maybe Int}
+data World = World
+  { wInput :: String
+  , wOutput :: [String]
+  , wFiles :: FilePath -> Maybe String
+  , wOpen :: M.Map Integer String
+  , wWritten :: Maybe (M.Map FilePath String)
+  , wWriting :: M.Map Integer FilePath
+  , wNet :: Maybe Net
+  , wCells :: M.Map Integer Value
+  , wThreads :: M.Map Integer (Either Value Value)
+  , wChans :: M.Map Integer (Seq.Seq Value, Bool)
+  , wNextId :: Integer
+  , wFuel :: Maybe Int
+  }
 
 -- | A loopback network, all inside the program: listeners by fd (port, connections waiting to
 -- be accepted), connected sockets by fd, the next fd and free port, and a clock that only
@@ -111,7 +130,7 @@ runProgramAt word m p = runResolved m (resolveWord word p)
 runResolved :: Machine -> Program -> (Outcome, String, M.Map FilePath String)
 runResolved (Machine input files hosted) (Program decls main) = (either Panicked Done r, concat (reverse (wOutput w)), fromMaybe M.empty (wWritten w))
   where
-    (r, w) = runState (runExceptT (eval [] globals main)) (World input [] files M.empty (if hosted then Just M.empty else Nothing) M.empty (if hosted then Just (Net M.empty M.empty 3 49152 0) else Nothing) (M.fromList (zip [0 ..] [VInt u64 v | v <- cellInits decls])) Nothing)
+    (r, w) = runState (runExceptT (eval [] globals main)) (World input [] files M.empty (if hosted then Just M.empty else Nothing) M.empty (if hosted then Just (Net M.empty M.empty 3 49152 0) else Nothing) (M.fromList (zip [0 ..] [VInt u64 v | v <- cellInits decls])) M.empty M.empty 1 Nothing)
     -- ρ_Σ: the recursive knot of top-level definitions. Their bodies are effect-free (checked).
     globals = globalsOf decls
 
@@ -125,7 +144,7 @@ globalsOf decls = globals
       _ -> stuck "effectful top-level definition"
 
 emptyWorld :: Maybe Int -> World
-emptyWorld = World "" [] (const Nothing) M.empty Nothing M.empty Nothing M.empty
+emptyWorld = World "" [] (const Nothing) M.empty Nothing M.empty Nothing M.empty M.empty M.empty 1
 
 -- | The value of a closed term over these definitions (resolved for the word size), if it has
 -- one within @fuel@ applications and without the machine: Nothing when it panics, runs out of
@@ -157,6 +176,76 @@ eval hs env tm = case tm of
     vb <- eval hs env b
     prim op va vb
   ArrayPrim AArena _ [f] -> eval hs env (App f UnitLit)
+  ArrayPrim APar _ [f, g] -> do
+    va <- eval hs env (App f UnitLit)
+    vb <- eval hs env (App g UnitLit)
+    pure (VPair va vb)
+  ArrayPrim AParMap _ [f, xs] -> do
+    vf <- eval hs env f
+    vxs <- eval hs env xs
+    case (vf, vxs) of
+      (VClo cenv x body, VArray s) -> VArray <$> mapM (\v -> spend >> eval hs (M.insert x v cenv) body) s
+      (_, VArray _) -> stuck "parMap of a non-closure"
+      _ -> stuck "parMap of a non-array"
+  ArrayPrim AThreadSpawn _ [f] -> do
+    vf <- eval hs env f
+    tid <- freshId
+    lift $ modify (\w -> w {wThreads = M.insert tid (Left vf) (wThreads w)})
+    pure (VHandle tid)
+  ArrayPrim AThreadJoin _ [h] -> do
+    vh <- eval hs env h
+    case vh of
+      VHandle tid -> do
+        m <- lift $ gets (M.lookup tid . wThreads)
+        lift $ modify (\w -> w {wThreads = M.delete tid (wThreads w)})
+        case m of
+          Just (Right v) -> pure v
+          Just (Left (VClo cenv x body)) -> spend >> eval [] (M.insert x VUnit cenv) body
+          _ -> stuck "threadJoin of invalid handle"
+      _ -> stuck "threadJoin of non-handle"
+  ArrayPrim AChanNew _ [u] -> do
+    _ <- eval hs env u
+    cid <- freshId
+    lift $ modify (\w -> w {wChans = M.insert cid (Seq.empty, False) (wChans w)})
+    pure (VPair (VTx cid) (VRx cid))
+  ArrayPrim AChanSend _ [tx, val] -> do
+    vtx <- eval hs env tx
+    vv <- eval hs env val
+    case vtx of
+      VTx cid -> do
+        lift $ modify (\w -> w {wChans = M.adjust (\(q, cl) -> (q Seq.|> vv, cl)) cid (wChans w)})
+        pure (VTx cid)
+      _ -> stuck "chanSend on non-Tx"
+  ArrayPrim AChanClose _ [tx] -> do
+    vtx <- eval hs env tx
+    case vtx of
+      VTx cid -> lift (modify (\w -> w {wChans = M.adjust (\(q, _) -> (q, True)) cid (wChans w)})) >> pure VUnit
+      _ -> stuck "chanClose on non-Tx"
+  ArrayPrim AChanRecv _ [rx] -> do
+    vrx <- eval hs env rx
+    case vrx of
+      VRx cid -> recvLoop cid
+      _ -> stuck "chanRecv on non-Rx"
+    where
+      recvLoop cid = do
+        m <- lift $ gets (M.lookup cid . wChans)
+        case m of
+          Just (v Seq.:<| q', cl) -> do
+            lift $ modify (\w -> w {wChans = M.insert cid (q', cl) (wChans w)})
+            pure (VCon "Some" [VPair v (VRx cid)])
+          Just (Seq.Empty, True) -> do
+            lift $ modify (\w -> w {wChans = M.delete cid (wChans w)})
+            pure (VCon "None" [])
+          Just (Seq.Empty, False) -> do
+            pending <- lift $ gets (\w -> [(tid, clo) | (tid, Left clo) <- M.toList (wThreads w)])
+            case pending of
+              (tid, VClo cenv x body) : _ -> do
+                lift $ modify (\w -> w {wThreads = M.delete tid (wThreads w)})
+                res <- spend >> eval [] (M.insert x VUnit cenv) body
+                lift $ modify (\w -> w {wThreads = M.insert tid (Right res) (wThreads w)})
+                recvLoop cid
+              _ -> throwE "channel recv would block (deadlock or concurrent channel wait)"
+          Nothing -> stuck "chanRecv on closed/deleted channel"
   ArrayPrim op _ args -> mapM (eval hs env) args >>= array op
   ArrayLit _ args -> VArray . Seq.fromList <$> mapM (eval hs env) args
   If c a b -> do
@@ -484,3 +573,9 @@ foreign import ccall unsafe "math.h pow" c_pow :: Double -> Double -> Double
 
 stuck :: String -> a
 stuck msg = error ("stuck (ill-typed program?): " ++ msg)
+
+freshId :: Run Integer
+freshId = do
+  n <- lift $ gets wNextId
+  lift $ modify (\w -> w {wNextId = n + 1})
+  pure n

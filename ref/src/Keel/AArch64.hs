@@ -28,6 +28,7 @@ import Keel.Asm qualified as K
 import Keel.Check (checkProgram)
 import Keel.Fold (fold)
 import Keel.Lower
+import Keel.ParRuntime (ParAsm (..), ctxSize, emitParRuntime, maxWorkers)
 import Keel.Runtime qualified as R
 import Keel.Range (ranges)
 import Keel.Mono (compileWith)
@@ -83,7 +84,7 @@ maxSmall = 64
 
 -- | gsLocs: the line-table row (file number, line, column) for variables bound by a
 -- positioned computation; empty unless the program kept positions (debug builds).
-data GS = GS {gsLabel :: Int, gsLines :: [String], gsStrings :: M.Map String String, gsLocs :: M.Map String (Int, Int, Int), gsNullary :: S.Set Integer, gsLayouts :: M.Map (Integer, Int, Integer) Integer, gsStubs :: M.Map String String}
+data GS = GS {gsLabel :: Int, gsLines :: [String], gsStrings :: M.Map String String, gsLocs :: M.Map String (Int, Int, Int), gsNullary :: S.Set Integer, gsLayouts :: M.Map (Integer, Int, Integer) Integer, gsStubs :: M.Map String String, gsPar :: Bool}
 
 type G = State GS
 
@@ -122,8 +123,9 @@ emitProgram :: [Decl] -> Ty -> LProg -> String
 emitProgram = emitProgramWithReuse True
 
 emitProgramWithReuse :: Bool -> [Decl] -> Ty -> LProg -> String
-emitProgramWithReuse reuse decls mainTy (LProg funs statics mainF locs layouts consts _) = unlines (pruneRuntime (reverse (gsLines (execState gen (GS 0 [] M.empty rows S.empty layouts M.empty)))))
+emitProgramWithReuse reuse decls mainTy lp@(LProg funs statics mainF locs layouts consts _) = unlines (pruneRuntime (reverse (gsLines (execState gen (GS 0 [] M.empty rows S.empty layouts M.empty par)))))
   where
+    par = usesParallel lp
     printers = printerTypes decls mainTy
     files = nub [f | (f, _, _) <- M.elems locs]
     rows = M.map (\(f, l, c) -> (maybe 0 (+ 1) (elemIndex f files), l, c)) locs
@@ -167,6 +169,27 @@ emitProgramWithReuse reuse decls mainTy (LProg funs statics mainF locs layouts c
       line ("\t.zerofill __DATA,__bss,_keel_nofree," ++ show (8 * (maxSmall + 1)) ++ ",3")
       line "\t.zerofill __DATA,__bss,_keel_stats,32,3"
       line "\t.zerofill __DATA,__bss,_keel_handlers,8,3"
+      when par $ do
+        line "_keel_global_heap_ptr:"
+        ins ".quad _keel_heap"
+        line "_keel_global_heap_end:"
+        ins (".quad _keel_heap+" ++ show nativeHeapSize)
+        line "\t.p2align 4"
+        line "_keel_main_ctx:"
+        ins ".quad 0, 0"
+        ins ".quad -1"
+        ins ".quad 0"
+        ins ".quad _keel_main_ctx+80"
+        ins ".quad 0"
+        ins ".zero 560"
+        line "\t.zerofill __DATA,__bss,_keel_pool_mu,64,3"
+        line "\t.zerofill __DATA,__bss,_keel_pool_cv,64,3"
+        line "\t.zerofill __DATA,__bss,_keel_pool_done_cv,64,3"
+        line "\t.zerofill __DATA,__bss,_keel_pool_head,8,3"
+        line "\t.zerofill __DATA,__bss,_keel_pool_stop,8,3"
+        line "\t.zerofill __DATA,__bss,_keel_pool_nworkers,8,3"
+        line ("\t.zerofill __DATA,__bss,_keel_pool_tids," ++ show (8 * (maxWorkers + 1)) ++ ",3")
+        line ("\t.zerofill __DATA,__bss,_keel_worker_ctxs," ++ show (ctxSize * (maxWorkers + 1)) ++ ",4")
       -- Last, so the runtime's other data stays within adrp's ±4 GB of the code.
       line ("\t.zerofill __DATA,__bss,_keel_heap," ++ show nativeHeapSize ++ ",4")
       line "\t.section __TEXT,__cstring,cstring_literals"
@@ -334,7 +357,9 @@ emitFun :: Bool -> String -> Fun -> G ()
 emitFun reuse lbl f@(Fun name params base env envPtrs dropsSelf body) = do
   when (length params > 7) $ error "more than 7 parameters"
   layouts <- gets gsLayouts
-  let (locs, saved, frame) = allocate ["x" ++ show r | r <- [19 .. 28 :: Int]] f (params ++ env ++ bound body)
+  par <- gets gsPar
+  let regs = ["x" ++ show r | r <- [19 .. (if par then 27 else 28 :: Int)]]
+      (locs, saved, frame) = allocate regs f (params ++ env ++ bound body)
       slots = Slots locs saved (if null env && not dropsSelf then Just lbl else Nothing) (M.fromListWith (+) [(v, 1) | v <- uses body]) params (if reuse then fullFieldReuse layouts body else S.empty)
   line "\t.p2align 2"
   line (lbl ++ ":\t\t\t// " ++ name)
@@ -419,6 +444,14 @@ uses e = case e of
       RFOfInt _ a -> av a
       RFloat _ as -> concatMap av as
       RArray _ _ as -> concatMap av as
+      RPar f g _ -> av f ++ av g
+      RParMap f xs _ _ -> av f ++ av xs
+      RThreadSpawn f _ -> av f
+      RThreadJoin h -> av h
+      RChanNew _ -> []
+      RChanSend tx v _ -> av tx ++ av v
+      RChanClose tx -> av tx
+      RChanRecv rx _ _ _ -> av rx
       RIndex a i _ -> av a ++ av i
       RJoin a b -> av a ++ av b
       RArena _ -> []
@@ -584,14 +617,27 @@ withStubs g = do
 -- blocks (bit 31) are skipped; a count of zero means a freed block, which is a bug.
 dup :: Slots -> String -> G ()
 dup slots v = do
+  par <- gets gsPar
   lSkip <- newLabel
   load' slots "x16" v
   ins "ldr w17, [x16, #-8]"
   ins ("tbnz w17, #31, " ++ lSkip)
-  ins "tst w17, #0x7ffffc00"
-  jumpIf "b.eq" [] "_keel_panic_rc"
-  ins "add w17, w17, #1024"
-  ins "str w17, [x16, #-8]"
+  if par
+    then do
+      lMt <- newLabel
+      ins ("tbnz w17, #30, " ++ lMt)
+      ins "tst w17, #0x3ffffc00"
+      jumpIf "b.eq" [] "_keel_panic_rc"
+      ins "add w17, w17, #1024"
+      ins "str w17, [x16, #-8]"
+      ins ("b " ++ lSkip)
+      line (lMt ++ ":")
+      ins "bl _keel_dup_mt"
+    else do
+      ins "tst w17, #0x7ffffc00"
+      jumpIf "b.eq" [] "_keel_panic_rc"
+      ins "add w17, w17, #1024"
+      ins "str w17, [x16, #-8]"
   line (lSkip ++ ":")
 
 -- | @join@ is Nothing in tail position (return), or the slot and label a branch delivers to.
@@ -658,10 +704,17 @@ expr slots join e = case e of
       ins ("b.ne " ++ lSlow)
       -- Same freed counter and count-zero token as the helper. All child references move
       -- to the caller, so there is no child walk (also inside an arena).
-      address "x12" "_keel_stats"
-      ins "ldr x13, [x12, #24]"
-      ins "add x13, x13, #1"
-      ins "str x13, [x12, #24]"
+      par <- gets gsPar
+      if par
+        then do
+          ins "ldr x13, [x28, #72]"
+          ins "add x13, x13, #1"
+          ins "str x13, [x28, #72]"
+        else do
+          address "x12" "_keel_stats"
+          ins "ldr x13, [x12, #24]"
+          ins "add x13, x13, #1"
+          ins "str x13, [x12, #24]"
       ins "and w9, w9, #0x3ff"
       ins "str w9, [x0, #-8]" -- leave the narrow field in the upper half untouched
       ins ("b " ++ lDone)
@@ -1131,10 +1184,17 @@ rhsCode slots rhs = case rhs of
     ins ("cbz x0, " ++ lFresh)
     gets (\st -> header (gsLayouts st) lid) >>= movImm "x15"
     ins "str x15, [x0, #-8]"
-    address "x13" "_keel_stats"
-    ins "ldr x14, [x13, #16]"
-    ins "add x14, x14, #1"
-    ins "str x14, [x13, #16]"
+    par <- gets gsPar
+    if par
+      then do
+        ins "ldr x14, [x28, #64]"
+        ins "add x14, x14, #1"
+        ins "str x14, [x28, #64]"
+      else do
+        address "x13" "_keel_stats"
+        ins "ldr x14, [x13, #16]"
+        ins "add x14, x14, #1"
+        ins "str x14, [x13, #16]"
     ins ("b " ++ lDone)
     line (lFresh ++ ":")
     alloc (length as) lid
@@ -1157,8 +1217,8 @@ rhsCode slots rhs = case rhs of
   RHeader a sgn -> atom slots "x9" a >> ins (headerRead sgn "x0" ++ ", [x9, #-4]")
   RPushHandler cs lid -> do
     alloc (2 + 2 * length cs) lid
-    address "x12" "_keel_handlers"
-    ins "ldr x11, [x12]"
+    par <- gets gsPar
+    if par then ins "ldr x11, [x28, #40]" else address "x12" "_keel_handlers" >> ins "ldr x11, [x12]"
     ins "str x11, [x0]" -- the enclosing frame
     movImm "x11" (toInteger (length cs))
     ins "str x11, [x0, #8]"
@@ -1167,12 +1227,12 @@ rhsCode slots rhs = case rhs of
       ins ("str x11, [x0, #" ++ show (8 * (2 + 2 * i)) ++ "]")
       atom slots "x11" a
       ins ("str x11, [x0, #" ++ show (8 * (3 + 2 * i)) ++ "]")
-    ins "str x0, [x12]"
+    if par then ins "str x0, [x28, #40]" else ins "str x0, [x12]"
   RPopHandler a -> do
     atom slots "x0" a
     ins "ldr x9, [x0]"
-    address "x10" "_keel_handlers"
-    ins "str x9, [x10]"
+    par <- gets gsPar
+    if par then ins "str x9, [x28, #40]" else address "x10" "_keel_handlers" >> ins "str x9, [x10]"
     ins "bl _keel_drop"
     ins "mov x0, #0"
   RConv to a -> do
@@ -1229,6 +1289,33 @@ rhsCode slots rhs = case rhs of
     ins "bl _keel_perform"
   RArena True -> ins "bl _keel_arena_open"
   RArena False -> ins "bl _keel_arena_close"
+  RPar f g lid -> do
+    atom slots "x0" f
+    atom slots "x1" g
+    t <- gets (\st -> template (gsLayouts st) lid)
+    movImm "x2" t
+    ins "bl _keel_par"
+  RParMap f xs eIn eOut -> do
+    atom slots "x0" f
+    atom slots "x1" xs
+    let eInCode = elemKind eIn + case eIn of ENarrow True -> 4; EByte True -> 4; _ -> 0
+    movImm "x2" (eInCode .|. (elemKind eOut `shiftL` 4))
+    ins "bl _keel_par_map"
+  RThreadSpawn f _ -> atom slots "x0" f >> ins "bl _keel_spawn"
+  RThreadJoin h -> atom slots "x0" h >> ins "bl _keel_join"
+  RChanNew lid -> gets (\st -> template (gsLayouts st) lid) >>= movImm "x0" >> ins "bl _keel_chan_new"
+  RChanSend tx v ptr -> do
+    atom slots "x0" tx
+    atom slots "x1" v
+    movImm "x2" (if ptr then 1 else 0)
+    ins "bl _keel_chan_send"
+  RChanClose tx -> atom slots "x0" tx >> ins "bl _keel_chan_close"
+  RChanRecv rx noneLid someLid pairLid -> do
+    atom slots "x0" rx
+    gets (\st -> template (gsLayouts st) noneLid) >>= movImm "x1"
+    gets (\st -> template (gsLayouts st) someLid) >>= movImm "x2"
+    gets (\st -> template (gsLayouts st) pairLid) >>= movImm "x9"
+    ins "bl _keel_chan_recv"
   -- Arrays (spec/memory.md): length and get read the block; the rest are runtime routines.
   RArray ALength _ [a] -> atom slots "x9" a >> ins "ldr x0, [x9]"
   RArray AGet e [a, i] -> do
@@ -1580,12 +1667,17 @@ emitPrinter decls printers lbl t = do
 -- KEEL_STATS set reports the allocator counters on stderr.
 emitEntry :: S.Set String -> M.Map String (Ty, String) -> Ty -> G ()
 emitEntry enums printers t = do
+  par <- gets gsPar
   line "\t.globl _main"
   line "\t.p2align 2"
   line "_main:"
   ins "stp x29, x30, [sp, #-16]!"
   ins "mov x29, sp"
   ins "sub sp, sp, #64"
+  when par $ do
+    ins "str x28, [sp, #56]"
+    address "x28" "_keel_main_ctx"
+    ins "bl _keel_pool_init"
   ins "mov x0, #0"
   ins "bl _kf_main"
   ins "str x0, [sp, #48]"
@@ -1594,6 +1686,7 @@ emitEntry enums printers t = do
   forM_ (M.lookup (prettyTy t) printers) $ \(_, l) -> ins ("bl " ++ l)
   printStr "\n"
   when (isPtr (enumTy enums t)) $ ins "ldr x0, [sp, #48]" >> ins "bl _keel_drop"
+  when par $ ins "bl _keel_pool_shutdown"
   lNoStats <- newLabel
   name <- str "KEEL_STATS"
   address "x0" name
@@ -1614,6 +1707,7 @@ emitEntry enums printers t = do
   address "x1" fmt
   ins "bl _dprintf"
   line (lNoStats ++ ":")
+  when par $ ins "ldr x28, [sp, #56]"
   ins "mov x0, #0"
   epilogue
   ins "ret"
@@ -1625,16 +1719,17 @@ emitEntry enums printers t = do
 -- map. Statistics at @_keel_stats@: fresh allocations, recycled, in place, freed.
 -- | The portable assembler ("Keel.Asm") for the shared runtime: A = x0–x2, T = x13–x16 (what
 -- the allocator may clobber), then x9–x12.
-asmArm :: K.Asm G
-asmArm =
+asmArm :: Bool -> K.Asm G
+asmArm par =
   K.Asm
     { K.wordBytes = 8
+    , K.usesPar = par
     , K.mov = \d o -> case o of
         K.R s -> ins ("mov " ++ x d ++ ", " ++ x s)
         K.I n -> movImm (x d) n
     , K.op = \o d a b -> ins (opName o ++ " " ++ x d ++ ", " ++ x a ++ ", " ++ opnd b)
-    , K.load = \w d b off -> ins (loadName w ++ " " ++ sized w d ++ ", " ++ at b off)
-    , K.store = \w v b off -> ins (storeName w ++ " " ++ (if w == K.Word then x v else 'w' : drop 1 (x v)) ++ ", " ++ at b off)
+    , K.load = \wd d b off -> ins (loadName wd ++ " " ++ sized wd d ++ ", " ++ at b off)
+    , K.store = \wd v b off -> ins (storeName wd ++ " " ++ (if wd == K.Word then x v else 'w' : drop 1 (x v)) ++ ", " ++ at b off)
     , K.loadIx = \d b i k -> ins ("ldr " ++ x d ++ ", [" ++ x b ++ ", " ++ x i ++ ", lsl #" ++ show k ++ "]")
     , K.storeIx = \v b i k _ -> ins ("str " ++ x v ++ ", [" ++ x b ++ ", " ++ x i ++ ", lsl #" ++ show k ++ "]")
     , K.addScaled = \d a b k -> ins ("add " ++ x d ++ ", " ++ x a ++ ", " ++ x b ++ ", lsl #" ++ show k)
@@ -1652,13 +1747,67 @@ asmArm =
     , K.ret = ins "ret"
     , K.addr = address . x
     , K.loadSym = \d sym -> ins ("adrp " ++ x d ++ ", " ++ sym ++ "@PAGE") >> ins ("ldr " ++ x d ++ ", [" ++ x d ++ ", " ++ sym ++ "@PAGEOFF]")
-    , K.stat = \off t1 t2 -> do
-        address (x t1) "_keel_stats"
-        ins ("ldr " ++ x t2 ++ ", [" ++ x t1 ++ ", #" ++ show off ++ "]")
-        ins ("add " ++ x t2 ++ ", " ++ x t2 ++ ", #1")
-        ins ("str " ++ x t2 ++ ", [" ++ x t1 ++ ", #" ++ show off ++ "]")
-    , K.frame = \n -> ins ("stp x29, x30, [sp, #-" ++ show (frameSize n) ++ "]!") >> ins "mov x29, sp"
-    , K.unframe = \n -> ins ("ldp x29, x30, [sp], #" ++ show (frameSize n))
+    , K.rtAddr = \f d ->
+        if par
+          then case rtOff f of
+            0 -> ins ("mov " ++ x d ++ ", x28")
+            off -> ins ("add " ++ x d ++ ", x28, #" ++ show off)
+          else address (x d) (rtSym f)
+    , K.rtLoad = \f d ->
+        if par
+          then ins ("ldr " ++ x d ++ ", [x28, #" ++ show (rtOff f) ++ "]")
+          else ins ("adrp " ++ x d ++ ", " ++ rtSym f ++ "@PAGE") >> ins ("ldr " ++ x d ++ ", [" ++ x d ++ ", " ++ rtSym f ++ "@PAGEOFF]")
+    , K.rtStore = \f v tmp ->
+        if par
+          then ins ("str " ++ x v ++ ", [x28, #" ++ show (rtOff f) ++ "]")
+          else address (x tmp) (rtSym f) >> ins ("str " ++ x v ++ ", [" ++ x tmp ++ "]")
+    , K.atomicAdd32 = \d base delta t1 t2 -> do
+        lRetry <- newLabel
+        ins ("sub x17, " ++ x base ++ ", #8")
+        line (lRetry ++ ":")
+        ins ("ldaxr " ++ w d ++ ", [x17]")
+        case delta of
+          K.I n | n >= 0 -> ins ("add " ++ w t1 ++ ", " ++ w d ++ ", #" ++ show n)
+          K.I n -> ins ("sub " ++ w t1 ++ ", " ++ w d ++ ", #" ++ show (negate n))
+          K.R r -> ins ("add " ++ w t1 ++ ", " ++ w d ++ ", " ++ w r)
+        ins ("stlxr " ++ w t2 ++ ", " ++ w t1 ++ ", [x17]")
+        ins ("cbnz " ++ w t2 ++ ", " ++ lRetry)
+    , K.atomicOr32 = \base imm t1 t2 -> do
+        lRetry <- newLabel
+        ins ("sub x17, " ++ x base ++ ", #8")
+        line (lRetry ++ ":")
+        ins ("ldaxr " ++ w t1 ++ ", [x17]")
+        ins ("orr " ++ w t1 ++ ", " ++ w t1 ++ ", #" ++ show imm)
+        ins ("stlxr " ++ w t2 ++ ", " ++ w t1 ++ ", [x17]")
+        ins ("cbnz " ++ w t2 ++ ", " ++ lRetry)
+    , K.atomicAdd64 = \d base delta t1 t2 -> do
+        lRetry <- newLabel
+        line (lRetry ++ ":")
+        ins ("ldaxr " ++ x d ++ ", [" ++ x base ++ "]")
+        ins ("add " ++ x t1 ++ ", " ++ x d ++ ", " ++ x delta)
+        ins ("stlxr " ++ w t2 ++ ", " ++ x t1 ++ ", [" ++ x base ++ "]")
+        ins ("cbnz " ++ w t2 ++ ", " ++ lRetry)
+    , K.stat = \off t1 t2 ->
+        if par
+          then do
+            ins ("ldr " ++ x t2 ++ ", [x28, #" ++ show (48 + off) ++ "]")
+            ins ("add " ++ x t2 ++ ", " ++ x t2 ++ ", #1")
+            ins ("str " ++ x t2 ++ ", [x28, #" ++ show (48 + off) ++ "]")
+          else do
+            address (x t1) "_keel_stats"
+            ins ("ldr " ++ x t2 ++ ", [" ++ x t1 ++ ", #" ++ show off ++ "]")
+            ins ("add " ++ x t2 ++ ", " ++ x t2 ++ ", #1")
+            ins ("str " ++ x t2 ++ ", [" ++ x t1 ++ ", #" ++ show off ++ "]")
+    , K.frame = \n ->
+        let fs = frameSize n
+         in if fs <= 512
+              then ins ("stp x29, x30, [sp, #-" ++ show fs ++ "]!") >> ins "mov x29, sp"
+              else ins ("sub sp, sp, #" ++ show fs) >> ins "stp x29, x30, [sp]" >> ins "mov x29, sp"
+    , K.unframe = \n ->
+        let fs = frameSize n
+         in if fs <= 512
+              then ins ("ldp x29, x30, [sp], #" ++ show fs)
+              else ins "ldp x29, x30, [sp]" >> ins ("add sp, sp, #" ++ show fs)
     , K.slot = \i -> 16 + 8 * i
     , K.fn = \l -> line "\t.p2align 2" >> line (l ++ ":")
     , K.label = \l -> line (l ++ ":")
@@ -1670,16 +1819,33 @@ asmArm =
       K.A i -> "x" ++ show i
       K.T i -> ["x13", "x14", "x15", "x16", "x9", "x10", "x11", "x12"] !! i
       K.Sp -> "sp"
+    w r = 'w' : drop 1 (x r)
+    rtOff f = case f of
+      K.RtHeapPtr -> 0 :: Int
+      K.RtHeapEnd -> 8
+      K.RtArenaBase -> 16
+      K.RtArenaTop -> 24
+      K.RtFl -> 32
+      K.RtStats -> 48
+      K.RtFreelists -> 80
+    rtSym f = case f of
+      K.RtHeapPtr -> "_keel_heap_ptr"
+      K.RtHeapEnd -> "_keel_heap_ptr+8"
+      K.RtArenaBase -> "_keel_arena_base"
+      K.RtArenaTop -> "_keel_arena_top"
+      K.RtFl -> "_keel_fl"
+      K.RtStats -> "_keel_stats"
+      K.RtFreelists -> "_keel_freelists"
     at b off = "[" ++ x b ++ (if off == 0 then "" else ", #" ++ show off) ++ "]"
-    sized w r = case w of
+    sized w' r = case w' of
       K.Word -> x r
       K.Half32 True -> x r
       _ -> 'w' : drop 1 (x r)
-    loadName w = case w of
+    loadName w' = case w' of
       K.Byte -> "ldrb"
       K.Half32 True -> "ldrsw"
       _ -> "ldr"
-    storeName w = if w == K.Byte then "strb" else "str"
+    storeName w' = if w' == K.Byte then "strb" else "str"
     opnd o = case o of
       K.R r -> x r
       K.I n -> "#" ++ show n
@@ -1703,20 +1869,70 @@ asmArm =
       K.Ges -> "ge"
     frameSize n = 16 * ((16 + 8 * n + 15) `div` 16)
 
+parArm :: ParAsm G
+parArm =
+  ParAsm
+    { cCall = \name args -> do
+        unless (null args) $ do
+          ins "sub sp, sp, #32"
+          forM_ (zip [0 :: Int ..] args) $ \(i, o) -> case o of
+            K.R r -> ins ("str " ++ x r ++ ", [sp, #" ++ show (8 * i) ++ "]")
+            K.I n -> movImm "x17" n >> ins ("str x17, [sp, #" ++ show (8 * i) ++ "]")
+          forM_ [0 .. length args - 1] $ \i ->
+            ins ("ldr x" ++ show i ++ ", [sp, #" ++ show (8 * i) ++ "]")
+          ins "add sp, sp, #32"
+        ins ("bl _" ++ name)
+    , cStr = str
+    , divU = \d a b -> ins ("udiv " ++ x d ++ ", " ++ x a ++ ", " ++ x b)
+    }
+  where
+    x r = case r of
+      K.A i -> "x" ++ show i
+      K.T i -> ["x13", "x14", "x15", "x16", "x9", "x10", "x11", "x12"] !! i
+      K.Sp -> "sp"
+
 -- | The runtime; @used@: the built-in operations the program performs (no code for the rest).
 emitRuntime :: S.Set Int -> G ()
 emitRuntime used = do
-  R.alloc asmArm (toInteger maxSmall)
-  R.arenaOpen asmArm
-  R.arenaClose asmArm
+  par <- gets gsPar
+  let a = asmArm par
+  R.alloc a (toInteger maxSmall)
+  R.arenaOpen a
+  R.arenaClose a
 
-  R.dropBlock asmArm
-  R.dropFields asmArm
-  R.freeBlock asmArm (toInteger maxSmall)
+  R.dropBlock a
+  R.dropFields a
+  R.freeBlock a (toInteger maxSmall)
 
-  R.dropReuse asmArm
+  R.dropReuse a
 
-  R.arrays asmArm
+  R.arrays a
+
+  when par $ do
+    R.dupMt a
+    R.markMt a
+    R.refillSlab a
+    fn "_keel_worker_entry"
+    ins "stp x29, x30, [sp, #-32]!"
+    ins "mov x29, sp"
+    ins "str x28, [sp, #16]"
+    ins "mov x28, x0"
+    ins "bl _keel_worker_loop"
+    ins "mov x0, #0"
+    ins "ldr x28, [sp, #16]"
+    ins "ldp x29, x30, [sp], #32"
+    ins "ret"
+    fn "_keel_spawn_entry"
+    ins "stp x29, x30, [sp, #-32]!"
+    ins "mov x29, sp"
+    ins "str x28, [sp, #16]"
+    ins "mov x28, x0"
+    ins "bl _keel_spawn_body"
+    ins "mov x0, #0"
+    ins "ldr x28, [sp, #16]"
+    ins "ldp x29, x30, [sp], #32"
+    ins "ret"
+    emitParRuntime a parArm
 
   -- _keel_perform: x0 = operation number, x1 = argument (owned) → x0 = result. Finds the
   -- innermost frame handling the operation and calls its clause with the frames outside it
@@ -1724,8 +1940,9 @@ emitRuntime used = do
   fn "_keel_perform"
   ins "stp x29, x30, [sp, #-32]!"
   ins "mov x29, sp"
-  address "x9" "_keel_handlers"
-  ins "ldr x10, [x9]"
+  if par
+    then ins "ldr x10, [x28, #40]"
+    else address "x9" "_keel_handlers" >> ins "ldr x10, [x9]"
   ins "str x10, [sp, #16]" -- restored afterwards
   line "L_perform_frame:"
   ins "cbz x10, L_perform_machine"
@@ -1744,19 +1961,29 @@ emitRuntime used = do
   ins "b L_perform_frame"
   line "L_perform_found:"
   ins "ldr x14, [x10]"
-  ins "str x14, [x9]" -- the clause runs under the enclosing frames
+  if par
+    then ins "str x14, [x28, #40]"
+    else ins "str x14, [x9]" -- the clause runs under the enclosing frames
   ins "ldr x0, [x12, #8]"
   -- the call consumes the closure, but the frame keeps it: duplicate first
   ins "ldr w15, [x0, #-8]"
   ins "tbnz w15, #31, L_perform_call"
+  when par $ do
+    ins "tbnz w15, #30, L_perform_mt"
   ins "add w15, w15, #1024"
   ins "str w15, [x0, #-8]"
+  when par $ do
+    ins "b L_perform_call"
+    line "L_perform_mt:"
+    ins "mov x16, x0"
+    ins "bl _keel_dup_mt"
   line "L_perform_call:"
   ins "ldr x16, [x0]"
   ins "blr x16"
   ins "ldr x10, [sp, #16]"
-  address "x9" "_keel_handlers"
-  ins "str x10, [x9]"
+  if par
+    then ins "str x10, [x28, #40]"
+    else address "x9" "_keel_handlers" >> ins "str x10, [x9]"
   ins "ldp x29, x30, [sp], #32"
   ins "ret"
   line "L_perform_machine:"

@@ -32,6 +32,7 @@ import Data.Text.Encoding qualified as TE
 import Keel.AArch64 (Loc (..), constData, Reduction (..), allocate, bound, dataOf, header, keyOf, maxSmall, performedOps, prepare, printerTypes, pruneRuntime, reduction, runtimeBegin, runtimeEnd, template, uses)
 import Keel.Asm qualified as K
 import Keel.Lower
+import Keel.ParRuntime (ParAsm (..), ctxSize, emitParRuntime, maxWorkers)
 import Keel.Runtime qualified as R
 import Keel.Syntax
 import Numeric (showOct)
@@ -43,12 +44,12 @@ compileX86 p = do
 
 -- | How to turn the assembly into a program on x86-64 Linux.
 linkCommand :: FilePath -> FilePath -> (String, [String])
-linkCommand s out = ("gcc", ["-no-pie", "-o", out, s, "-lm"])
+linkCommand s out = ("gcc", ["-no-pie", "-pthread", "-o", out, s, "-lm"])
 
 heapReserve :: Integer
 heapReserve = 14 * 1024 * 1024 * 1024
 
-data GS = GS {gsLabel :: Int, gsLines :: [String], gsStrings :: M.Map String String, gsNullary :: S.Set Integer, gsLayouts :: M.Map (Integer, Int, Integer) Integer}
+data GS = GS {gsLabel :: Int, gsLines :: [String], gsStrings :: M.Map String String, gsNullary :: S.Set Integer, gsLayouts :: M.Map (Integer, Int, Integer) Integer, gsPar :: Bool}
 
 type G = State GS
 
@@ -125,9 +126,10 @@ address :: String -> String -> G ()
 address r sym = ins ("lea " ++ r ++ ", [rip + " ++ sym ++ "]")
 
 emitProgram :: [Decl] -> Ty -> LProg -> String
-emitProgram decls mainTy (LProg funs statics mainF _ layouts consts _) = unlines (pruneRuntime (reverse (gsLines final)))
+emitProgram decls mainTy lp@(LProg funs statics mainF _ layouts consts _) = unlines (pruneRuntime (reverse (gsLines final)))
   where
-    final = execState gen (GS 0 [] M.empty S.empty layouts)
+    par = usesParallel lp
+    final = execState gen (GS 0 [] M.empty S.empty layouts par)
     printers = printerTypes decls mainTy
     gen = do
       line "\t.intel_syntax noprefix"
@@ -177,6 +179,39 @@ emitProgram decls mainTy (LProg funs statics mainF _ layouts consts _) = unlines
       ins ".zero 32"
       line "_keel_handlers:"
       ins ".zero 8"
+      when par $ do
+        line "\t.data"
+        line "\t.p2align 4"
+        line "_keel_main_ctx:"
+        ins ".quad 0, 0"
+        ins ".quad -1"
+        ins ".quad 0"
+        ins ".quad _keel_main_ctx+80"
+        ins ".quad 0"
+        ins ".zero 560"
+        line "\t.bss"
+        line "\t.p2align 3"
+        line "_keel_global_heap_ptr:"
+        ins ".zero 8"
+        line "_keel_global_heap_end:"
+        ins ".zero 8"
+        line "_keel_pool_mu:"
+        ins ".zero 64"
+        line "_keel_pool_cv:"
+        ins ".zero 64"
+        line "_keel_pool_done_cv:"
+        ins ".zero 64"
+        line "_keel_pool_head:"
+        ins ".zero 8"
+        line "_keel_pool_stop:"
+        ins ".zero 8"
+        line "_keel_pool_nworkers:"
+        ins ".zero 8"
+        line "_keel_pool_tids:"
+        ins (".zero " ++ show (8 * (maxWorkers + 1)))
+        line "\t.p2align 4"
+        line "_keel_worker_ctxs:"
+        ins (".zero " ++ show (ctxSize * (maxWorkers + 1)))
       line "\t.section .rodata"
       strs <- gets gsStrings
       forM_ (M.toList strs) $ \(s, l) -> line (l ++ ":\t.asciz " ++ asciz s)
@@ -193,7 +228,9 @@ data Slots = Slots {fLocs :: M.Map String Loc, fSaved :: [(String, Int)], fLoop 
 emitFun :: String -> Fun -> G ()
 emitFun lbl f@(Fun name params base env envPtrs dropsSelf body) = do
   when (length params > 7) $ error "more than 7 parameters"
-  let (locs, saved, frame) = allocate ["rbx", "r12", "r13", "r14", "r15"] f (params ++ env ++ bound body)
+  par <- gets gsPar
+  let regs = if par then ["rbx", "r12", "r13", "r14"] else ["rbx", "r12", "r13", "r14", "r15"]
+      (locs, saved, frame) = allocate regs f (params ++ env ++ bound body)
       slots = Slots locs saved (if null env && not dropsSelf then Just lbl else Nothing) (M.fromListWith (+) [(v, 1) | v <- uses body]) params
   line "\t.p2align 4"
   line (lbl ++ ":\t\t\t# " ++ name)
@@ -238,15 +275,29 @@ atom slots r a = case a of
 -- count moves by 1024, an immortal block is negative, and a count of 0 is a freed block.
 dup :: Slots -> String -> G ()
 dup slots v = do
+  par <- gets gsPar
   lSkip <- newLabel
   load' slots "r11" v
   ins ("mov edx, " ++ mem32 "r11" (-8))
   ins "test edx, edx"
   ins ("js " ++ lSkip)
-  ins "sub edx, 1024"
-  ins "js _keel_panic_rc"
-  ins "add edx, 2048"
-  ins ("mov " ++ mem32 "r11" (-8) ++ ", edx")
+  if par
+    then do
+      lMt <- newLabel
+      ins "test edx, 0x40000000"
+      ins ("jnz " ++ lMt)
+      ins "sub edx, 1024"
+      ins "js _keel_panic_rc"
+      ins "add edx, 2048"
+      ins ("mov " ++ mem32 "r11" (-8) ++ ", edx")
+      ins ("jmp " ++ lSkip)
+      line (lMt ++ ":")
+      ins "call _keel_dup_mt"
+    else do
+      ins "sub edx, 1024"
+      ins "js _keel_panic_rc"
+      ins "add edx, 2048"
+      ins ("mov " ++ mem32 "r11" (-8) ++ ", edx")
   line (lSkip ++ ":")
 
 expr :: Slots -> Maybe (String, String) -> Expr -> G ()
@@ -639,7 +690,8 @@ rhsCode slots rhs = case rhs of
     ins ("jz " ++ lFresh)
     gets (\st -> header (gsLayouts st) lid) >>= li "r9"
     ins ("mov " ++ mem "rax" (-8) ++ ", r9")
-    ins "inc qword ptr [rip + _keel_stats + 16]"
+    par <- gets gsPar
+    ins (if par then "inc qword ptr [r15 + 64]" else "inc qword ptr [rip + _keel_stats + 16]")
     ins ("jmp " ++ lDone)
     line (lFresh ++ ":")
     alloc (length as) lid
@@ -653,7 +705,8 @@ rhsCode slots rhs = case rhs of
   RHeader a sgn -> atom slots "r11" a >> ins (narrowLoad sgn "rax" ++ mem32 "r11" (-4))
   RPushHandler cs lid -> do
     alloc (2 + 2 * length cs) lid
-    ins "mov r9, qword ptr [rip + _keel_handlers]"
+    par <- gets gsPar
+    ins (if par then "mov r9, qword ptr [r15 + 40]" else "mov r9, qword ptr [rip + _keel_handlers]")
     ins ("mov " ++ mem "rax" 0 ++ ", r9") -- the enclosing frame
     li "r9" (toInteger (length cs))
     ins ("mov " ++ mem "rax" 8 ++ ", r9")
@@ -662,11 +715,12 @@ rhsCode slots rhs = case rhs of
       ins ("mov " ++ mem "rax" (8 * (2 + 2 * i)) ++ ", r9")
       atom slots "r9" a
       ins ("mov " ++ mem "rax" (8 * (3 + 2 * i)) ++ ", r9")
-    ins "mov qword ptr [rip + _keel_handlers], rax"
+    ins (if par then "mov qword ptr [r15 + 40], rax" else "mov qword ptr [rip + _keel_handlers], rax")
   RPopHandler a -> do
     atom slots "rax" a
     ins ("mov r11, " ++ mem "rax" 0)
-    ins "mov qword ptr [rip + _keel_handlers], r11"
+    par <- gets gsPar
+    ins (if par then "mov qword ptr [r15 + 40], r11" else "mov qword ptr [rip + _keel_handlers], r11")
     ins "call _keel_drop"
     ins "xor eax, eax"
   RPerform n a -> do
@@ -728,6 +782,33 @@ rhsCode slots rhs = case rhs of
       _ -> error ("float operation " ++ show op ++ " is a copy")
   RArena True -> ins "call _keel_arena_open"
   RArena False -> ins "call _keel_arena_close"
+  RPar f g lid -> do
+    atom slots "rax" f
+    atom slots "rdi" g
+    t <- gets (\st -> template (gsLayouts st) lid)
+    li "rsi" t
+    ins "call _keel_par"
+  RParMap f xs eIn eOut -> do
+    atom slots "rax" f
+    atom slots "rdi" xs
+    let eInCode = elemKind eIn + case eIn of ENarrow True -> 4; EByte True -> 4; _ -> 0
+    li "rsi" (eInCode .|. (elemKind eOut `shiftL` 4))
+    ins "call _keel_par_map"
+  RThreadSpawn f _ -> atom slots "rax" f >> ins "call _keel_spawn"
+  RThreadJoin h -> atom slots "rax" h >> ins "call _keel_join"
+  RChanNew lid -> gets (\st -> template (gsLayouts st) lid) >>= li "rax" >> ins "call _keel_chan_new"
+  RChanSend tx v ptr -> do
+    atom slots "rax" tx
+    atom slots "rdi" v
+    li "rsi" (if ptr then 1 else 0)
+    ins "call _keel_chan_send"
+  RChanClose tx -> atom slots "rax" tx >> ins "call _keel_chan_close"
+  RChanRecv rx noneLid someLid pairLid -> do
+    atom slots "rax" rx
+    gets (\st -> template (gsLayouts st) noneLid) >>= li "rdi"
+    gets (\st -> template (gsLayouts st) someLid) >>= li "rsi"
+    gets (\st -> template (gsLayouts st) pairLid) >>= li "r8"
+    ins "call _keel_chan_recv"
   RArray ALength _ [a] -> atom slots "r11" a >> ins ("mov rax, " ++ mem "r11" 0)
   RArray AGet e [a, i] -> do
     atom slots "r11" a
@@ -1118,12 +1199,14 @@ emitPrinter decls printers lbl t = do
 -- and with KEEL_STATS set report the allocator counters on stderr.
 emitEntry :: S.Set String -> M.Map String (Ty, String) -> Ty -> G ()
 emitEntry enums printers t = do
+  par <- gets gsPar
   line "\t.globl main"
   line "\t.p2align 4"
   line "main:"
   ins "push rbp"
   ins "mov rbp, rsp"
   ins "sub rsp, 64"
+  when par $ ins ("mov " ++ mem "rsp" 56 ++ ", r15")
   -- mmap(1 GB, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE |
   -- MAP_FIXED_NOREPLACE, -1, 0); a kernel without MAP_FIXED_NOREPLACE takes it as a hint.
   ins "mov edi, 0x40000000"
@@ -1135,10 +1218,19 @@ emitEntry enums printers t = do
   ins "call mmap"
   ins "cmp rax, 0x40000000"
   ins "jne _keel_panic_oom"
-  ins "mov qword ptr [rip + _keel_heap_ptr], rax"
-  li "r11" heapReserve
-  ins "add rax, r11"
-  ins "mov qword ptr [rip + _keel_heap_ptr + 8], rax"
+  if par
+    then do
+      ins "mov qword ptr [rip + _keel_global_heap_ptr], rax"
+      li "r11" heapReserve
+      ins "add rax, r11"
+      ins "mov qword ptr [rip + _keel_global_heap_end], rax"
+      address "r15" "_keel_main_ctx"
+      ins "call _keel_pool_init"
+    else do
+      ins "mov qword ptr [rip + _keel_heap_ptr], rax"
+      li "r11" heapReserve
+      ins "add rax, r11"
+      ins "mov qword ptr [rip + _keel_heap_ptr + 8], rax"
   ins "xor eax, eax"
   ins "call _kf_main"
   ins ("mov " ++ mem "rsp" 48 ++ ", rax")
@@ -1147,6 +1239,7 @@ emitEntry enums printers t = do
   forM_ (M.lookup (prettyTy t) printers) $ \(_, l) -> ins ("call " ++ l)
   printStr "\n"
   when (isPtr (enumTy enums t)) $ ins ("mov rax, " ++ mem "rsp" 48) >> ins "call _keel_drop"
+  when par $ ins "call _keel_pool_shutdown"
   lNoStats <- newLabel
   name <- str "KEEL_STATS"
   address "rdi" name
@@ -1169,6 +1262,7 @@ emitEntry enums printers t = do
   ins "xor eax, eax"
   ins "call dprintf"
   line (lNoStats ++ ":")
+  when par $ ins ("mov r15, " ++ mem "rsp" 56)
   ins "xor eax, eax"
   ins "mov rsp, rbp"
   ins "pop rbp"
@@ -1180,10 +1274,11 @@ emitEntry enums printers t = do
 -- convention) and keep the stack 16-byte aligned at their calls.
 -- | The portable assembler ("Keel.Asm") for the shared runtime: A = rax, rdi, rsi; T = rcx,
 -- rdx, r10, r11 (what the allocator may clobber), then r8, r9.
-asmX86 :: K.Asm G
-asmX86 =
+asmX86 :: Bool -> K.Asm G
+asmX86 par =
   K.Asm
     { K.wordBytes = 8
+    , K.usesPar = par
     , K.mov = \d o -> case o of
         K.R s -> ins ("mov " ++ q d ++ ", " ++ q s)
         K.I n -> li (q d) n
@@ -1223,7 +1318,32 @@ asmX86 =
     , K.ret = ins "ret"
     , K.addr = address . q
     , K.loadSym = \d sym -> ins ("mov " ++ q d ++ ", qword ptr [rip + " ++ sym ++ "]")
-    , K.stat = \off _ _ -> ins ("inc qword ptr [rip + _keel_stats" ++ disp off ++ "]")
+    , K.rtAddr = \f d ->
+        if par
+          then case rtOff f of
+            0 -> ins ("mov " ++ q d ++ ", r15")
+            off -> ins ("lea " ++ q d ++ ", [r15 + " ++ show off ++ "]")
+          else address (q d) (rtSym f)
+    , K.rtLoad = \f d ->
+        if par
+          then ins ("mov " ++ q d ++ ", " ++ mem "r15" (rtOff f))
+          else ins ("mov " ++ q d ++ ", qword ptr [rip + " ++ rtSym f ++ "]")
+    , K.rtStore = \f v _ ->
+        if par
+          then ins ("mov " ++ mem "r15" (rtOff f) ++ ", " ++ q v)
+          else ins ("mov qword ptr [rip + " ++ rtSym f ++ "], " ++ q v)
+    , K.atomicAdd32 = \d base delta _ _ -> do
+        case delta of
+          K.I n -> ins ("mov " ++ w32 (q d) ++ ", " ++ show n)
+          K.R r -> unless (d == r) $ ins ("mov " ++ w32 (q d) ++ ", " ++ w32 (q r))
+        ins ("lock xadd " ++ mem32 (q base) (-8) ++ ", " ++ w32 (q d))
+    , K.atomicOr32 = \base imm _ _ ->
+        ins ("lock or " ++ mem32 (q base) (-8) ++ ", " ++ show imm)
+    , K.atomicAdd64 = \d base delta _ _ -> do
+        unless (d == delta) $ ins ("mov " ++ q d ++ ", " ++ q delta)
+        ins ("lock xadd " ++ mem (q base) 0 ++ ", " ++ q d)
+    , K.stat = \off _ _ ->
+        ins (if par then "inc " ++ mem "r15" (48 + off) else "inc qword ptr [rip + _keel_stats" ++ disp off ++ "]")
     , -- On entry rsp is 8 past a 16-byte boundary (the return address): keep calls aligned.
       K.frame = \n -> ins ("sub rsp, " ++ show (frameSize n))
     , K.unframe = \n -> ins ("add rsp, " ++ show (frameSize n))
@@ -1238,6 +1358,22 @@ asmX86 =
       K.A i -> ["rax", "rdi", "rsi"] !! i
       K.T i -> ["rcx", "rdx", "r10", "r11", "r8", "r9"] !! i
       K.Sp -> "rsp"
+    rtOff f = case f of
+      K.RtHeapPtr -> 0 :: Int
+      K.RtHeapEnd -> 8
+      K.RtArenaBase -> 16
+      K.RtArenaTop -> 24
+      K.RtFl -> 32
+      K.RtStats -> 48
+      K.RtFreelists -> 80
+    rtSym f = case f of
+      K.RtHeapPtr -> "_keel_heap_ptr"
+      K.RtHeapEnd -> "_keel_heap_ptr + 8"
+      K.RtArenaBase -> "_keel_arena_base"
+      K.RtArenaTop -> "_keel_arena_top"
+      K.RtFl -> "_keel_fl"
+      K.RtStats -> "_keel_stats"
+      K.RtFreelists -> "_keel_freelists"
     low8 r = case r of
       'r' : n@(d : _) | d `elem` ['0' .. '9'] -> 'r' : n ++ "b"
       ['r', a, 'x'] -> [a, 'l']
@@ -1267,20 +1403,72 @@ asmX86 =
       K.Sar -> "sar"
     frameSize n = 8 * (if even n then n + 1 else n)
 
+parX86 :: ParAsm G
+parX86 =
+  ParAsm
+    { cCall = \name args -> do
+        unless (null args) $ do
+          ins "sub rsp, 32"
+          -- Store register args first so immediates using rax never clobber A 0.
+          forM_ (zip [0 :: Int ..] args) $ \(i, o) -> case o of
+            K.R r -> ins ("mov " ++ mem "rsp" (8 * i) ++ ", " ++ q r)
+            _ -> pure ()
+          forM_ (zip [0 :: Int ..] args) $ \(i, o) -> case o of
+            K.I n -> li "rax" n >> ins ("mov " ++ mem "rsp" (8 * i) ++ ", rax")
+            _ -> pure ()
+          forM_ (zip ["rdi", "rsi", "rdx", "rcx"] [0 .. length args - 1]) $ \(reg, i) ->
+            ins ("mov " ++ reg ++ ", " ++ mem "rsp" (8 * i))
+          ins "add rsp, 32"
+        ins ("call " ++ name)
+    , cStr = str
+    , divU = \d a b -> do
+        ins ("mov rax, " ++ q a)
+        ins "xor edx, edx"
+        ins ("div " ++ q b)
+        ins ("mov " ++ q d ++ ", rax")
+    }
+  where
+    q r = case r of
+      K.A i -> ["rax", "rdi", "rsi"] !! i
+      K.T i -> ["rcx", "rdx", "r10", "r11", "r8", "r9"] !! i
+      K.Sp -> "rsp"
+
 -- | The runtime; @used@: the built-in operations the program performs (no code for the rest).
 emitRuntime :: S.Set Int -> G ()
 emitRuntime used = do
-  R.alloc asmX86 (toInteger maxSmall)
-  R.arenaOpen asmX86
-  R.arenaClose asmX86
+  par <- gets gsPar
+  let a = asmX86 par
+  R.alloc a (toInteger maxSmall)
+  R.arenaOpen a
+  R.arenaClose a
 
-  R.dropBlock asmX86
-  R.dropFields asmX86
-  R.freeBlock asmX86 (toInteger maxSmall)
+  R.dropBlock a
+  R.dropFields a
+  R.freeBlock a (toInteger maxSmall)
 
-  R.dropReuse asmX86
+  R.dropReuse a
 
-  R.arrays asmX86
+  R.arrays a
+
+  when par $ do
+    R.dupMt a
+    R.markMt a
+    R.refillSlab a
+    fn "_keel_worker_entry"
+    ins "push r15"
+    ins "mov r15, rdi"
+    ins "call _keel_worker_loop"
+    ins "xor eax, eax"
+    ins "pop r15"
+    ins "ret"
+    fn "_keel_spawn_entry"
+    ins "push r15"
+    ins "mov r15, rdi"
+    ins "call _keel_spawn_body"
+    ins "xor eax, eax"
+    ins "pop r15"
+    ins "ret"
+    emitParRuntime a parX86
 
   -- _keel_perform: rax = operation number, rdi = argument (owned) → rax = result. Finds the
   -- innermost frame handling the operation and calls its clause with the frames outside it
@@ -1289,7 +1477,7 @@ emitRuntime used = do
   ins "push rbx"
   ins "push r12"
   ins "push r13"
-  ins "mov r12, qword ptr [rip + _keel_handlers]" -- restored afterwards
+  ins (if par then "mov r12, qword ptr [r15 + 40]" else "mov r12, qword ptr [rip + _keel_handlers]") -- restored afterwards
   ins "mov rcx, r12"
   line ".L_perform_frame:"
   ins "test rcx, rcx"
@@ -1309,17 +1497,25 @@ emitRuntime used = do
   ins "jmp .L_perform_frame"
   line ".L_perform_found:"
   ins "mov rdx, qword ptr [rcx]"
-  ins "mov qword ptr [rip + _keel_handlers], rdx" -- the clause runs under the enclosing frames
+  ins (if par then "mov qword ptr [r15 + 40], rdx" else "mov qword ptr [rip + _keel_handlers], rdx") -- the clause runs under the enclosing frames
   ins "mov rax, qword ptr [rsi + 8]"
   -- the call consumes the closure, but the frame keeps it: duplicate first
   ins "mov edx, dword ptr [rax - 8]"
   ins "test edx, edx"
   ins "js .L_perform_call"
+  when par $ do
+    ins "test edx, 0x40000000"
+    ins "jnz .L_perform_mt"
   ins "add edx, 1024"
   ins "mov dword ptr [rax - 8], edx"
+  when par $ do
+    ins "jmp .L_perform_call"
+    line ".L_perform_mt:"
+    ins "mov r11, rax"
+    ins "call _keel_dup_mt"
   line ".L_perform_call:"
   ins "call qword ptr [rax]"
-  ins "mov qword ptr [rip + _keel_handlers], r12"
+  ins (if par then "mov qword ptr [r15 + 40], r12" else "mov qword ptr [rip + _keel_handlers], r12")
   ins "jmp .L_perform_ret"
   -- The machine, through the C library: out (0) and putc (1) print, getc (2) reads stdin,
   -- files; MMIO and Hart need a freestanding target.

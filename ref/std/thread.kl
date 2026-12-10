@@ -1,0 +1,26 @@
+-- Isolated OS threads and linear channels (effect Thread).
+--
+--   import std.thread
+--
+-- Task a, Sender a and Receiver a are linear:
+-- - Every spawned Task a must be joined with thread.join (no detached thread leaks).
+-- - Every Sender a must be closed with thread.close.
+-- - Every Receiver a must be drained with thread.recv until None (even linear payloads are never dropped).
+
+def spawn : forall a. (Unit -o{Thread, Panic, Diverge} a) ->{Thread, Panic, Diverge} Task a =
+  \f. threadSpawn f
+
+def join : forall a. Task a ->{Thread} a =
+  \h. threadJoin h
+
+def channel : forall a. Unit ->{Thread} (Sender a, Receiver a) =
+  \u. chanNew u
+
+def send : forall a. Sender a -> a -o{Thread} Sender a =
+  \tx v. chanSend tx v
+
+def close : forall a. Sender a ->{Thread} Unit =
+  \tx. chanClose tx
+
+def recv : forall a. Receiver a ->{Thread} Option (a, Receiver a) =
+  \rx. chanRecv rx

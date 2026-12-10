@@ -1,0 +1,34 @@
+-- Structured pure fork-join parallelism.
+--
+--   import std.par
+--
+-- par and parMap are built in (applied to all their arguments); both accept only pure
+-- computational closures (effects in {Alloc, Panic, Diverge}). On macOS AArch64 and Linux
+-- x86-64 they execute on a work-first pthread pool (configure thread count with KEEL_THREADS);
+-- in the evaluator and on RISC-V they run sequentially with the same result.
+
+def both : forall a b. (Unit ->{Panic, Diverge} a) -> (Unit ->{Panic, Diverge} b) ->{Panic, Diverge} (a, b) =
+  \f g. par f g
+
+def map : forall (a : Free) (b : Free). (a ->{Panic, Diverge} b) -> Array a ->{Panic, Diverge} Array b =
+  \f xs. parMap f xs
+
+private def reduceSlice : forall (a : Free). (a -> a ->{Panic, Diverge} a) -> a -> Array a -> i64 -> i64 -> i64 ->{Panic, Diverge} a =
+  \op z xs lo hi thresh.
+    let n = hi - lo in
+    if n <= 0 then z
+    else if n == 1 then arrayGet xs lo
+    else if n <= thresh then
+      let mid = lo + n / 2 in
+      op (reduceSlice op z xs lo mid thresh) (reduceSlice op z xs mid hi thresh)
+    else
+      let mid = lo + n / 2 in
+      let (l, r) = par (\u. reduceSlice op z xs lo mid thresh) (\u. reduceSlice op z xs mid hi thresh) in
+      op l r
+
+-- Parallel tree reduction over an array (op must be associative with identity z).
+def reduce : forall (a : Free). (a -> a ->{Panic, Diverge} a) -> a -> Array a ->{Panic, Diverge} a =
+  \op z xs.
+    let n = arrayLength xs in
+    let thresh = if n / 16 < 64 then 64 else n / 16 in
+    reduceSlice op z xs 0 n thresh

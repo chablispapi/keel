@@ -330,7 +330,7 @@ simplify (Program decls main) = evalState go (0 :: Int)
       LLam {} -> False
       Cocase {} -> False
       Proj {} -> True
-      ArrayPrim AArena _ _ -> True
+      ArrayPrim op _ _ | op `elem` [AArena, APar, AParMap, AThreadSpawn, AThreadJoin, AChanNew, AChanSend, AChanClose, AChanRecv] -> True
       _ -> any (mayPerform l) (children tm)
 
     -- Does the call itself (not its arguments) perform l?
@@ -348,7 +348,7 @@ simplify (Program decls main) = evalState go (0 :: Int)
       Unbox _ -> True
       Convert {} -> True
       FloatPrim {} -> True
-      ArrayPrim op _ _ -> op /= AArena
+      ArrayPrim op _ _ -> op `notElem` [AArena, APar, AParMap, AThreadSpawn, AThreadJoin, AChanNew, AChanSend, AChanClose, AChanRecv]
       Perform op _ -> M.lookup op opLabel /= Just l
       App {} -> not (callPerforms l tm)
       _ -> False

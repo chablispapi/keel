@@ -1,0 +1,6 @@
+-- Linear Handle must be joined; dropping it is a linearity error.
+import std.thread
+
+main =
+  let h = thread.spawn (\u. 42) in
+  0

@@ -10,7 +10,7 @@
 -- lowest set bit, an indexed store, a statistics counter) the operation takes it as an
 -- argument, and the other targets ignore it. An immediate the target can't encode is left to
 -- the assembler to reject; the shared code moves large constants into a @T@ first.
-module Keel.Asm (Reg (..), Operand (..), Cond (..), Width (..), BinOp (..), Asm (..)) where
+module Keel.Asm (Reg (..), Operand (..), Cond (..), Width (..), BinOp (..), RtField (..), Asm (..)) where
 
 data Reg = A Int | T Int | Sp
   deriving (Eq, Show)
@@ -31,8 +31,14 @@ data Width = Byte | Half32 Bool | Word
 data BinOp = Add | Sub | And | Or | Xor | Shl | Shr | Sar
   deriving (Eq, Show)
 
+-- | Thread-local runtime state fields. When 'usesPar' is False they map to global symbols;
+-- when True they live at fixed offsets of the thread context register (@x28@ / @r15@).
+data RtField = RtHeapPtr | RtHeapEnd | RtArenaBase | RtArenaTop | RtFl | RtStats | RtFreelists
+  deriving (Eq, Show)
+
 data Asm m = Asm
   { wordBytes :: Int
+  , usesPar :: Bool
   , mov :: Reg -> Operand -> m ()
   , -- | Three-address: @op o d a b@ is d = a o b. On x86 d must not be b unless it is a.
     op :: BinOp -> Reg -> Reg -> Operand -> m ()
@@ -56,6 +62,18 @@ data Asm m = Asm
   , addr :: Reg -> String -> m ()
   , -- | The word at a symbol (one instruction on x86, adrp + ldr on ARM).
     loadSym :: Reg -> String -> m ()
+  , -- | Thread-local (or global when not 'usesPar') runtime fields.
+    rtAddr :: RtField -> Reg -> m ()
+  , rtLoad :: RtField -> Reg -> m ()
+  , rtStore :: RtField -> Reg -> Reg -> m ()
+  , -- | @atomicAdd32 d base delta t1 t2@: atomically add 32-bit @delta@ to @[base - 8]@
+    -- (acquire-release), returning the previous 32-bit value zero-extended in @d@.
+    atomicAdd32 :: Reg -> Reg -> Operand -> Reg -> Reg -> m ()
+  , -- | @atomicOr32 base imm t1 t2@: atomically OR 32-bit @imm@ into @[base - 8]@.
+    atomicOr32 :: Reg -> Integer -> Reg -> Reg -> m ()
+  , -- | @atomicAdd64 d base delta t1 t2@: atomically add 64-bit @delta@ to @[base]@,
+    -- returning the previous 64-bit value in @d@.
+    atomicAdd64 :: Reg -> Reg -> Reg -> Reg -> Reg -> m ()
   , -- | Increment the statistics counter at this byte offset of @_keel_stats@ (two temps).
     stat :: Int -> Reg -> Reg -> m ()
   , -- | A frame of n 8-byte slots, the return address saved; @slot i@ is slot i's offset from

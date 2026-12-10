@@ -256,6 +256,12 @@ exampleFiles =
   , ("test/cells/queue.kl", (Just "0", "314\n-1\n10\n100\n"))
   , ("test/assurance/ranges.kl", (Just "56809", "625\n358\n-8191\n1250\n62767\n"))
   , ("test/assurance/range-panic.kl", (Nothing, "4095\n"))
+  , ("test/par/par-basic.kl", (Just "507265", ""))
+  , ("test/par/par-shared.kl", (Just "4798480", ""))
+  , ("test/par/par-map.kl", (Just "45454", ""))
+  , ("test/par/par-linear.kl", (Just "100", ""))
+  , ("test/par/thread-chan.kl", (Just "2970", ""))
+  , ("test/par/thread-stress.kl", (Just "421824", ""))
   , ("test/syntax/const-ops.kl", (Just "930031494736259442", ""))
   , ("test/memory/array32.kl", (Just "142081499369", ""))
   , ("test/memory/array32-print.kl", (Just "[-5, -5, 2147483647, -2147483648]", ""))
@@ -552,6 +558,7 @@ compileErrors :: [(FilePath, String)]
 compileErrors =
   [ ("test/memory/arena-escape.kl", "arena: the result is a pointer (Tree)")
   , ("test/memory/arena-capture.kl", "arena: it uses t : Tree from outside")
+  , ("test/par/par-arena.kl", "arena: par/parMap cannot run inside an arena")
   , ("test/syntax/nested-missing.kl", "case must match each of")
   , ("test/syntax/nested-linear.kl", "a linear value can't be matched twice")
   ]
@@ -641,7 +648,7 @@ x86Failures dir programs =
         [ "cd \"$(dirname \"$0\")\""
         , "for s in x*.s; do"
         , "  b=${s%.s}"
-        , "  if gcc -no-pie -o $b $s -lm 2> $b.ccerr; then"
+        , "  if gcc -no-pie -pthread -o $b $s -lm 2> $b.ccerr; then"
         , "    KEEL_STATS=1 timeout 60 ./$b < $b.in > $b.out 2> $b.err; echo $? > $b.code"
         , "  else echo cc > $b.code; fi"
         , "done"
@@ -714,6 +721,10 @@ riscvRefusals =
   [ (("test/numeric/float.kl", 32), "RV32 has no f64")
   , (("test/numeric/float-libm.kl", 32), "RV32 has no f64")
   , (("test/numeric/float-libm.kl", 64), "freestanding targets have no libm")
+  , (("test/par/thread-chan.kl", 32), "freestanding targets have no Thread")
+  , (("test/par/thread-chan.kl", 64), "freestanding targets have no Thread")
+  , (("test/par/thread-stress.kl", 32), "freestanding targets have no Thread")
+  , (("test/par/thread-stress.kl", 64), "freestanding targets have no Thread")
   ]
 
 -- | The firmware examples drive the board themselves: (file, board, what is typed into the

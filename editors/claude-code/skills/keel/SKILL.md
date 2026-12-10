@@ -71,6 +71,12 @@ main = printInt (area (Rect(3, 4))); putc('\n'); 0
     it), such as counting an integer down or reading until end of input. Recursion on a list
     or tree (`length (unbox rest)`), and calling `map`, `length` or `foldl`, needs none.
   - `IO`: output. `Input`: reading stdin. `Files` and `Net`: files and sockets.
+  - `Thread`: OS threads and linear channels (`import std.thread` for `thread.spawn`,
+    `thread.join`, `thread.channel`, `thread.send`, `thread.close`, `thread.recv`; linear
+    types `Task a`, `Sender a`, `Receiver a`). Hosted targets only (macOS AArch64, x86-64 Linux).
+  - **Pure parallelism (`std.par`):** `par.both (\u. e1) (\u. e2)`, `par.map f xs`, and
+    `par.reduce f combine z xs` run in parallel on hosted targets with no `Thread` effect —
+    branches may only use `{Alloc, Panic, Diverge}` (no `IO`, `Shared`, or user effects).
   - `Alloc`: building or holding a heap block. Every arrow allows it without saying so;
     `->{!Alloc}` forbids it, for code that must not touch the allocator. On RISC-V firmware,
     `def interrupt : usize ->{MMIO, !Alloc} Unit` is the interrupt handler (`test/firmware/interrupt.kl`).
@@ -136,6 +142,11 @@ Each of these has tripped up someone who had the spec open:
 | `x as Altitude` from a wider integer, without `Panic` | `x as Altitude can fail: 0..65535 does not fit 0..50000; this makes the function Panic` | add `Panic` at the input boundary, or narrow `x`'s type or interval first |
 | `50001` where `Altitude` (`0 .. 50000`) is expected | `literal 50001 is out of range for Altitude (0..50000)` | use a literal inside the declared interval |
 | `getAt(buf, i)` on `cell buf : [u8; 4]` with `i : usize in 0 .. 4`, without `Panic` | `getAt(buf, i) can be out of bounds: 0..4 does not fit 0..3; this makes the function Panic` | use `0 .. 3` (the upper bound is inclusive) |
+| `par (\u. out(1)) (\u. 2)` (or `parMap` with `IO`/`Shared`/user effects) | `par: branch performs IO; only pure effects (Alloc, Panic, Diverge) are allowed` | keep `par`/`parMap` pure, or use `thread.spawn` + `thread.channel` (`Thread` effect) for effectful concurrency |
+| `arena (\u. par …)` | `arena: par/parMap cannot run inside an arena` | put `arena` inside a `par` branch instead of putting `par` inside `arena` |
+| forgetting `thread.join h` or `thread.close tx` | `Dropped: h is linear but unused` | always `thread.join` every `Task`, `thread.close` every `Sender`, and drain every `Receiver` to `None` |
+| `def sendAll : Sender i64 -> i64 ->{Thread, Diverge} Sender i64` | `free λ… captures ["tx"]` | use a linear arrow `-o` after any linear parameter: `Sender i64 -> i64 -o{Thread, Diverge} Sender i64` |
+| `thread.spawn (\u. userOp ())` (or reading a `cell` inside `thread.spawn`) | `threadSpawn: spawned thread performs …; user effects and Shared/MMIO/Hart are not allowed across threads` | handle user effects inside the spawned thunk, and communicate across threads via channels instead of `cell`s |
 
 ## Idioms
 

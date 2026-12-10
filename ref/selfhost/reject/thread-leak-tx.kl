@@ -1,0 +1,9 @@
+-- Linear Sender must be closed; dropping it is a linearity error.
+import std.thread
+
+def drain : Receiver i64 ->{Thread, Diverge} i64 =
+  \rx. case thread.recv rx of { None -> 0 | Some(p) -> let (x, rx2) = p in drain rx2 }
+
+main =
+  let (tx, rx) = thread.channel () in
+  drain rx

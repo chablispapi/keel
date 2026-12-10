@@ -1,0 +1,5 @@
+-- par cannot run inside an open arena.
+main =
+  arena (\u.
+    let (a, b) = par (\u1. 1 + 2) (\u2. 3 + 4) in
+    a + b)

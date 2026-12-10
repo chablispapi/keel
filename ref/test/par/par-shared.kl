@@ -1,0 +1,30 @@
+-- Sharing immutable heap structures (List, Tree, Array) across par branches.
+-- Exercises mark_mt, atomic MT dup/drop, MT DropReuse/DropFields, and zero leaks (live=0).
+import std.array
+
+data Tree = Leaf(i64) | Node(Box Tree, Box Tree)
+
+def build : i64 -> i64 ->{Panic, Diverge} Tree =
+  \d v. if d <= 0 then Leaf(v)
+        else Node(box (build (d - 1) (v * 2)), box (build (d - 1) (v * 2 + 1)))
+
+def sumTree : Tree ->{Panic} i64 =
+  \t. case t of { Leaf(n) -> n | Node(l, r) -> sumTree (unbox l) + sumTree (unbox r) }
+
+def incTree : Tree ->{Panic} Tree =
+  \t. case t of { Leaf(n) -> Leaf(n + 1) | Node(l, r) -> Node(box (incTree (unbox l)), box (incTree (unbox r))) }
+
+def mkList : i64 -> List i64 ->{Panic, Diverge} List i64 =
+  \n acc. if n <= 0 then acc else mkList (n - 1) (Cons(n, box acc))
+
+def sumList : List i64 -> i64 ->{Panic} i64 =
+  \xs acc. case xs of { Nil -> acc | Cons(x, rest) -> sumList (unbox rest) (acc + x) }
+
+main =
+  let t = build 10 1 in
+  let xs = mkList 200 Nil in
+  let arr = array.fromList xs in
+  let (a, b) = par
+    (\u. sumTree (incTree t) + sumList (map (\x. x * 2) xs) 0)
+    (\u. sumTree t + array.foldl (\acc x. acc + x) 0 arr) in
+  a + b + sumTree t + sumList xs 0

@@ -43,6 +43,14 @@ data KRhs
   | KRFloat (Int, Maybe IntTy, String) [KAtom]
   | KRArray Int (Int, Bool) [KAtom]
   | KRArena Bool
+  | KRPar KAtom KAtom Integer
+  | KRParMap KAtom KAtom (Int, Bool) (Int, Bool)
+  | KRThreadSpawn KAtom Bool
+  | KRThreadJoin KAtom
+  | KRChanNew Integer
+  | KRChanSend KAtom KAtom Bool
+  | KRChanClose KAtom
+  | KRChanRecv KAtom Integer Integer Integer
   | KRIndex KAtom KAtom (Int, Bool)
   | KRJoin KAtom KAtom
   deriving (Eq, Ord)
@@ -111,6 +119,14 @@ kArrayOp op = case op of
   APop -> 6
   AArena -> 7
   ACompare -> 8
+  APar -> 9
+  AParMap -> 10
+  AThreadSpawn -> 11
+  AThreadJoin -> 12
+  AChanNew -> 13
+  AChanSend -> 14
+  AChanClose -> 15
+  AChanRecv -> 16
 
 kElem :: Elem -> (Int, Bool)
 kElem e = case e of
@@ -186,6 +202,14 @@ normFun wide f =
       RFloat op as -> KRFloat (kFloatOp op) <$> mapM normAtom as
       RArray op el as -> KRArray (kArrayOp op) (kElem el) <$> mapM normAtom as
       RArena open -> pure (KRArena open)
+      RPar f' g' lid -> KRPar <$> normAtom f' <*> normAtom g' <*> pure lid
+      RParMap f' xs eIn eOut -> KRParMap <$> normAtom f' <*> normAtom xs <*> pure (kElem eIn) <*> pure (kElem eOut)
+      RThreadSpawn f' p -> KRThreadSpawn <$> normAtom f' <*> pure p
+      RThreadJoin h -> KRThreadJoin <$> normAtom h
+      RChanNew lid -> pure (KRChanNew lid)
+      RChanSend tx v p -> KRChanSend <$> normAtom tx <*> normAtom v <*> pure p
+      RChanClose tx -> KRChanClose <$> normAtom tx
+      RChanRecv rx n s pl -> KRChanRecv <$> normAtom rx <*> pure n <*> pure s <*> pure pl
       RIndex a i el -> KRIndex <$> normAtom a <*> normAtom i <*> pure (kElem el)
       RJoin lo hi -> KRJoin <$> normAtom lo <*> normAtom hi
 
@@ -280,6 +304,14 @@ fold lp
       RFloat _ _ -> r
       RArray {} -> r
       RArena _ -> r
+      RPar {} -> r
+      RParMap {} -> r
+      RThreadSpawn {} -> r
+      RThreadJoin {} -> r
+      RChanNew {} -> r
+      RChanSend {} -> r
+      RChanClose {} -> r
+      RChanRecv {} -> r
       RIndex {} -> r
       RJoin {} -> r
 

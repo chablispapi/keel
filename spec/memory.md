@@ -23,7 +23,8 @@ pairs, closures and codata values are pointers to heap blocks. `Box` is the iden
 ```
         ┌──────────────────────────────────────────┐
   p-8   │ header: layout (bits 0–9)                 │   which constructor, words, pointer map
-        │         count (10–30)                     │   moves by 1024; 0: freed
+        │         count (10–29)                     │   moves by 1024; 0: freed
+        │         MT (30)                           │   1: shared across threads (atomic RC)
         │         immortal (31)                     │   static blocks, and overflowed counts
         │         the field, or words (32–39)       │   layouts from 512: a narrow field
         │         and pointer map (40–55)           │   below: bit i = payload word i
@@ -64,9 +65,11 @@ are pointers, and 511 for bytes (`Array u8` and `Array i8`: eight per word, as s
 file and socket buffers use). Its words field is 2 + its capacity's elements in words, capped at 255 (blocks
 that large are never recycled).
 
-The **count** has 21 bits. One that overflows (2 million references to one block) carries into
-the immortal bit: the block is never freed. A free block keeps its free-list link in its first
-word, or, with no words, in the header's high half (in words from itself).
+The **count** has 20 bits (bits 10–29). Bit 30 is the **MT** (multi-threaded) flag, and bit 31
+is **immortal**. A single-threaded count that overflows 2²⁰ − 1 (about 1 million references)
+carries into bit 30 with count 0, which the MT slow path immediately promotes to immortal; an MT
+count that overflows carries directly into bit 31 (immortal). A free block keeps its free-list
+link in its first word, or, with no words, in the header's high half (in words from itself).
 
 Top-level definitions are static blocks in the data section with an immortal header: counting
 skips them. So is each constructor without fields (`Nil`, `None`, `Leaf`): one static block
@@ -187,6 +190,41 @@ captured local are not pointers, and `e` performs only built-in effects (a user 
 could hand a pointer in or out). Counting still happens inside (in-place updates need it), and
 the statistics count an arena's blocks as freed when it closes, so `live=0` still holds.
 
+## Multithreading and thread-safe reference counting
+
+Programs that do not use `par`, `parMap`, or `Thread` (`Lower.usesParallel == False`) emit
+purely single-threaded code with global allocator state and zero atomic instructions or thread
+runtime overhead.
+
+When a program uses parallelism or OS threads on hosted targets (macOS AArch64, x86-64 Linux),
+the compiler enables Lean 4–style thread-local allocation with lazy atomic reference counting
+(`ref/src/Keel/Runtime.hs`, `ref/src/Keel/ParRuntime.hs`):
+
+- **Per-thread context (`KeelCtx`):** Each thread owns a `KeelCtx` holding its bump slab
+  pointers (`hp`, `hp_end`), its 64 size-segregated free lists, its arena nesting state, and
+  its `KEEL_STATS` counters. A reserved callee-saved register (`x28` on AArch64, `r15` on
+  x86-64) holds the current thread's `KeelCtx*` across all Keel code.
+- **Lock-free bump slabs:** Threads carve 1 MiB slabs from the shared contiguous heap
+  reservation with a single atomic `fetch_add` on the global heap cursor (`_keel_hp_global`).
+  Because every thread's allocations come from the same contiguous 14–15 GB region, 32-bit
+  packed relative pointers remain valid across threads without change.
+- **Lazy MT promotion (`bit 30`):** Blocks are allocated thread-local (`MT = 0`) and use
+  ordinary non-atomic increments and decrements. Whenever a heap value crosses a thread boundary
+  (captured by a `par`/`parMap` closure or `threadSpawn`, returned from a worker, or sent over a
+  channel), the runtime calls `_keel_mark_mt`, which iteratively sets bit 30 on the block and
+  its reachable non-MT children (stopping at immortal or already-MT blocks).
+- **Atomic RC and reuse:** Inline `dup` and runtime `drop`/`dropReuse`/`dropFields` test
+  `w & 0xC0000000` (immortal or MT): single-threaded blocks take the fast non-atomic path; MT
+  blocks use atomic `fetch_add` / `fetch_sub` (`ldaddal` on AArch64, `lock xadd` on x86-64).
+  Because `unique` checks `(w >> 10) == 1`, an MT block (whose bit 30 is set) never aliases an
+  in-place reuse check; when an MT block's count atomically drops from 1 to 0 inside `dropReuse`,
+  the thread is its sole remaining owner, so bit 30 is cleared and the block is reused in place.
+- **Stats and opaque handles:** Worker and spawned threads merge their `KeelCtx` counters
+  atomically into the global stats before exiting, so `KEEL_STATS=1` still proves `live=0`
+  across all threads. `Task`, `Sender`, and `Receiver` are linear non-RC runtime pointers
+  (`Lower.isPtr == False`) freed deterministically by `_keel_join` and `_keel_chan_recv` on
+  close.
+
 ## Measured
 
 | Program | Fresh | Recycled | In place | Live at exit |
@@ -208,13 +246,11 @@ call); known-arity calls (M4) remove them.
 - A block may have at most 16 payload words before its last pointer (the pointer map is
   16 bits); larger blocks are rejected at compile time. Arrays have no such limit.
 - Only a block's first narrow field moves into the header; the others take a word each
-  (packing two `i32` fields into one word is the next step). Counts have 21 bits: a block with
-  more than 2 million references becomes immortal and leaks.
+  (packing two `i32` fields into one word is the next step). Counts have 20 bits (bit 30 is
+  the MT flag): a block with more than ~1 million references becomes immortal and leaks.
 - Blocks over 64 words, so arrays of more than 62 elements, are not recycled: a growing array
   that isn't the last block (or on RISC-V) leaves its smaller copies behind in the bump region. A free list for large blocks (first fit,
   or size classes by powers of two) is the fix when a program runs out of heap.
-- Counts are not atomic: fine for single-core code; multicore sharing needs atomic counts or
-  ownership transfer (`notes.md` §16, concurrency).
 - **Real-time code** (`notes.md` §13): a drop can free a whole structure, which takes time
   proportional to its size. Code with timing bounds should use linear values and arenas, where
   the cost is known; reference counting already has the `Alloc` effect for that reason.

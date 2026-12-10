@@ -295,10 +295,13 @@ def builtinEffects : Unit -> List (List u8, List Ctor) = \u.
                Cons(Ctor("sockClose", ty2 (tInt "i64") (TUnit)), box Cons(Ctor("pollWait", ty2 (tPair (TData("Array", box (ty1 (tInt "i32")))) (tInt "i64")) (tInt "i64")), box
                Cons(Ctor("clockMs", ty2 (TUnit) (tInt "i64")), box Nil)))))))))), box Nil)))))))
 
--- Built-in data: Option and Array (Keel.Syntax.optionDecl, arrayDecl).
+-- Built-in data: Option, Array, Task, Sender, Receiver (Keel.Syntax.builtinDataDecls).
 def builtinData : Unit -> List Decl = \u.
   Cons(DData(false, "Option", Cons("a", box Nil), Cons(Ctor("None", Nil), box Cons(Ctor("Some", ty1 (TVar("a"))), box Nil))), box
-  Cons(DData(false, "Array", Cons("a", box Nil), Nil), box Nil))
+  Cons(DData(false, "Array", Cons("a", box Nil), Nil), box
+  Cons(DData(true, "Task", Cons("a", box Nil), Nil), box
+  Cons(DData(true, "Sender", Cons("a", box Nil), Nil), box
+  Cons(DData(true, "Receiver", Cons("a", box Nil), Nil), box Nil)))))
 
 -- The leading λs of a definition (at most 7, as Keel.Check.arity).
 def arity : Term -> i64 = \e. let n = lams e in if n < 7 then n else 7
@@ -386,7 +389,7 @@ def wfEff : Sig -> List (List u8) ->{Diverge} Option (List u8) =
   \s e. case e of
     { Nil -> None
     | Cons(l, rest) ->
-        if has l (sigEffs s) || elem l (Cons("Panic", box Cons("Diverge", box Cons("Alloc", box Nil)))) || elem l (sigEv s)
+        if has l (sigEffs s) || elem l (Cons("Thread", box Cons("Panic", box Cons("Diverge", box Cons("Alloc", box Nil))))) || elem l (sigEv s)
         then wfEff s (unbox rest)
         else Some(errLine "Unbound" (append "effect " l)) }
 
@@ -425,7 +428,7 @@ def buildSig : List Decl ->{Diverge, Panic} (Sig, Option (List u8)) =
       orErr (unique "type" types)
       (orErr (unique "constructor" (map fst cons))
       (orErr (unique "def" (map fst defs))
-      (orErr (unique "effect" (append (map fst effs) (Cons("Panic", box Cons("Diverge", box Cons("Alloc", box Nil))))))
+      (orErr (unique "effect" (append (map fst effs) (Cons("Thread", box Cons("Panic", box Cons("Diverge", box Cons("Alloc", box Nil)))))))
       (orErr (unique "operation" (map fst ops))
       (orErr (firstErr (\d. let (n, po) = d in let (ps, os) = po in unique "observation" (map ctorName os)) codatas)
       (orErr (firstErr (\d. let (n, info) = d in let (lin, pc) = info in let (ps, cs) = pc in unique "type parameter" ps) datas)
@@ -774,7 +777,7 @@ data C = C(Term, List (List u8), St)
 
 -- Names keelc treats specially that this checker doesn't handle yet.
 def special : Unit -> List (List u8) = \u.
-  string.split ' ' "arrayEmpty arrayNew arrayLength arrayGet arraySet arrayPush arrayPop arrayCompare arena floatSqrt floatToBits floatFromBits floatExp floatLog floatSin floatCos floatPow floatFloor"
+  string.split ' ' "arrayEmpty arrayNew arrayLength arrayGet arraySet arrayPush arrayPop arrayCompare arena par parMap threadSpawn threadJoin chanNew chanSend chanClose chanRecv floatSqrt floatToBits floatFromBits floatExp floatLog floatSin floatCos floatPow floatFloor"
 
 def check : St -> Env -> Term -> Ty ->{Diverge, Panic} C =
   \st env tm ex. case tm of
@@ -903,7 +906,7 @@ def infer : St -> Env -> Term ->{Diverge, Panic} R =
                   { Some(info) -> let (it, lenp) = info in let (arr, no) = lenp in R(tm, TUnit, Nil, failSt st "Mismatch" (cellUse x arr))
                   | None -> R(tm, TUnit, Nil, st) })
                 else if eq x "arrayEmpty" then (let (m, st) = freshTy st in R(ETyApp(x, box (ty1 m)), TData("Array", box (ty1 m)), Nil, setIv st None))
-                else if isSome (floatOpType x) || isSome (arrayOpType x TUnit) || eq x "arena" then R(tm, TUnit, Nil, failSt st "Mismatch" (append x " must be applied to its arguments"))
+                else if isSome (floatOpType x) || isSome (arrayOpType x TUnit) || eq x "arena" || eq x "par" || eq x "parMap" || eq x "threadSpawn" then R(tm, TUnit, Nil, failSt st "Mismatch" (append x " must be applied to its arguments"))
                 else if elem x (special ()) then R(tm, TUnit, Nil, unsupported st x)
                 else R(tm, TUnit, Nil, failSt st "Unbound" x) } })
     | EUnit -> R(tm, TUnit, Nil, setIv st None)
@@ -937,6 +940,9 @@ def infer : St -> Env -> Term ->{Diverge, Panic} R =
         (case h of
           { EVar(x) ->
               if isLocal env x || isDef env x then inferApp st env tm (unbox f) (unbox a)
+              else if eq x "par" then inferPar st env tm args
+              else if eq x "parMap" then inferParMap st env tm args
+              else if eq x "threadSpawn" then inferThreadSpawn st env tm args
               else (case floatOpType x of
                 { Some(fo) -> let (tys, r) = fo in builtinApp st env x h args tys r Nil
                 | None -> case arrayOpType x TUnit of
@@ -1120,6 +1126,44 @@ def borrowArg : St -> Env -> Term -> List (List u8) -> Ty -> Ty -> List u8 -> Bo
 def isArena : Env -> Term ->{Diverge} Bool =
   \env f. case f of { EVar(x) -> eq x "arena" && not (isLocal env x) && not (isDef env x) | _ -> false }
 
+def inferPar : St -> Env -> Term -> List Term ->{Diverge, Panic} R =
+  \st env tm args. case args of
+    { Cons(f, r1) -> (case unbox r1 of
+        { Cons(g, r2) -> if isNil (unbox r2) then
+            (case infer st env (EApp(box f, box EUnit)) of
+              { R(cf, ta, ef, st) -> case infer st env (EApp(box g, box EUnit)) of
+                  { R(cg, tb, eg, st) -> case (cf, cg) of
+                      { (EApp(f2, u1), EApp(g2, u2)) ->
+                          R(EApp(box (EApp(box EVar("par"), box (unbox f2))), box (unbox g2)), TPair(box ta, box tb), sInsert "Alloc" (sUnion ef eg), setIv st None)
+                      | _ -> R(tm, TUnit, Nil, failSt st "Mismatch" "par takes two functions of Unit: par (\\u. e1) (\\u. e2)") } } })
+            else R(tm, TUnit, Nil, failSt st "Mismatch" "par takes 2 arguments")
+        | Nil -> R(tm, TUnit, Nil, failSt st "Mismatch" "par takes 2 arguments") })
+    | Nil -> R(tm, TUnit, Nil, failSt st "Mismatch" "par takes 2 arguments") }
+
+def inferParMap : St -> Env -> Term -> List Term ->{Diverge, Panic} R =
+  \st env tm args. case args of
+    { Cons(f, r1) -> (case unbox r1 of
+        { Cons(xs, r2) -> if isNil (unbox r2) then
+            (let (a, st) = freshTy st in let (b, st) = freshTy st in let (ef, st) = freshName st in
+             case check st env xs (TData("Array", box (ty1 a))) of
+               { C(xs2, e2, st) -> case check st env f (TFun(box a, one ef, box b)) of
+                   { C(f2, e1, st) ->
+                       let head = ETyApp("parMap", box (Cons(a, box (ty1 b)))) in
+                       R(EApp(box (EApp(box head, box f2)), box xs2), TData("Array", box (ty1 b)), sInsert "Alloc" (sInsert ef (sUnion e1 e2)), setIv st None) } })
+            else R(tm, TUnit, Nil, failSt st "Mismatch" "parMap takes 2 arguments")
+        | Nil -> R(tm, TUnit, Nil, failSt st "Mismatch" "parMap takes 2 arguments") })
+    | Nil -> R(tm, TUnit, Nil, failSt st "Mismatch" "parMap takes 2 arguments") }
+
+def inferThreadSpawn : St -> Env -> Term -> List Term ->{Diverge, Panic} R =
+  \st env tm args. case args of
+    { Cons(f, r1) -> if isNil (unbox r1) then
+        (case infer st env (EApp(box f, box EUnit)) of
+          { R(cf, ta, ef, st) -> case cf of
+              { EApp(f2, u) -> R(EApp(box EVar("threadSpawn"), box (unbox f2)), TData("Task", box (ty1 ta)), sInsert "Alloc" (sInsert "Thread" ef), setIv st None)
+              | _ -> R(tm, TUnit, Nil, failSt st "Mismatch" "threadSpawn takes a function of Unit: threadSpawn (\\u. e)") } })
+        else R(tm, TUnit, Nil, failSt st "Mismatch" "threadSpawn takes 1 argument")
+    | Nil -> R(tm, TUnit, Nil, failSt st "Mismatch" "threadSpawn takes 1 argument") }
+
 -- Float and array builtins (Keel.Syntax.floatOpType, arrayOpType), applied to all their
 -- arguments at once. An array operation's head becomes arrayOp[elem], for the core check.
 def floatOpType : List u8 -> Option (List Ty, Ty) =
@@ -1140,6 +1184,11 @@ def arrayOpType : List u8 -> Ty -> Option (List Ty, (Ty, List (List u8))) =
     else if eq x "arrayPush" then Some((Cons(arr, box (ty1 a)), (arr, Nil)))
     else if eq x "arrayPop" then Some((ty1 arr, (arr, one "Panic")))
     else if eq x "arrayCompare" then (let bs = TData("Array", box (ty1 (TInt("u8")))) in Some((Cons(bs, box (ty1 bs)), (i, Nil))))
+    else if eq x "threadJoin" then Some((ty1 (TData("Task", box (ty1 a))), (a, one "Thread")))
+    else if eq x "chanNew" then Some((ty1 TUnit, (TPair(box (TData("Sender", box (ty1 a))), box (TData("Receiver", box (ty1 a)))), one "Thread")))
+    else if eq x "chanSend" then Some((Cons(TData("Sender", box (ty1 a)), box (ty1 a)), (TData("Sender", box (ty1 a)), one "Thread")))
+    else if eq x "chanClose" then Some((ty1 (TData("Sender", box (ty1 a))), (TUnit, one "Thread")))
+    else if eq x "chanRecv" then Some((ty1 (TData("Receiver", box (ty1 a))), (TData("Option", box (ty1 (TPair(box a, box (TData("Receiver", box (ty1 a))))))), one "Thread")))
     else None
 
 def isSome : forall (a : Free). Option a -> Bool = \o. case o of { Some(x) -> true | None -> false }
@@ -2254,8 +2303,14 @@ def capp : Sig -> List (List u8) -> map.Map (List u8) Ty -> Term -> Term -> Term
       | ETyApp(g, tys) -> get g (sigArity s)
       | _ -> None } in
     case h of
-      { ETyApp(x, tys) -> if has x (sigDefs s) then cappOp s rec ctx tm f a h args known else carray s rec ctx x (unbox tys) args
-      | EVar(x) -> (case floatOpType x of
+      { ETyApp(x, tys) ->
+          if has x (sigDefs s) then cappOp s rec ctx tm f a h args known
+          else if eq x "parMap" then cparMap s rec ctx (unbox tys) args
+          else carray s rec ctx x (unbox tys) args
+      | EVar(x) ->
+          if eq x "par" && not (has x ctx) && not (has x (sigDefs s)) then cpar s rec ctx args
+          else if eq x "threadSpawn" && not (has x ctx) && not (has x (sigDefs s)) then cthreadSpawn s rec ctx args
+          else (case floatOpType x of
           { Some(fo) -> if has x ctx || has x (sigDefs s) then cappOp s rec ctx tm f a h args known
               else (let (tys, r) = fo in case expectAll s rec ctx tys args of
                 { Q(t0, ea, ua, er) -> case er of { Some(m) -> Q(TUnit, Nil, Nil, er) | None -> Q(r, ea, ua, None) } })
@@ -2292,13 +2347,87 @@ def ctyapp : Sig -> List (List u8) -> List u8 -> List Ty ->{Diverge, Panic} Q =
 def takeL : forall (a : Free). i64 -> List a ->{Diverge} List a =
   \n xs. if n <= 0 then Nil else (case xs of { Nil -> Nil | Cons(x, rest) -> Cons(x, box (takeL (n -% 1) (unbox rest))) })
 
+def pureParEffs : Unit -> List (List u8) =
+  \u. Cons("Alloc", box (Cons("Panic", box (one "Diverge"))))
+
+def cpar : Sig -> List (List u8) -> map.Map (List u8) Ty -> List Term ->{Diverge, Panic} Q =
+  \s rec ctx args. case args of
+    { Cons(f, r1) -> (case unbox r1 of
+        { Cons(g, r2) -> if isNil (unbox r2) then
+            (case cinfer s rec ctx (EApp(box f, box EUnit)) of
+              { Q(ta, ef, uf, er) -> case er of
+                  { Some(m) -> Q(TUnit, Nil, Nil, er)
+                  | None -> case cinfer s rec ctx (EApp(box g, box EUnit)) of
+                      { Q(tb, eg, ug, er) -> case er of
+                          { Some(m) -> Q(TUnit, Nil, Nil, er)
+                          | None ->
+                              let bad = sDiff (sUnion ef eg) (pureParEffs ()) in
+                              if not (isNil bad) then qErr "EffectMismatch" "par: only pure effects (Alloc, Panic, Diverge) are allowed"
+                              else let (u, er2) = join2 uf ug in case er2 of
+                                { Some(m) -> Q(TUnit, Nil, Nil, er2)
+                                | None -> Q(TPair(box ta, box tb), sInsert "Alloc" (sUnion ef eg), u, None) } } } } })
+            else qErr "Mismatch" "par: wrong number of arguments"
+        | Nil -> qErr "Mismatch" "par: wrong number of arguments" })
+    | Nil -> qErr "Mismatch" "par: wrong number of arguments" }
+
+def cparMap : Sig -> List (List u8) -> map.Map (List u8) Ty -> List Ty -> List Term ->{Diverge, Panic} Q =
+  \s rec ctx tys args. case tys of
+    { Cons(a, r1) -> (case unbox r1 of
+        { Cons(b, r2) -> if not (isNil (unbox r2)) then qErr "Mismatch" "parMap: wrong type arguments" else
+            (case orErr (wfTy s a) (wfTy s b) of
+              { Some(m) -> Q(TUnit, Nil, Nil, Some(m))
+              | None ->
+                  if isLin s a then qErr "KindMismatch" (append "parMap elements must be Free, got linear " (showTy a))
+                  else if isLin s b then qErr "KindMismatch" (append "parMap elements must be Free, got linear " (showTy b))
+                  else case args of
+                    { Cons(f, a1) -> (case unbox a1 of
+                        { Cons(xs, a2) -> if not (isNil (unbox a2)) then qErr "Mismatch" "parMap: wrong number of arguments" else
+                            (case cinfer s rec ctx f of
+                              { Q(tf, ef, uf, er) -> case er of
+                                  { Some(m) -> Q(TUnit, Nil, Nil, er)
+                                  | None -> case expect s rec ctx (TData("Array", box (ty1 a))) xs of
+                                      { Q(txs, exs, uxs, er) -> case er of
+                                          { Some(m) -> Q(TUnit, Nil, Nil, er)
+                                          | None -> case tf of
+                                              { TFun(p, e, r) ->
+                                                  if not (tyEq (unbox p) a) then qErr "Mismatch" "parMap: function parameter type mismatch"
+                                                  else if not (tyEq (unbox r) b) then qErr "Mismatch" "parMap: function return type mismatch"
+                                                  else if not (isNil (sDiff e (pureParEffs ()))) then qErr "EffectMismatch" "parMap: only pure effects (Alloc, Panic, Diverge) are allowed"
+                                                  else let (u, er2) = join2 uf uxs in case er2 of
+                                                    { Some(m) -> Q(TUnit, Nil, Nil, er2)
+                                                    | None -> Q(TData("Array", box (ty1 b)), sInsert "Alloc" (sUnion e (sUnion ef exs)), u, None) }
+                                              | TLFun(p, e, r) -> qErr "KindMismatch" "parMap: function must be Free (not linear -o)"
+                                              | _ -> qErr "Mismatch" "parMap: expected a function" } } } } })
+                        | Nil -> qErr "Mismatch" "parMap: wrong number of arguments" })
+                    | Nil -> qErr "Mismatch" "parMap: wrong number of arguments" } })
+        | Nil -> qErr "Mismatch" "parMap: wrong type arguments" })
+    | Nil -> qErr "Mismatch" "parMap: wrong type arguments" }
+
+def threadAllowedEffs : Unit ->{Diverge} List (List u8) =
+  \u. sFrom (string.split ' ' "Alloc Panic Diverge Thread IO Input Files Net")
+
+def isThreadChanOp : List u8 -> Bool =
+  \x. eq x "threadJoin" || eq x "chanNew" || eq x "chanSend" || eq x "chanClose" || eq x "chanRecv"
+
+def cthreadSpawn : Sig -> List (List u8) -> map.Map (List u8) Ty -> List Term ->{Diverge, Panic} Q =
+  \s rec ctx args. case args of
+    { Cons(f, r1) -> if isNil (unbox r1) then
+        (case cinfer s rec ctx (EApp(box f, box EUnit)) of
+          { Q(ta, ef, uf, er) -> case er of
+              { Some(m) -> Q(TUnit, Nil, Nil, er)
+              | None ->
+                  if not (isNil (sDiff ef (threadAllowedEffs ()))) then qErr "EffectMismatch" "threadSpawn: user effects and Shared/MMIO/Hart are not allowed across threads"
+                  else Q(TData("Task", box (ty1 ta)), sInsert "Alloc" (sInsert "Thread" ef), uf, None) } })
+        else qErr "Mismatch" "threadSpawn: wrong number of arguments"
+    | Nil -> qErr "Mismatch" "threadSpawn: wrong number of arguments" }
+
 -- An array operation arrayOp[a] applied to its arguments (Keel.Check's ArrayPrim).
 def carray : Sig -> List (List u8) -> map.Map (List u8) Ty -> List u8 -> List Ty -> List Term ->{Diverge, Panic} Q =
   \s rec ctx x tys args. case tys of
     { Cons(a, more) -> (case wfTy s a of
         { Some(m) -> Q(TUnit, Nil, Nil, Some(m))
         | None ->
-            if isLin s a then qErr "KindMismatch" (append "array elements must be Free, got linear " (showTy a))
+            if not (isThreadChanOp x) && isLin s a then qErr "KindMismatch" (append "array elements must be Free, got linear " (showTy a))
             else case arrayOpType x a of
               { None -> Q(TUnit, Nil, Nil, Some("unsupported: polymorphism"))
               | Some(ao) -> let (ptys, rest) = ao in let (r, eff) = rest in
@@ -2575,7 +2704,7 @@ def terminates : map.Map (List u8) Term -> List (List u8) ->{Diverge, Panic} Boo
   \defs g.
     let arityOf = \f. let (ps, b) = params (defBody defs f) in length ps in
     -- ponytail: tries every choice of positions; a group with more than 4096 stays diverging.
-    if foldl (\acc f. acc * arityOf f) 1 g > 4096 then false
+    if foldl (\acc f. acc *| arityOf f) 1 g > 4096 then false
     else any (\c. all (\f. decreases defs g c f) g) (choices (map (\f. (f, range (arityOf f))) g))
 
 def range : i64 ->{Diverge, Panic} List i64 = \n. rangeFrom 0 n
@@ -2722,7 +2851,7 @@ def defsOf : List Decl ->{Diverge} List (List u8, Term) =
   \ds. concatMap (\d. case d of { DDef(f, t, e) -> Cons((f, e), box Nil) | _ -> Nil }) ds
 
 -- Effects main may leave unhandled (Keel.Check.topLevelEffects).
-def topLevelEffects : Unit ->{Diverge} List (List u8) = \u. sFrom (string.split ' ' "IO Input MMIO Hart Shared Files Net Panic Diverge Alloc")
+def topLevelEffects : Unit ->{Diverge} List (List u8) = \u. sFrom (string.split ' ' "IO Input MMIO Hart Shared Files Net Thread Panic Diverge Alloc")
 
 -- A definition's type variables (↦ linear?) and effect variables, and the type under its ∀.
 def unForall : Ty ->{Diverge} (map.Map (List u8) Bool, (List (List u8), Ty)) =

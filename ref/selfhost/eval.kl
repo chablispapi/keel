@@ -23,6 +23,9 @@ data Value =
   | VClo(Box (List (List u8, Value)), List u8, Term)
   | VCodata(Box (List (List u8, Value)), List Alt)
   | VArray(Box (Array Value))
+  | VHandle(i64)
+  | VTx(i64)
+  | VRx(i64)
 
 -- A handler frame: the clauses Alt(operation, (parameter), body) and the env at the handle.
 data H = H(List Alt, List (List u8, Value))
@@ -209,7 +212,7 @@ def machine : List u8 -> Value -> World ->{Diverge, Panic, IO, Input} Out =
 -- Builtins: array operations, float functions and arena, applied to all their arguments ----
 
 def builtinNames : Unit ->{Diverge} List (List u8) =
-  \u. string.split ' ' "arrayNew arrayLength arrayGet arraySet arrayPush arrayPop arrayCompare arena floatSqrt floatToBits floatFromBits floatExp floatLog floatSin floatCos floatPow floatFloor"
+  \u. string.split ' ' "arrayNew arrayLength arrayGet arraySet arrayPush arrayPop arrayCompare arena par parMap threadSpawn threadJoin chanNew chanSend chanClose chanRecv floatSqrt floatToBits floatFromBits floatExp floatLog floatSin floatCos floatPow floatFloor"
 
 -- An application whose head names a builtin (not shadowed): the name and the arguments.
 def builtinHead : G -> List (List u8, Value) -> Term -> List Term ->{Diverge} Option (List u8, List Term) =
@@ -233,7 +236,7 @@ def builtin : G -> List H -> List u8 -> List Value -> World ->{Diverge, Panic, I
     { Cons(a, r1) -> (case unbox r1 of
         { Nil -> builtin1 g hs name a cells -- tail
         | Cons(b, r2) -> (case unbox r2 of
-            { Nil -> builtin2 name a b cells
+            { Nil -> builtin2 g hs name a b cells
             | Cons(c, r3) -> builtin3 name a b c cells }) })
     | Nil -> Bad("stuck: builtin without arguments", cells) }
 
@@ -242,6 +245,19 @@ def builtin1 : G -> List H -> List u8 -> Value -> World ->{Diverge, Panic, IO, I
     if string.equal name "arena" then (case a of
       { VClo(cenv, x, body) -> eval g hs (Cons((x, VUnit), cenv)) body cells -- tail
       | _ -> Bad("stuck: arena of a non-closure", cells) })
+    else if string.equal name "threadSpawn" then
+      (let (tid, w2) = spawnThread a cells in Val(VHandle(tid), w2))
+    else if string.equal name "threadJoin" then (case a of
+      { VHandle(tid) -> joinThread g tid cells
+      | _ -> Bad("stuck: threadJoin of non-handle", cells) })
+    else if string.equal name "chanNew" then
+      (let (cid, w2) = newChan cells in Val(VPair(box VTx(cid), box VRx(cid)), w2))
+    else if string.equal name "chanClose" then (case a of
+      { VTx(cid) -> Val(VUnit, closeChan cid cells)
+      | _ -> Bad("stuck: chanClose of non-Tx", cells) })
+    else if string.equal name "chanRecv" then (case a of
+      { VRx(cid) -> recvChan g cid cells
+      | _ -> Bad("stuck: chanRecv of non-Rx", cells) })
     else case a of
       { VArray(xs) ->
           if string.equal name "arrayLength" then Val(VInt(i64W (), array.length (unbox xs)), cells)
@@ -259,8 +275,30 @@ def builtin1 : G -> List H -> List u8 -> Value -> World ->{Diverge, Panic, IO, I
       | VInt(w, x) -> if string.equal name "floatFromBits" then Val(VFloat(floatFromBits (x as u64)), cells) else Bad("stuck: builtin", cells)
       | _ -> Bad("stuck: builtin", cells) }
 
-def builtin2 : List u8 -> Value -> Value -> World ->{Diverge, Panic} Out =
-  \name a b cells. case (a, b) of
+def evalParMap : G -> List H -> Box (List (List u8, Value)) -> List u8 -> Term -> Array Value -> i64 -> Array Value -> World ->{Diverge, Panic, IO, Input} Out =
+  \g hs cenv x body xs i acc cells.
+    if i >= array.length xs then Val(VArray(box acc), cells)
+    else case eval g hs (Cons((x, array.get xs i), cenv)) body cells of
+      { Val(v, c2) -> evalParMap g hs cenv x body xs (i + 1) (array.push acc v) c2
+      | Bad(m, c2) -> Bad(m, c2) }
+
+def builtin2 : G -> List H -> List u8 -> Value -> Value -> World ->{Diverge, Panic, IO, Input} Out =
+  \g hs name a b cells.
+    if string.equal name "par" then (case (a, b) of
+      { (VClo(cenv1, x1, body1), VClo(cenv2, x2, body2)) ->
+          (case eval g hs (Cons((x1, VUnit), cenv1)) body1 cells of
+            { Val(v1, c2) -> case eval g hs (Cons((x2, VUnit), cenv2)) body2 c2 of
+                { Val(v2, c3) -> Val(VPair(box v1, box v2), c3)
+                | Bad(m, c3) -> Bad(m, c3) }
+            | Bad(m, c2) -> Bad(m, c2) })
+      | _ -> Bad("stuck: par of a non-closure", cells) })
+    else if string.equal name "parMap" then (case (a, b) of
+      { (VClo(cenv, x, body), VArray(xs)) -> evalParMap g hs cenv x body (unbox xs) 0 arrayEmpty cells
+      | _ -> Bad("stuck: parMap of wrong arguments", cells) })
+    else if string.equal name "chanSend" then (case a of
+      { VTx(cid) -> Val(VTx(cid), sendChan cid b cells)
+      | _ -> Bad("stuck: chanSend of non-Tx", cells) })
+    else case (a, b) of
     { (VFloat(x), VFloat(y)) -> if string.equal name "floatPow" then Val(VFloat(floatPow x y), cells) else Bad("stuck: float builtin", cells)
     | (VInt(w, n), x) -> if string.equal name "arrayNew" then (if n < 0 then outOfBounds cells else Val(VArray(box (array.make n x)), cells)) else Bad("stuck: builtin", cells)
     | (VArray(xs), VInt(w, i)) ->
@@ -403,7 +441,10 @@ def show : Value ->{Diverge, Panic} List u8 =
     | VBox(a) -> append "box " (show (unbox a))
     | VPair(a, b) -> append "(" (append (show (unbox a)) (append ", " (append (show (unbox b)) ")")))
     | VCodata(e, bs) -> "<codata>"
-    | VArray(xs) -> append "[" (append (string.join ", " (map show (array.toList (unbox xs)))) "]") }
+    | VArray(xs) -> append "[" (append (string.join ", " (map show (array.toList (unbox xs)))) "]")
+    | VHandle(id) -> "<task>"
+    | VTx(id) -> "<sender>"
+    | VRx(id) -> "<receiver>" }
 
 -- Running a program ---------------------------------------------------------------------------
 
@@ -421,13 +462,16 @@ def globalsOf : List Decl -> G =
 
 -- main's value, or the panic message.
 def runMain : List (List u8, List u8) -> List Decl -> Term ->{Diverge, Panic, IO, Input} Out =
-  \disk ds m. eval (globalsOf ds) Nil Nil m (World(cellInits ds, Fs(disk, Nil, Nil, Nil), Net(Nil, Nil, 3, 49152, 0)))
+  \disk ds m. eval (globalsOf ds) Nil Nil m (World(cellInits ds, Fs(disk, Nil, Nil, Nil), Net(Nil, Nil, 3, 49152, 0), Th(Nil, Nil, 1)))
 
 -- The world --------------------------------------------------------------------------------
--- What a program changes besides its output, as Eval.hs's World: the cell words, the files
--- and the loopback network.
+-- What a program changes besides its output, as Eval.hs's World: the cell words, the files,
+-- the loopback network, and sequential threads/channels.
 
-data World = World(Array i64, Fs, Net)
+data World = World(Array i64, Fs, Net, Th)
+
+-- Th(threads: id -> (done?, clo_or_val), channels: id -> (items, closed), nextId).
+data Th = Th(List (i64, (Bool, Value)), List (i64, (List Value, Bool)), i64)
 
 -- Fs(the files on disk the program can read, path ↦ bytes; the open files' unread bytes by
 -- handle; the files written, path ↦ bytes; the handles writing them ↦ path).
@@ -439,12 +483,12 @@ data Net = Net(List (i64, (i64, List i64)), List (i64, Sock), i64, i64, i64)
 -- A connected socket: its peer, the bytes that arrived, and whether the peer has closed.
 data Sock = Sock(i64, List u8, Bool)
 
-def cellsOf : World -> Array i64 = \w. case w of { World(c, f, n) -> c }
-def withCells : World -> Array i64 -> World = \w c. case w of { World(c0, f, n) -> World(c, f, n) }
+def cellsOf : World -> Array i64 = \w. case w of { World(c, f, n, th) -> c }
+def withCells : World -> Array i64 -> World = \w c. case w of { World(c0, f, n, th) -> World(c, f, n, th) }
 
 -- The files written, in path order, for run.kl to print.
 def writtenFiles : World ->{Diverge} List (List u8, List u8) =
-  \w. case w of { World(c, f, n) -> case f of { Fs(disk, open, written, writing) -> sortByKey written } }
+  \w. case w of { World(c, f, n, th) -> case f of { Fs(disk, open, written, writing) -> sortByKey written } }
 
 def sortByKey : forall (v : Free). List (List u8, v) ->{Diverge} List (List u8, v) =
   \kvs. prelude.foldl (\acc kv. insertByKey kv acc) Nil kvs
@@ -499,16 +543,16 @@ def contentsOf : Fs -> List u8 -> Option (List u8) =
   \f name. case f of { Fs(disk, open, written, writing) -> case lookupS name written of { Some(t) -> Some(t) | None -> lookupS name disk } }
 
 def fileOp : List u8 -> Value -> World ->{Diverge, Panic} Out =
-  \op v w. case w of { World(c, f, n) -> case f of { Fs(disk, open, written, writing) ->
+  \op v w. case w of { World(c, f, n, th) -> case f of { Fs(disk, open, written, writing) ->
     let h = nextHandle f in
     if string.equal op "openFile" then
       (case contentsOf f (bytesOf v) of
-        { Some(bytes) -> Val(i64V h, World(c, Fs(disk, putI h bytes open, written, writing), n))
+        { Some(bytes) -> Val(i64V h, World(c, Fs(disk, putI h bytes open, written, writing), n, th))
         | None -> Val(i64V (0 -% 1), w) })
     else if string.equal op "createFile" || string.equal op "appendFile" then
       (let name = bytesOf v in
        let start = if string.equal op "createFile" then Nil else (case contentsOf f name of { Some(t) -> t | None -> Nil }) in
-       Val(i64V h, World(c, Fs(disk, open, putS name start written, putI h name writing), n)))
+       Val(i64V h, World(c, Fs(disk, open, putS name start written, putI h name writing), n, th)))
     else if string.equal op "writeBytes" then
       (case v of
         { VPair(hv, bv) -> (case unbox hv of
@@ -516,7 +560,7 @@ def fileOp : List u8 -> Value -> World ->{Diverge, Panic} Out =
                 { Some(name) ->
                     let text = bytesOf (unbox bv) in
                     let old = case lookupS name written of { Some(t) -> t | None -> Nil } in
-                    Val(i64V (prelude.length text), World(c, Fs(disk, open, putS name (append old text) written, writing), n))
+                    Val(i64V (prelude.length text), World(c, Fs(disk, open, putS name (append old text) written, writing), n, th))
                 | None -> Bad("writeBytes on a handle that isn't open for writing", w) })
             | _ -> Bad("stuck: writeBytes", w) })
         | _ -> Bad("stuck: writeBytes", w) })
@@ -524,12 +568,12 @@ def fileOp : List u8 -> Value -> World ->{Diverge, Panic} Out =
       (case v of
         { VInt(hw, k) -> (case lookupI k open of
             { Some(bytes) -> (case bytes of
-                { Cons(b, rest) -> Val(i64V (b as i64), World(c, Fs(disk, putI k (unbox rest) open, written, writing), n))
+                { Cons(b, rest) -> Val(i64V (b as i64), World(c, Fs(disk, putI k (unbox rest) open, written, writing), n, th))
                 | Nil -> Val(i64V (0 -% 1), w) })
             | None -> Bad("readByte on a handle that isn't open", w) })
         | _ -> Bad("stuck: readByte", w) })
     else (case v of
-      { VInt(hw, k) -> Val(VUnit, World(c, Fs(disk, delI k open, written, delI k writing), n))
+      { VInt(hw, k) -> Val(VUnit, World(c, Fs(disk, delI k open, written, delI k writing), n, th))
       | _ -> Bad("stuck: closeFile", w) }) } }
 
 -- The loopback network (Eval.hs's network) -------------------------------------------------
@@ -541,8 +585,8 @@ def netOps : Unit ->{Diverge} List (List u8) =
 def buffer : Unit -> i64 = \u. 65536
 
 def netOp : List u8 -> Value -> World ->{Diverge, Panic} Out =
-  \op v w. case w of { World(c, f, n) -> case n of { Net(ls, socks, next, port, clock) ->
-    let ok = \r n2. Val(i64V r, World(c, f, n2)) in
+  \op v w. case w of { World(c, f, n, th) -> case n of { Net(ls, socks, next, port, clock) ->
+    let ok = \r n2. Val(i64V r, World(c, f, n2, th)) in
     let bad = Bad(append "bad Net operation " op, w) in
     if string.equal op "tcpListen" then
       (case v of
@@ -594,7 +638,7 @@ def netOp : List u8 -> Value -> World ->{Diverge, Panic} Out =
     else if string.equal op "sockRecv" then
       (case v of
         { VInt(fw, fd) -> (case lookupI fd socks of
-            { Some(s) -> (case s of { Sock(peer, inbox, closed) -> Val(byteArray inbox, World(c, f, Net(ls, putI fd (Sock(peer, Nil, closed)) socks, next, port, clock))) })
+            { Some(s) -> (case s of { Sock(peer, inbox, closed) -> Val(byteArray inbox, World(c, f, Net(ls, putI fd (Sock(peer, Nil, closed)) socks, next, port, clock), th)) })
             | None -> Val(byteArray Nil, w) })
         | _ -> bad })
     else if string.equal op "sockClose" then
@@ -605,7 +649,7 @@ def netOp : List u8 -> Value -> World ->{Diverge, Panic} Out =
                   { Some(ps) -> (case ps of { Sock(pp, pin, pc) -> putI peer (Sock(pp, pin, true)) (delI fd socks) })
                   | None -> delI fd socks }) })
               | None -> socks } in
-            Val(VUnit, World(c, f, Net(delI fd ls, socks2, next, port, clock)))
+            Val(VUnit, World(c, f, Net(delI fd ls, socks2, next, port, clock), th))
         | _ -> bad })
     else if string.equal op "pollWait" then
       (case v of
@@ -661,7 +705,66 @@ def any : forall (a : Free) 'e. (a ->{'e} Bool) -> List a ->{'e} Bool =
 
 -- For the REPL: a world with no cells yet, and running in a world kept between commands.
 -- Declarations only ever append cells, so the world grows to the program's cells.
-def freshWorld : Unit -> World = \u. World(array.empty, Fs(Nil, Nil, Nil, Nil), Net(Nil, Nil, 3, 49152, 0))
+def freshWorld : Unit -> World = \u. World(array.empty, Fs(Nil, Nil, Nil, Nil), Net(Nil, Nil, 3, 49152, 0), Th(Nil, Nil, 1))
+
+-- Sequential thread/channel simulation (matching Keel.Eval).
+def spawnThread : Value -> World ->{Diverge, Panic} (i64, World) =
+  \clo w. case w of { World(c, f, n, th) -> case th of { Th(ts, cs, nxt) ->
+    (nxt, World(c, f, n, Th(putI nxt (false, clo) ts, cs, nxt + 1))) } }
+
+def joinThread : G -> i64 -> World ->{Diverge, Panic, IO, Input} Out =
+  \g tid w. case w of { World(c, f, n, th) -> case th of { Th(ts, cs, nxt) ->
+    case lookupI tid ts of
+      { Some(dv) -> let (done, v) = dv in
+          let w2 = World(c, f, n, Th(delI tid ts, cs, nxt)) in
+          if done then Val(v, w2)
+          else (case v of
+            { VClo(cenv, x, body) -> eval g Nil (Cons((x, VUnit), cenv)) body w2
+            | _ -> Bad("stuck: threadJoin of invalid handle", w2) })
+      | None -> Bad("stuck: threadJoin of invalid handle", w) } } }
+
+def newChan : World ->{Diverge, Panic} (i64, World) =
+  \w. case w of { World(c, f, n, th) -> case th of { Th(ts, cs, nxt) ->
+    (nxt, World(c, f, n, Th(ts, putI nxt (Nil, false) cs, nxt + 1))) } }
+
+def sendChan : i64 -> Value -> World ->{Diverge, Panic} World =
+  \cid val w. case w of { World(c, f, n, th) -> case th of { Th(ts, cs, nxt) ->
+    case lookupI cid cs of
+      { Some(qc) -> let (q, cl) = qc in World(c, f, n, Th(ts, putI cid (append q (Cons(val, box Nil)), cl) cs, nxt))
+      | None -> w } } }
+
+def closeChan : i64 -> World ->{Diverge, Panic} World =
+  \cid w. case w of { World(c, f, n, th) -> case th of { Th(ts, cs, nxt) ->
+    case lookupI cid cs of
+      { Some(qc) -> let (q, cl) = qc in World(c, f, n, Th(ts, putI cid (q, true) cs, nxt))
+      | None -> w } } }
+
+def firstPending : List (i64, (Bool, Value)) -> Option (i64, Value) =
+  \ts. case ts of
+    { Nil -> None
+    | Cons(kv, rest) -> let (tid, dv) = kv in let (done, v) = dv in
+        if done then firstPending (unbox rest) else Some((tid, v)) }
+
+def storeThreadRes : i64 -> Value -> World ->{Diverge, Panic} World =
+  \tid res w. case w of { World(c, f, n, th) -> case th of { Th(ts, cs, nxt) ->
+    World(c, f, n, Th(putI tid (true, res) ts, cs, nxt)) } }
+
+def recvChan : G -> i64 -> World ->{Diverge, Panic, IO, Input} Out =
+  \g cid w. case w of { World(c, f, n, th) -> case th of { Th(ts, cs, nxt) ->
+    case lookupI cid cs of
+      { Some(qc) -> let (q, cl) = qc in case q of
+          { Cons(v, rest) -> Val(VCon("Some", box Cons(VPair(box v, box VRx(cid)), box Nil)), World(c, f, n, Th(ts, putI cid (unbox rest, cl) cs, nxt)))
+          | Nil -> if cl then Val(VCon("None", box Nil), World(c, f, n, Th(ts, delI cid cs, nxt)))
+                   else case firstPending ts of
+                     { Some(tv) -> let (tid, clo) = tv in
+                         let w2 = World(c, f, n, Th(delI tid ts, cs, nxt)) in
+                         (case clo of
+                           { VClo(cenv, x, body) -> case eval g Nil (Cons((x, VUnit), cenv)) body w2 of
+                               { Val(res, w3) -> recvChan g cid (storeThreadRes tid res w3)
+                               | Bad(m, w3) -> Bad(m, w3) }
+                           | _ -> Bad("stuck: invalid thread closure", w2) })
+                     | None -> Bad("channel recv would block (deadlock or concurrent channel wait)", w) } }
+      | None -> Bad("stuck: chanRecv on closed channel", w) } } }
 
 def growCells : World -> List Decl ->{Diverge, Panic} World =
   \w ds. let want = cellInits ds in

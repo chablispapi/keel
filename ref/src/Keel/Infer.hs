@@ -150,7 +150,7 @@ unAt e = e
 inferDecls :: M.Map String (Integer, String, [(String, [IntTy])]) -> [Decl] -> Term -> Either TypeError Program
 inferDecls queues userDecls main = evalStateT go (St 0 M.empty M.empty S.empty M.empty [] bitsInfo rangeInfo Nothing [])
   where
-    decls = optionDecl : arrayDecl : userDecls
+    decls = builtinDataDecls ++ userDecls
     bitsInfo = M.fromList [(b, (it, fs)) | Bitdata b it fs <- userDecls]
     rangeInfo = M.fromList [(r, (it, lo, hi)) | RangeType r it lo hi <- userDecls]
     sig =
@@ -801,6 +801,40 @@ infer env tm = case tm of
         case call of
           App f' _ -> pure (ArrayPrim AArena r [f'], r, eff, iv)
           _ -> failWith Mismatch "arena takes a function of Unit: arena (\\u. e)"
+  -- par f g is typed as (f (), g ()); Check restricts both branches to pure computational effects.
+  App _ _
+    | (Var x, [f, g]) <- appSpine tm
+    , Nothing <- M.lookup x (eLocals env)
+    , not (M.member x (sDefs sig))
+    , Just APar <- lookup x arrayOps -> do
+        (cf, ta, ef, _) <- infer env (App f UnitLit)
+        (cg, tb, eg, _) <- infer env (App g UnitLit)
+        case (cf, cg) of
+          (App f' _, App g' _) ->
+            pure (ArrayPrim APar (TPair ta tb) [f', g'], TPair ta tb, S.unions [S.singleton allocE, ef, eg], Nothing)
+          _ -> failWith Mismatch "par takes two functions of Unit: par (\\u. e1) (\\u. e2)"
+  -- threadSpawn f: f is Unit ->{e} a or Unit -o{e} a; propagates e and adds Thread.
+  App (Var x) f
+    | Nothing <- M.lookup x (eLocals env)
+    , not (M.member x (sDefs sig))
+    , Just AThreadSpawn <- lookup x arrayOps -> do
+        (cf, ta, ef, _) <- infer env (App f UnitLit)
+        case cf of
+          App f' _ ->
+            pure (ArrayPrim AThreadSpawn ta [f'], TData "Task" [ta], S.unions [S.singleton allocE, S.singleton threadE, ef], Nothing)
+          _ -> failWith Mismatch "threadSpawn takes a function of Unit: threadSpawn (\\u. e)"
+  -- parMap f xs: check xs first so element type a flows into f's lambda parameter.
+  App _ _
+    | (Var x, [f, xs]) <- appSpine tm
+    , Nothing <- M.lookup x (eLocals env)
+    , not (M.member x (sDefs sig))
+    , Just AParMap <- lookup x arrayOps -> do
+        a <- freshTy
+        b <- freshTy
+        ef <- freshEff
+        (xs', e2, _) <- check env xs (TData "Array" [a])
+        (f', e1, _) <- check env f (TFun a (S.singleton ef) b)
+        pure (ArrayPrim AParMap (TPair a b) [f', xs'], TData "Array" [b], S.unions [S.singleton allocE, S.singleton ef, e1, e2], Nothing)
   App _ _
     | (Var x, args) <- appSpine tm
     , Nothing <- M.lookup x (eLocals env)

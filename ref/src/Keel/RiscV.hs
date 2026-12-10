@@ -61,7 +61,19 @@ compileRiscVFor board p = do
   (decls, t, lp) <- prepareAt xlen False p
   case [f | fun <- lMain lp : M.elems (lFuns lp), Bind _ (RFloat (FLibm f) _) _ <- subExprs (funBody fun)] of
     f : _ -> Left ("not supported on this target: " ++ f ++ " (std.float's C library functions need a hosted target)")
-    [] -> emitProgram board decls t lp
+    [] ->
+      case [() | fun <- lMain lp : M.elems (lFuns lp), Bind _ r _ <- subExprs (funBody fun), isThreadRhs r] of
+        _ : _ -> Left "not supported on this target: Thread operations need a hosted target"
+        [] -> emitProgram board decls t lp
+  where
+    isThreadRhs r = case r of
+      RThreadSpawn {} -> True
+      RThreadJoin {} -> True
+      RChanNew {} -> True
+      RChanSend {} -> True
+      RChanClose {} -> True
+      RChanRecv {} -> True
+      _ -> False
 
 -- | The heap's and the stack's sizes in bytes. The Pico 2 has 520 KB of SRAM, which also holds
 -- the runtime's variables.
@@ -835,6 +847,24 @@ rhsCode slots rhs = case rhs of
   -- Arrays: as in "Keel.AArch64".
   RArena True -> ins "call _keel_arena_open"
   RArena False -> ins "call _keel_arena_close"
+  RPar f g lid -> do
+    atom slots "a0" f
+    atom slots "a1" g
+    t <- gets (\st -> template (gsLayouts st) lid)
+    li "a2" t
+    ins "call _keel_par"
+  RParMap f xs eIn eOut -> do
+    atom slots "a0" f
+    atom slots "a1" xs
+    let eInCode = elemKind eIn + case eIn of ENarrow True -> 4; EByte True -> 4; _ -> 0
+    li "a2" (eInCode .|. (elemKind eOut `shiftL` 4))
+    ins "call _keel_par_map"
+  RThreadSpawn {} -> error "RiscV: Thread operations are rejected in compileRiscVFor"
+  RThreadJoin {} -> error "RiscV: Thread operations are rejected in compileRiscVFor"
+  RChanNew {} -> error "RiscV: Thread operations are rejected in compileRiscVFor"
+  RChanSend {} -> error "RiscV: Thread operations are rejected in compileRiscVFor"
+  RChanClose {} -> error "RiscV: Thread operations are rejected in compileRiscVFor"
+  RChanRecv {} -> error "RiscV: Thread operations are rejected in compileRiscVFor"
   RArray ALength _ [a] -> atom slots "t0" a >> ins "ld a0, 0(t0)" >> wordSize >>= \w -> when (w == 4) (ins "li a1, 0")
   RArray AGet e [a, i] -> do
     hiZero slots i
@@ -1315,6 +1345,7 @@ asmRv :: Int -> K.Asm G
 asmRv w =
   K.Asm
     { K.wordBytes = w
+    , K.usesPar = False
     , K.mov = \d o -> case o of
         K.R s -> ins ("mv " ++ r d ++ ", " ++ r s)
         K.I n -> li (r d) n
@@ -1371,6 +1402,12 @@ asmRv w =
     , K.ret = ins "ret"
     , K.addr = \d sym -> ins ("la " ++ r d ++ ", " ++ sym)
     , K.loadSym = \d sym -> ins ("la " ++ r d ++ ", " ++ sym) >> ins ("ld " ++ r d ++ ", 0(" ++ r d ++ ")")
+    , K.rtAddr = \f d -> ins ("la " ++ r d ++ ", " ++ rtSym f)
+    , K.rtLoad = \f d -> ins ("la " ++ r d ++ ", " ++ rtSym f) >> ins ("ld " ++ r d ++ ", 0(" ++ r d ++ ")")
+    , K.rtStore = \f v tmp -> ins ("la " ++ r tmp ++ ", " ++ rtSym f) >> ins ("sd " ++ r v ++ ", 0(" ++ r tmp ++ ")")
+    , K.atomicAdd32 = \_ _ _ _ _ -> error "asmRv: atomicAdd32 unused when usesPar is False"
+    , K.atomicOr32 = \_ _ _ _ -> error "asmRv: atomicOr32 unused when usesPar is False"
+    , K.atomicAdd64 = \_ _ _ _ _ -> error "asmRv: atomicAdd64 unused when usesPar is False"
     , K.stat = \off t1 t2 -> do
         ins ("la " ++ r t1 ++ ", _keel_stats")
         ins ("ld " ++ r t2 ++ ", " ++ show off ++ "(" ++ r t1 ++ ")")
@@ -1389,6 +1426,14 @@ asmRv w =
       K.A i -> "a" ++ show i
       K.T i -> ["t4", "t5", "t6", "a6", "t0", "t1", "t2", "t3"] !! i
       K.Sp -> "sp"
+    rtSym f = case f of
+      K.RtHeapPtr -> "_keel_heap_ptr"
+      K.RtHeapEnd -> "_keel_heap_ptr+" ++ show w
+      K.RtArenaBase -> "_keel_arena_base"
+      K.RtArenaTop -> "_keel_arena_top"
+      K.RtFl -> "_keel_fl"
+      K.RtStats -> "_keel_stats"
+      K.RtFreelists -> "_keel_freelists"
     loadName wd = case wd of
       K.Byte -> "lbu"
       K.Half32 True -> "lw"
@@ -1433,6 +1478,171 @@ emitRuntime = do
   R.freeBlock (asmRv w) (toInteger maxSmall)
 
   R.arrays (asmRv w)
+
+  -- Sequential par (RV64; RV32 lowers par directly to a pair): a0 = f, a1 = g, a2 = pair template.
+  unless rv32 $ do
+    fn "_keel_par"
+    ins "addi sp, sp, -48"
+    ins "sd ra, 40(sp)"
+    ins "sd a1, 0(sp)"
+    ins "sd a2, 8(sp)"
+    ins "li a1, 0"
+    ins "ld t0, 0(a0)"
+    ins "jalr t0"
+    ins "sd a0, 16(sp)"
+    ins "ld a0, 0(sp)"
+    ins "li a1, 0"
+    ins "ld t0, 0(a0)"
+    ins "jalr t0"
+    ins "sd a0, 24(sp)"
+    ins "li a0, 2"
+    ins "ld a1, 8(sp)"
+    ins "call _keel_alloc"
+    ins "ld t0, 16(sp)"
+    ins "sd t0, 0(a0)"
+    ins "ld t1, 24(sp)"
+    ins "sd t1, 8(a0)"
+    ins "ld ra, 40(sp)"
+    ins "addi sp, sp, 48"
+    ins "ret"
+
+  -- Sequential parMap (RV64 and RV32): a0 = f (owned), a1 = xs (borrowed), a2 = eInCode | (eOutKind << 4).
+  fn "_keel_par_map"
+  ins "addi sp, sp, -64"
+  ins "sd ra, 56(sp)"
+  ins "sd a0, 0(sp)" -- f
+  ins "sd a1, 8(sp)" -- xs
+  ins "andi t0, a2, 15"
+  ins "sd t0, 16(sp)" -- eInCode
+  ins "srli t1, a2, 4"
+  ins "sd t1, 24(sp)" -- eOutKind
+  ins "ld t2, 0(a1)" -- len
+  ins "sd t2, 32(sp)"
+  ins "mv a0, t2"
+  ins "mv a1, t1"
+  ins "call _keel_array_alloc"
+  ins "ld t2, 32(sp)"
+  ins "sd t2, 0(a0)" -- out.len = len
+  ins "sd a0, 40(sp)" -- out
+  ins "li t0, 0"
+  ins "sd t0, 48(sp)" -- idx = 0
+  line ".L_pmap_loop:"
+  ins "ld t0, 48(sp)"
+  ins "ld t1, 32(sp)"
+  ins "bgeu t0, t1, .L_pmap_done"
+  -- Load and dup f.
+  ins "ld a0, 0(sp)"
+  ins "lw t2, -8(a0)"
+  ins "bltz t2, .L_pmap_fdup"
+  ins "addi t2, t2, 1024"
+  ins "sw t2, -8(a0)"
+  line ".L_pmap_fdup:"
+  -- Load xs[idx] into a1 (and 4(_keel_hi) for kind 1 on RV32).
+  ins "ld t2, 8(sp)" -- xs
+  ins "ld t3, 16(sp)" -- eInCode
+  ins "beqz t3, .L_pmap_u32"
+  ins "li t4, 4"
+  ins "beq t3, t4, .L_pmap_i32"
+  ins "li t4, 3"
+  ins "beq t3, t4, .L_pmap_u8"
+  ins "li t4, 7"
+  ins "beq t3, t4, .L_pmap_i8"
+  if rv32
+    then do
+      ins "li t4, 1"
+      ins "bne t3, t4, .L_pmap_ptr32"
+      ins "slli t5, t0, 3"
+      ins "add t5, t2, t5"
+      ins "lw a1, 8(t5)"
+      ins "lw t6, 12(t5)"
+      ins "la t4, _keel_hi"
+      ins "sw t6, 4(t4)"
+      ins "j .L_pmap_call"
+      line ".L_pmap_ptr32:"
+      ins "slli t5, t0, 2"
+      ins "add t5, t2, t5"
+      ins "lw a1, 8(t5)"
+      ins "lw t6, -8(a1)"
+      ins "bltz t6, .L_pmap_call"
+      ins "addi t6, t6, 1024"
+      ins "sw t6, -8(a1)"
+      ins "j .L_pmap_call"
+    else do
+      ins "slli t5, t0, 3"
+      ins "add t5, t2, t5"
+      ins "ld a1, 16(t5)"
+      ins "li t4, 2"
+      ins "bne t3, t4, .L_pmap_call"
+      ins "lw t6, -8(a1)"
+      ins "bltz t6, .L_pmap_call"
+      ins "addi t6, t6, 1024"
+      ins "sw t6, -8(a1)"
+      ins "j .L_pmap_call"
+  line ".L_pmap_u32:"
+  ins "slli t5, t0, 2"
+  ins "add t5, t2, t5"
+  ins ((if rv32 then "lw" else "lwu") ++ " a1, " ++ wd 2 ++ "(t5)")
+  ins "j .L_pmap_call"
+  line ".L_pmap_i32:"
+  ins "slli t5, t0, 2"
+  ins "add t5, t2, t5"
+  ins ("lw a1, " ++ wd 2 ++ "(t5)")
+  ins "j .L_pmap_call"
+  line ".L_pmap_u8:"
+  ins "add t5, t2, t0"
+  ins ("lbu a1, " ++ wd 2 ++ "(t5)")
+  ins "j .L_pmap_call"
+  line ".L_pmap_i8:"
+  ins "add t5, t2, t0"
+  ins ("lb a1, " ++ wd 2 ++ "(t5)")
+  line ".L_pmap_call:"
+  ins "ld t6, 0(a0)"
+  ins "jalr t6"
+  -- Store a0 (and a1 for kind 1 on RV32) into out[idx].
+  ins "ld t0, 48(sp)" -- idx
+  ins "ld t2, 40(sp)" -- out
+  ins "ld t3, 24(sp)" -- eOutKind
+  ins "beqz t3, .L_pmap_o4"
+  ins "li t4, 3"
+  ins "beq t3, t4, .L_pmap_o1"
+  if rv32
+    then do
+      ins "li t4, 1"
+      ins "bne t3, t4, .L_pmap_optr32"
+      ins "slli t5, t0, 3"
+      ins "add t5, t2, t5"
+      ins "sw a0, 8(t5)"
+      ins "sw a1, 12(t5)"
+      ins "j .L_pmap_next"
+      line ".L_pmap_optr32:"
+      ins "slli t5, t0, 2"
+      ins "add t5, t2, t5"
+      ins "sw a0, 8(t5)"
+      ins "j .L_pmap_next"
+    else do
+      ins "slli t5, t0, 3"
+      ins "add t5, t2, t5"
+      ins "sd a0, 16(t5)"
+      ins "j .L_pmap_next"
+  line ".L_pmap_o4:"
+  ins "slli t5, t0, 2"
+  ins "add t5, t2, t5"
+  ins ("sw a0, " ++ wd 2 ++ "(t5)")
+  ins "j .L_pmap_next"
+  line ".L_pmap_o1:"
+  ins "add t5, t2, t0"
+  ins ("sb a0, " ++ wd 2 ++ "(t5)")
+  line ".L_pmap_next:"
+  ins "addi t0, t0, 1"
+  ins "sd t0, 48(sp)"
+  ins "j .L_pmap_loop"
+  line ".L_pmap_done:"
+  ins "ld a0, 0(sp)" -- drop f
+  ins "call _keel_drop"
+  ins "ld a0, 40(sp)" -- return out
+  ins "ld ra, 56(sp)"
+  ins "addi sp, sp, 64"
+  ins "ret"
 
   R.dropReuse (asmRv w)
 

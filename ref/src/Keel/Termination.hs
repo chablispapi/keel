@@ -30,7 +30,7 @@ terminatingGroups decls groups = M.map (\g -> if g `S.member` total then S.empty
           choices = sequence [[(f, i) | i <- [0 .. arity f - 1]] | f <- members]
           -- Each member's parameters, body and starting env, once: the same for every choice.
           info = M.fromList [(f, start f) | f <- members]
-       in product (map arity members) <= 4096 && any (\c -> all (decreases g info (M.fromList c)) members) choices
+       in product (map (toInteger . arity) members) <= 4096 && any (\c -> all (decreases g info (M.fromList c)) members) choices
     start f =
       let (ps, body) = params (fromMaybe UnitLit (M.lookup f defs))
        in (body, Env (M.fromList [(p, Just (False, k)) | (k, p) <- zip [0 ..] ps]) M.empty (assigned body))

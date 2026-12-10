@@ -1,0 +1,4 @@
+-- par rejects branches with non-pure effects like IO.
+main =
+  let (a, b) = par (\u. out(1); 1) (\u. 2) in
+  a + b

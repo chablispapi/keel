@@ -1,0 +1,22 @@
+-- Nested fork-join parallelism: exercises work-first caller-helps scheduling under recursion.
+import std.par
+
+def fib : i64 ->{Panic, Diverge} i64 =
+  \n. if n < 2 then n
+      else if n < 12 then fib (n - 1) + fib (n - 2)
+      else
+        let (a, b) = par (\u. fib (n - 1)) (\u. fib (n - 2)) in
+        a + b
+
+def sumRange : i64 -> i64 ->{Panic, Diverge} i64 =
+  \lo hi.
+    if hi - lo <= 16 then
+      if lo >= hi then 0 else lo + sumRange (lo + 1) hi
+    else
+      let mid = lo + (hi - lo) / 2 in
+      let (a, b) = par (\u. sumRange lo mid) (\u. sumRange mid hi) in
+      a + b
+
+main =
+  let (f, s) = par.both (\u. fib 20) (\u. sumRange 1 1001) in
+  f + s

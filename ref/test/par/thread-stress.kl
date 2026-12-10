@@ -1,0 +1,31 @@
+-- Multi-threaded contention stress test: 4 spawned threads sharing MT trees & lists simultaneously.
+import std.thread
+
+data Tree = Leaf(i64) | Node(Box Tree, Box Tree)
+
+def build : i64 -> i64 ->{Panic, Diverge} Tree =
+  \d v. if d <= 0 then Leaf(v)
+        else Node(box (build (d - 1) (v * 2)), box (build (d - 1) (v * 2 + 1)))
+
+def sumTree : Tree ->{Panic} i64 =
+  \t. case t of { Leaf(n) -> n | Node(l, r) -> sumTree (unbox l) + sumTree (unbox r) }
+
+def mapTree : (i64 ->{Panic} i64) -> Tree ->{Panic} Tree =
+  \f t. case t of { Leaf(n) -> Leaf(f n) | Node(l, r) -> Node(box (mapTree f (unbox l)), box (mapTree f (unbox r))) }
+
+def work : i64 -> Tree -> i64 ->{Panic, Diverge} i64 =
+  \k t acc.
+    if k <= 0 then acc
+    else work (k - 1) t (acc + sumTree (mapTree (\x. x + k) t))
+
+main =
+  let t = build 7 1 in
+  let h1 = thread.spawn (\u. work 4 t 0) in
+  let h2 = thread.spawn (\u. work 4 t 0) in
+  let h3 = thread.spawn (\u. work 4 t 0) in
+  let h4 = thread.spawn (\u. work 4 t 0) in
+  let r1 = thread.join h1 in
+  let r2 = thread.join h2 in
+  let r3 = thread.join h3 in
+  let r4 = thread.join h4 in
+  r1 + r2 + r3 + r4 + sumTree t

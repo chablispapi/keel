@@ -1,0 +1,10 @@
+-- Linear values split across par branches (linear closures -o).
+linear data Token = Tok(i64)
+
+def spend : Token ->{Panic} i64 = \t. case t of { Tok(n) -> n * 10 }
+
+main =
+  let a = Tok(3) in
+  let b = Tok(7) in
+  let (x, y) = par (\u. spend a) (\u. spend b) in
+  x + y

@@ -1,7 +1,7 @@
 -- | The runtime routines the three back ends share, written once against "Keel.Asm"
 -- (spec/backends.md). Each back end's @emitRuntime@ calls these with its own emitters; what
 -- only one target has (host I/O, sockets, RISC-V printing and traps) stays there.
-module Keel.Runtime (alloc, dropBlock, dropFields, dropReuse, freeBlock, arenaOpen, arenaClose, arrays) where
+module Keel.Runtime (alloc, dropBlock, dropFields, dropReuse, freeBlock, arenaOpen, arenaClose, arrays, markMt, dupMt, refillSlab, incRef) where
 
 import Control.Monad (unless, when)
 import Keel.Asm
@@ -103,11 +103,30 @@ arrayNew a = do
   branch a Eq (T 0) (I 0) dropIt
   load a (Half32 True) (T 4) (T 1) (-8)
   branch a Lts (T 4) (I 0) done
+  when (usesPar a) $ do
+    lSt <- newLabel a
+    lMtImm <- newLabel a
+    branchBit a False 30 (T 4) (T 3) lSt
+    -- MT element: check ST overflow (count == 0) or large delta (>= 2^20) -> immortalize.
+    mov a (T 3) (I 0x3ffffc00)
+    op a And (T 3) (T 3) (R (T 4))
+    branch a Eq (T 3) (I 0) lMtImm
+    op a Sub (T 5) (T 0) (I 1)
+    branch a Eq (T 5) (I 0) done
+    mov a (T 3) (I 0x100000)
+    branch a Geu (T 5) (R (T 3)) lMtImm
+    op a Shl (T 5) (T 5) (I 10)
+    atomicAdd32 a (T 3) (T 1) (R (T 5)) (T 4) (A 1)
+    jump a done
+    label a lMtImm
+    atomicOr32 a (T 1) 0x80000000 (T 3) (T 4)
+    jump a done
+    label a lSt
   op a Shr (T 5) (T 4) (I 10) -- the count
   op a Add (T 5) (T 5) (R (T 0))
   op a Sub (T 5) (T 5) (I 1)
   op a And (T 4) (T 4) (I 0x3ff)
-  op a Shr (T 3) (T 5) (I 21)
+  op a Shr (T 3) (T 5) (I (if usesPar a then 20 else 21))
   branch a Eq (T 3) (I 0) counted
   mov a (T 5) (I 0x200000) -- overflowed: immortal (bit 31 after the shift)
   label a counted
@@ -172,8 +191,7 @@ arrayClone a = do
   branch a Ne (T 3) (I 0) shared
   op a And (T 3) (T 2) (I 0x3ff) -- count 0
   store a (Half32 False) (T 3) (T 0) (-8)
-  loadSym a (T 3) "_keel_arena_base"
-  branch a Geu (T 0) (R (T 3)) done -- in an open arena: freed when it closes
+  inOpenArena a (T 0) (T 3) done -- in an open arena: freed when it closes
   stat a 24 (T 3) (T 4)
   store a Word (A 0) Sp (slot a 1)
   mov a (A 0) (R (T 0))
@@ -189,15 +207,21 @@ arrayClone a = do
   branch a Geu (T 3) (R (T 1)) dec
   addScaled a (T 4) (T 0) (T 3) (wordShift a)
   load a Word (T 4) (T 4) elems
-  load a (Half32 True) (T 5) (T 4) (-8)
-  branch a Lts (T 5) (I 0) next
-  op a Add (T 5) (T 5) (I 1024)
-  store a (Half32 False) (T 5) (T 4) (-8)
-  label a next
+  incRef a (T 4) (T 5) (A 1) (A 2)
   op a Add (T 3) (T 3) (I 1)
   jump a dup
   label a dec
   branch a Lts (T 2) (I 0) done -- immortal (static or overflowed): leave its header alone
+  when (usesPar a) $ do
+    lStDec <- newLabel a
+    branchBit a False 30 (T 2) (T 3) lStDec
+    -- MT array: drop via _keel_drop so atomic 1->0 also frees the old array and its elements.
+    store a Word (A 0) Sp (slot a 1)
+    mov a (A 0) (R (T 0))
+    call a "_keel_drop"
+    load a Word (A 0) Sp (slot a 1)
+    jump a done
+    label a lStDec
   op a Sub (T 2) (T 2) (I 1024)
   store a (Half32 False) (T 2) (T 0) (-8)
   label a done
@@ -209,7 +233,6 @@ arrayClone a = do
     copied = local a "aclone_copied"
     shared = local a "aclone_shared"
     dup = local a "aclone_dup"
-    next = local a "aclone_next"
     dec = local a "aclone_dec"
     done = local a "aclone_ret"
 
@@ -300,13 +323,13 @@ arrayPush a = do
   kindOf a (T 2) (A 0)
   elemWords a (T 4) (T 1) (T 2) (T 3)
   addScaled a (T 4) (A 0) (T 4) (wordShift a) -- the block's end
-  addr a (T 5) "_keel_heap_ptr"
+  rtAddr a RtHeapPtr (T 5)
   load a Word (T 3) (T 5) 0
   branch a Ne (T 4) (R (T 3)) copy
   elemWords a (T 4) (A 1) (T 2) (T 3)
   addScaled a (T 3) (A 0) (T 4) (wordShift a)
   load a Word (T 1) (T 5) 8
-  branch a Gtu (T 3) (R (T 1)) "_keel_panic_oom"
+  branch a Gtu (T 3) (R (T 1)) (if usesPar a then copy else "_keel_panic_oom")
   store a Word (T 3) (T 5) 0
   store a Word (A 1) (A 0) (wordBytes a)
   capWords a (T 4) (T 1) -- the header's words, capped as in _keel_array_alloc
@@ -521,7 +544,7 @@ alloc a maxSmall = do
   fn a "_keel_alloc"
   mov a (T 0) (I maxSmall)
   branch a Gtu (A 0) (R (T 0)) bump
-  loadSym a (T 0) "_keel_fl" -- the free lists, or an empty table while an arena is open
+  rtLoad a RtFl (T 0) -- the free lists, or an empty table while an arena is open
   loadIx a (T 1) (T 0) (A 0) 3
   branch a Eq (T 1) (I 0) bump
   branch a Eq (A 0) (I 0) link0
@@ -531,12 +554,12 @@ alloc a maxSmall = do
   stat a 8 (T 2) (T 3)
   jump a header
   label a bump
-  addr a (T 0) "_keel_heap_ptr"
+  rtAddr a RtHeapPtr (T 0)
   load a Word (T 1) (T 0) 0
   addScaled a (T 2) (T 1) (A 0) (wordShift a)
   op a Add (T 2) (T 2) (I 8)
   load a Word (T 3) (T 0) 8
-  branch a Gtu (T 2) (R (T 3)) "_keel_panic_oom"
+  branch a Gtu (T 2) (R (T 3)) (if usesPar a then refill else "_keel_panic_oom")
   store a Word (T 2) (T 0) 0
   op a Add (T 1) (T 1) (I 8)
   stat a 0 (T 2) (T 3)
@@ -552,11 +575,23 @@ alloc a maxSmall = do
   branch a Eq (T 2) (I 0) pop
   addScaled a (T 2) (T 1) (T 2) (wordShift a)
   jump a pop
+  when (usesPar a) $ do
+    label a refill
+    frame a 2
+    store a Word (A 0) Sp (slot a 0)
+    store a Word (A 1) Sp (slot a 1)
+    op a Sub (A 0) (T 2) (R (T 1)) -- needed bytes
+    call a "_keel_refill_slab"
+    load a Word (A 0) Sp (slot a 0)
+    load a Word (A 1) Sp (slot a 1)
+    unframe a 2
+    jump a bump
   where
     bump = local a "alloc_bump"
     pop = local a "alloc_pop"
     header = local a "alloc_header"
     link0 = local a "alloc_link0"
+    refill = local a "alloc_refill"
 
 -- | _keel_drop: A 0 = block. Decrement; at zero, drop the children and free the block. The
 -- last pointer child is handled by looping, so dropping a long list uses constant stack.
@@ -574,8 +609,7 @@ dropBlock a = do
   label a top
   decrement done
   label a zero
-  loadSym a (T 1) "_keel_arena_base"
-  branch a Geu (A 0) (R (T 1)) done -- in an open arena: freed when it closes
+  inOpenArena a (A 0) (T 1) done -- in an open arena: freed when it closes
   stat a 24 (T 1) (T 2)
   store a Word (A 0) Sp (slot a 0)
   op a And (T 2) (T 0) (I 0x3ff) -- the layout
@@ -640,14 +674,40 @@ dropBlock a = do
   where
     -- Decrement A 0's count; go to @out@ unless it reached zero (or the block is immortal).
     decrement out = do
+      lZero <- newLabel a
       load a (Half32 True) (T 0) (A 0) (-8)
-      branch a Lts (T 0) (I 0) out -- immortal
-      op a Shr (T 1) (T 0) (I 10)
-      branch a Eq (T 1) (I 0) "_keel_panic_rc" -- the count was 0: a freed block
-      op a Sub (T 0) (T 0) (I 1024)
-      store a (Half32 False) (T 0) (A 0) (-8)
-      op a Shr (T 1) (T 0) (I 10)
-      branch a Ne (T 1) (I 0) out
+      branch a Lts (T 0) (I 0) out -- bit 31 = immortal
+      when (usesPar a) $ do
+        lMt <- newLabel a
+        branchBit a True 30 (T 0) (T 1) lMt
+        op a Shr (T 1) (T 0) (I 10)
+        branch a Eq (T 1) (I 0) "_keel_panic_rc"
+        op a Sub (T 0) (T 0) (I 1024)
+        store a (Half32 False) (T 0) (A 0) (-8)
+        op a Shr (T 1) (T 0) (I 10)
+        branch a Ne (T 1) (I 0) out
+        jump a lZero
+        label a lMt
+        mov a (T 1) (I 0x3ffffc00)
+        op a And (T 1) (T 1) (R (T 0))
+        branch a Eq (T 1) (I 0) out -- ST overflowed into bit 30: immortal
+        atomicAdd32 a (T 0) (A 0) (I (-1024)) (T 1) (T 2)
+        mov a (T 1) (I 0x3ffffc00)
+        op a And (T 1) (T 1) (R (T 0))
+        op a Shr (T 1) (T 1) (I 10)
+        branch a Eq (T 1) (I 0) "_keel_panic_rc"
+        op a Sub (T 1) (T 1) (I 1)
+        branch a Ne (T 1) (I 0) out
+        op a And (T 0) (T 0) (I 0x3ff)
+        store a (Half32 False) (T 0) (A 0) (-8)
+      unless (usesPar a) $ do
+        op a Shr (T 1) (T 0) (I 10)
+        branch a Eq (T 1) (I 0) "_keel_panic_rc" -- the count was 0: a freed block
+        op a Sub (T 0) (T 0) (I 1024)
+        store a (Half32 False) (T 0) (A 0) (-8)
+        op a Shr (T 1) (T 0) (I 10)
+        branch a Ne (T 1) (I 0) out
+      label a lZero
     top = local a "drop_top"
     fast = local a "drop_fast"
     zero = local a "drop_zero"
@@ -670,15 +730,39 @@ dropFields a = do
   fn a "_keel_drop_fields"
   load a (Half32 True) (T 0) (A 0) (-8)
   branch a Lts (T 0) (I 0) dupMask -- immortal
-  op a Shr (T 1) (T 0) (I 10)
-  branch a Eq (T 1) (I 0) "_keel_panic_rc"
-  op a Sub (T 0) (T 0) (I 1024)
-  store a (Half32 False) (T 0) (A 0) (-8)
-  op a Shr (T 1) (T 0) (I 10)
-  branch a Ne (T 1) (I 0) dupMask -- shared
+  when (usesPar a) $ do
+    lMt <- newLabel a
+    branchBit a True 30 (T 0) (T 1) lMt
+    op a Shr (T 1) (T 0) (I 10)
+    branch a Eq (T 1) (I 0) "_keel_panic_rc"
+    op a Sub (T 0) (T 0) (I 1024)
+    store a (Half32 False) (T 0) (A 0) (-8)
+    op a Shr (T 1) (T 0) (I 10)
+    branch a Ne (T 1) (I 0) dupMask -- shared
+    jump a uniquePath
+    label a lMt
+    mov a (T 1) (I 0x3ffffc00)
+    op a And (T 1) (T 1) (R (T 0))
+    branch a Eq (T 1) (I 0) dupMask -- ST overflowed: immortal
+    atomicAdd32 a (T 0) (A 0) (I (-1024)) (T 1) (T 2)
+    mov a (T 1) (I 0x3ffffc00)
+    op a And (T 1) (T 1) (R (T 0))
+    op a Shr (T 1) (T 1) (I 10)
+    branch a Eq (T 1) (I 0) "_keel_panic_rc"
+    op a Sub (T 1) (T 1) (I 1)
+    branch a Ne (T 1) (I 0) dupMask -- still shared
+    op a And (T 0) (T 0) (I 0x3ff)
+    store a (Half32 False) (T 0) (A 0) (-8)
+  unless (usesPar a) $ do
+    op a Shr (T 1) (T 0) (I 10)
+    branch a Eq (T 1) (I 0) "_keel_panic_rc"
+    op a Sub (T 0) (T 0) (I 1024)
+    store a (Half32 False) (T 0) (A 0) (-8)
+    op a Shr (T 1) (T 0) (I 10)
+    branch a Ne (T 1) (I 0) dupMask -- shared
   -- Unique (count reached 0).
-  loadSym a (T 1) "_keel_arena_base"
-  branch a Geu (A 0) (R (T 1)) fastRet -- in an open arena: freed when it closes
+  label a uniquePath
+  inOpenArena a (A 0) (T 1) fastRet -- in an open arena: freed when it closes
   stat a 24 (T 1) (T 2)
   rawMap a (T 0) (A 0)
   op a Shr (T 5) (T 0) (I 16) -- packed bit
@@ -731,15 +815,12 @@ dropFields a = do
   load a (Half32 True) (T 4) (T 3) 0
   addScaled a (T 4) (A 0) (T 4) 3
   label a dupInc
-  load a (Half32 True) (T 0) (T 4) (-8)
-  branch a Lts (T 0) (I 0) dupNext
-  op a Add (T 0) (T 0) (I 1024)
-  store a (Half32 False) (T 0) (T 4) (-8)
-  label a dupNext
+  incRef a (T 4) (T 0) (T 1) (T 2)
   branch a Ne (A 1) (I 0) dupLoop
   label a fastRet
   ret a
   where
+    uniquePath = local a "df_unique"
     partial = local a "df_partial"
     loop = local a "df_loop"
     lastChild = local a "df_last"
@@ -747,7 +828,6 @@ dropFields a = do
     dupLoop = local a "df_dup"
     dupPacked = local a "df_packed"
     dupInc = local a "df_inc"
-    dupNext = local a "df_next"
     fastRet = local a "df_ret"
 
 -- | _keel_drop_reuse: A 0 = block, A 1 = the fields taken over (a mask of words) → A 0 = the
@@ -763,6 +843,7 @@ dropReuse a = do
   branch a Eq (T 1) (I 0) "_keel_panic_rc"
   op a Sub (T 1) (T 1) (I 1)
   branch a Ne (T 1) (I 0) shared
+  label a uniquePath
   stat a 24 (T 1) (T 2)
   store a Word (A 0) Sp (slot a 0)
   reuseMap a (T 0) (A 0)
@@ -786,6 +867,24 @@ dropReuse a = do
   store a (Half32 False) (T 0) (A 0) (-8)
   jump a done
   label a shared
+  when (usesPar a) $ do
+    lStShared <- newLabel a
+    branchBit a False 30 (T 0) (T 1) lStShared
+    mov a (T 1) (I 0x3ffffc00)
+    op a And (T 1) (T 1) (R (T 0))
+    branch a Eq (T 1) (I 0) none -- ST overflowed: immortal
+    atomicAdd32 a (T 0) (A 0) (I (-1024)) (T 1) (T 2)
+    mov a (T 1) (I 0x3ffffc00)
+    op a And (T 1) (T 1) (R (T 0))
+    op a Shr (T 1) (T 1) (I 10)
+    branch a Eq (T 1) (I 0) "_keel_panic_rc"
+    op a Sub (T 1) (T 1) (I 1)
+    branch a Ne (T 1) (I 0) none -- still shared
+    -- MT block just became uniquely owned by this thread: clear bit 30 and reuse it!
+    op a And (T 0) (T 0) (I 0x3ff)
+    store a (Half32 False) (T 0) (A 0) (-8)
+    jump a uniquePath
+    label a lStShared
   op a Sub (T 0) (T 0) (I 1024)
   store a (Half32 False) (T 0) (A 0) (-8)
   -- The block keeps its references: duplicate the fields taken over.
@@ -797,11 +896,7 @@ dropReuse a = do
   op a Sub (T 1) (A 1) (I 1)
   op a And (A 1) (A 1) (R (T 1))
   child a (T 4) (A 0) (T 2) (T 3)
-  load a (Half32 True) (T 5) (T 4) (-8)
-  branch a Lts (T 5) (I 0) next
-  op a Add (T 5) (T 5) (I 1024)
-  store a (Half32 False) (T 5) (T 4) (-8)
-  label a next
+  incRef a (T 4) (T 5) (T 0) (T 1)
   branch a Ne (A 1) (I 0) dup
   label a zero
   mov a (A 0) (I 0)
@@ -809,12 +904,12 @@ dropReuse a = do
   unframe a 3
   ret a
   where
+    uniquePath = local a "reuse_unique"
     shared = local a "reuse_shared"
     none = local a "reuse_none"
     loop = local a "reuse_loop"
     dropped = local a "reuse_done"
     dup = local a "reuse_dup"
-    next = local a "reuse_next"
     zero = local a "reuse_zero"
     done = local a "reuse_ret"
 
@@ -894,7 +989,7 @@ freeBlock a maxSmall = do
   label a size
   mov a (T 1) (I maxSmall)
   branch a Gtu (T 0) (R (T 1)) done -- ponytail: large blocks are not recycled
-  addr a (T 1) "_keel_freelists"
+  rtAddr a RtFreelists (T 1)
   loadIx a (T 2) (T 1) (T 0) 3
   branch a Eq (T 0) (I 0) link0
   store a Word (T 2) (A 0) 0 -- the link, in the first word
@@ -924,47 +1019,53 @@ freeBlock a maxSmall = do
 arenaOpen :: Monad m => Asm m -> m ()
 arenaOpen a = do
   fn a "_keel_arena_open"
-  addr a (T 0) "_keel_heap_ptr"
+  label a top
+  rtAddr a RtHeapPtr (T 0)
   load a Word (T 1) (T 0) 0 -- the record
-  op a Add (T 2) (T 1) (I 24)
+  op a Add (T 2) (T 1) (I (if usesPar a then 32 else 24))
   load a Word (T 3) (T 0) 8
-  branch a Gtu (T 2) (R (T 3)) "_keel_panic_oom"
+  branch a Gtu (T 2) (R (T 3)) (if usesPar a then refill else "_keel_panic_oom")
   store a Word (T 2) (T 0) 0
-  addr a (T 0) "_keel_arena_base"
-  load a Word (T 2) (T 0) 0
+  when (usesPar a) $ store a Word (T 3) (T 1) 24 -- remember this slab's end
+  rtLoad a RtArenaBase (T 2)
   store a Word (T 2) (T 1) 0
-  addr a (T 3) "_keel_arena_top"
-  load a Word (T 4) (T 3) 0
+  rtLoad a RtArenaTop (T 4)
   store a Word (T 4) (T 1) 8
-  store a Word (T 1) (T 3) 0
-  addr a (T 4) "_keel_stats"
+  rtStore a RtArenaTop (T 1) (T 3)
+  rtAddr a RtStats (T 4)
   load a Word (T 4) (T 4) 0
   store a Word (T 4) (T 1) 16
   -- The base is the outermost record: the lowest (none is all ones).
   branch a Ltu (T 2) (R (T 1)) keep
-  store a Word (T 1) (T 0) 0
+  rtStore a RtArenaBase (T 1) (T 0)
   label a keep
   -- Everything from the bump pointer while it is open: an empty free-list table.
   addr a (T 0) "_keel_nofree"
-  addr a (T 1) "_keel_fl"
-  store a Word (T 0) (T 1) 0
+  rtStore a RtFl (T 0) (T 1)
   mov a (A 0) (I 0)
   ret a
+  when (usesPar a) $ do
+    label a refill
+    frame a 0
+    mov a (A 0) (I 32)
+    call a "_keel_refill_slab"
+    unframe a 0
+    jump a top
   where
+    top = local a "arena_top"
     keep = local a "arena_keep"
+    refill = local a "arena_refill"
 
 arenaClose :: Monad m => Asm m -> m ()
 arenaClose a = do
   fn a "_keel_arena_close"
-  addr a (T 0) "_keel_arena_top"
-  load a Word (T 1) (T 0) 0 -- the record
+  rtLoad a RtArenaTop (T 1) -- the record
   load a Word (T 2) (T 1) 8
-  store a Word (T 2) (T 0) 0
+  rtStore a RtArenaTop (T 2) (T 0)
   load a Word (T 2) (T 1) 0 -- the base before it
-  addr a (T 3) "_keel_arena_base"
-  store a Word (T 2) (T 3) 0
+  rtStore a RtArenaBase (T 2) (T 3)
   -- Allocated inside: freed now…
-  addr a (T 3) "_keel_stats"
+  rtAddr a RtStats (T 3)
   load a Word (T 0) (T 3) 0
   load a Word (T 4) (T 1) 16
   op a Sub (T 0) (T 0) (R (T 4))
@@ -978,17 +1079,180 @@ arenaClose a = do
   op a Add (T 5) (T 5) (R (T 0))
   store a Word (T 5) (T 4) 16
   label a outermost
-  addr a (T 3) "_keel_heap_ptr"
-  store a Word (T 1) (T 3) 0
+  rtStore a RtHeapPtr (T 1) (T 3)
+  when (usesPar a) $ do
+    load a Word (T 4) (T 1) 24
+    rtStore a RtHeapEnd (T 4) (T 3)
   -- The outermost arena closed (the base before it is all ones): the free lists are back.
   op a Add (T 4) (T 2) (I 1)
   branch a Ne (T 4) (I 0) done
-  addr a (T 0) "_keel_freelists"
-  addr a (T 3) "_keel_fl"
-  store a Word (T 0) (T 3) 0
+  rtAddr a RtFreelists (T 0)
+  rtStore a RtFl (T 0) (T 3)
   label a done
   mov a (A 0) (I 0)
   ret a
   where
     outermost = local a "close_outermost"
     done = local a "close_ret"
+
+-- | Jump to @l@ if block @b@ belongs to an open arena (uses @t@). When 'usesPar', any
+-- non-immortal block reaching count 0 while @arena_top /= 0@ was allocated inside the open
+-- arena (arenas forbid capturing outer pointers and forbid parallel primitives).
+inOpenArena :: Monad m => Asm m -> Reg -> Reg -> String -> m ()
+inOpenArena a b t l
+  | usesPar a = do
+      rtLoad a RtArenaTop t
+      branch a Ne t (I 0) l
+  | otherwise = do
+      rtLoad a RtArenaBase t
+      branch a Geu b (R t) l
+
+-- | Increment block @b@'s reference count, handling immortal and (when 'usesPar') MT blocks.
+-- Uses @t0@, @t1@, @t2@.
+incRef :: Monad m => Asm m -> Reg -> Reg -> Reg -> Reg -> m ()
+incRef a b t0 t1 t2 = do
+  lDone <- newLabel a
+  load a (Half32 True) t0 b (-8)
+  branch a Lts t0 (I 0) lDone
+  when (usesPar a) $ do
+    lMt <- newLabel a
+    lImm <- newLabel a
+    branchBit a True 30 t0 t1 lMt
+    op a Add t0 t0 (I 1024)
+    store a (Half32 False) t0 b (-8)
+    jump a lDone
+    label a lMt
+    mov a t1 (I 0x3ffffc00)
+    op a And t1 t1 (R t0)
+    branch a Eq t1 (I 0) lImm
+    atomicAdd32 a t0 b (I 1024) t1 t2
+    jump a lDone
+    label a lImm
+    atomicOr32 a b 0x80000000 t1 t2
+  unless (usesPar a) $ do
+    op a Add t0 t0 (I 1024)
+    store a (Half32 False) t0 b (-8)
+  label a lDone
+
+-- | _keel_dup_mt: T 3 = block with bit 30 set (MT or ST overflow). Clobbers T 0–2 only.
+-- Called from inline dup on the cold MT path.
+dupMt :: Monad m => Asm m -> m ()
+dupMt a = do
+  fn a "_keel_dup_mt"
+  load a (Half32 False) (T 0) (T 3) (-8)
+  mov a (T 1) (I 0x3ffffc00)
+  op a And (T 1) (T 1) (R (T 0))
+  branch a Eq (T 1) (I 0) imm
+  atomicAdd32 a (T 0) (T 3) (I 1024) (T 1) (T 2)
+  ret a
+  label a imm
+  atomicOr32 a (T 3) 0x80000000 (T 1) (T 2)
+  ret a
+  where
+    imm = local a "dupmt_imm"
+
+-- | _keel_mark_mt: A 0 = block. Marks this block and every reachable non-immortal/non-MT
+-- heap child with bit 30 (MT), looping on the last child so deep lists use constant stack.
+markMt :: Monad m => Asm m -> m ()
+markMt a = do
+  fn a "_keel_mark_mt"
+  load a (Half32 True) (T 0) (A 0) (-8)
+  branch a Lts (T 0) (I 0) fast -- immortal
+  branchBit a True 30 (T 0) (T 1) fast -- already MT
+  frame a 3
+  jump a mark
+  label a fast
+  ret a
+  label a top
+  load a (Half32 True) (T 0) (A 0) (-8)
+  branch a Lts (T 0) (I 0) done
+  branchBit a True 30 (T 0) (T 1) done
+  label a mark
+  mov a (T 1) (I 0x40000000)
+  op a Or (T 1) (T 1) (R (T 0))
+  store a (Half32 False) (T 1) (A 0) (-8)
+  store a Word (A 0) Sp (slot a 0)
+  op a And (T 2) (T 0) (I 0x3ff) -- the layout
+  mov a (T 1) (I arrayLayout)
+  branch a Geu (T 2) (R (T 1)) special
+  headerMap a (T 0) (A 0)
+  label a split
+  splitPacked a (T 0) (T 1)
+  label a loop
+  branch a Eq (T 0) (I 0) done
+  op a Sub (T 1) (T 0) (I 1)
+  op a And (T 1) (T 1) (R (T 0))
+  branch a Eq (T 1) (I 0) lastChild
+  lowBit a (T 2) (T 0) (T 3)
+  store a Word (T 1) Sp (slot a 1)
+  load a Word (T 4) Sp (slot a 0)
+  child a (A 0) (T 4) (T 2) (T 3)
+  call a "_keel_mark_mt"
+  load a Word (T 0) Sp (slot a 1)
+  jump a loop
+  label a lastChild
+  lowBit a (T 2) (T 0) (T 3)
+  load a Word (T 4) Sp (slot a 0)
+  child a (A 0) (T 4) (T 2) (T 3)
+  jump a top
+  label a special
+  mov a (T 1) (I fieldLayouts)
+  branch a Ltu (T 2) (R (T 1)) array
+  op a Sub (T 2) (T 2) (I fieldLayouts)
+  addr a (T 1) "_keel_layouts"
+  addScaled a (T 3) (T 1) (T 2) 2
+  load a (Half32 False) (T 0) (T 3) 0
+  op a Shr (T 0) (T 0) (I 8)
+  jump a split
+  label a array
+  mov a (T 1) (I (arrayLayout + 2))
+  branch a Ne (T 2) (R (T 1)) done
+  load a Word (T 0) (A 0) 0
+  label a elems
+  branch a Eq (T 0) (I 0) done
+  op a Sub (T 0) (T 0) (I 1)
+  store a Word (T 0) Sp (slot a 1)
+  load a Word (T 4) Sp (slot a 0)
+  addScaled a (T 1) (T 4) (T 0) (wordShift a)
+  load a Word (A 0) (T 1) (2 * wordBytes a)
+  call a "_keel_mark_mt"
+  load a Word (T 0) Sp (slot a 1)
+  jump a elems
+  label a done
+  unframe a 3
+  ret a
+  where
+    fast = local a "markmt_fast"
+    top = local a "markmt_top"
+    mark = local a "markmt_mark"
+    split = local a "markmt_split"
+    loop = local a "markmt_loop"
+    lastChild = local a "markmt_last"
+    special = local a "markmt_special"
+    array = local a "markmt_array"
+    elems = local a "markmt_elems"
+    done = local a "markmt_ret"
+
+-- | _keel_refill_slab: A 0 = minimum bytes needed. Atomically carves a fresh slab (at least
+-- 1 MiB) from _keel_global_heap_ptr and installs it in the current thread's ctx. Clobbers
+-- T 0–3 and A 0 only.
+refillSlab :: Monad m => Asm m -> m ()
+refillSlab a = do
+  fn a "_keel_refill_slab"
+  mov a (T 0) (I (1024 * 1024))
+  branch a Geu (A 0) (R (T 0)) sized
+  mov a (A 0) (R (T 0))
+  label a sized
+  op a Add (A 0) (A 0) (I 15)
+  mov a (T 0) (I (-16))
+  op a And (A 0) (A 0) (R (T 0))
+  addr a (T 0) "_keel_global_heap_ptr"
+  atomicAdd64 a (T 1) (T 0) (A 0) (T 2) (T 3)
+  op a Add (T 2) (T 1) (R (A 0))
+  loadSym a (T 3) "_keel_global_heap_end"
+  branch a Gtu (T 2) (R (T 3)) "_keel_panic_oom"
+  rtStore a RtHeapPtr (T 1) (T 3)
+  rtStore a RtHeapEnd (T 2) (T 3)
+  ret a
+  where
+    sized = local a "refill_sized"
