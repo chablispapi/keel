@@ -46,7 +46,7 @@ env REF=$root/ref PENDING=$pending LOCK=$lock fish -c '
     while test -e $PENDING
         rm $PENDING
         echo "== "(date "+%F %T")" "(git rev-parse --short HEAD)
-        cabal install -v0 exe:keelc --overwrite-policy=always 2>&1 | string match -v -r "^ld: warning"
+        cabal install -v0 exe:keelc --enable-executable-stripping --overwrite-policy=always 2>&1 | string match -v -r "^ld: warning"
         if test $pipestatus[1] -eq 0
             echo "installed:" (command -v keelc)
         else

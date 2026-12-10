@@ -18,8 +18,9 @@ module Keel.Lower (Atom (..), Rhs (..), Expr (..), Fun (..), LProg (..), lower, 
 import Control.Applicative ((<|>))
 import Control.Monad (foldM, forM, forM_, unless, when)
 import Control.Monad.Trans.Class (lift)
-import Control.Monad.Trans.State.Strict (State, StateT, evalState, get, gets, modify, put, runStateT)
+import Control.Monad.Trans.State.Strict (State, StateT, evalState, get, gets, modify', put, runStateT)
 import Data.Bits (popCount, setBit, shiftL, testBit, (.&.), (.|.))
+import Data.IntMap.Strict qualified as IM
 import Data.List (delete, elemIndex, nub, sortOn)
 import Data.Map.Strict qualified as M
 import Data.Maybe (fromMaybe, isJust, isNothing)
@@ -188,7 +189,18 @@ isPtr t = case t of
   _ -> False
 
 -- | lsPos is the innermost source position around the term being lowered.
-data LS = LS {lsNext :: Int, lsFuns :: M.Map Int Fun, lsPtrs :: S.Set String, lsWide :: S.Set String, lsPos :: Maybe Pos, lsLocs :: M.Map String Pos, lsLayouts :: M.Map (Integer, Int, Integer) Integer, lsConsts :: M.Map (Integer, Maybe Atom, [Atom]) Int}
+data LS = LS
+  { lsNext :: !Int
+  , lsFuns :: !(M.Map Int Fun)
+  , lsPtrs :: !(S.Set String)
+  , lsWide :: !(S.Set String)
+  , lsPos :: !(Maybe Pos)
+  , lsLocs :: !(M.Map String Pos)
+  , lsLayouts :: !(M.Map (Integer, Int, Integer) Integer)
+  , lsPlainN :: !Int
+  , lsFieldN :: !Int
+  , lsConsts :: !(M.Map (Integer, Maybe Atom, [Atom]) Int)
+  }
 
 type M = StateT LS (Either String)
 
@@ -234,11 +246,17 @@ layoutId field tag n bm = do
   case M.lookup (tag, n, bm) (lsLayouts s) of
     Just i -> pure i
     Nothing -> do
-      let (base, limit) = if field then (fieldLayouts, 1024) else (0, arrayLayout)
-          i = base + toInteger (length (filter (\j -> (j >= fieldLayouts) == field) (M.elems (lsLayouts s))))
+      let (base, limit, cnt) = if field then (fieldLayouts, 1024, lsFieldN s) else (0, arrayLayout, lsPlainN s)
+          i = base + toInteger cnt
       if i >= limit
         then unsupported "too many block layouts"
-        else put s {lsLayouts = M.insert (tag, n, bm) i (lsLayouts s)} >> pure i
+        else do
+          let s' =
+                if field
+                  then s {lsLayouts = M.insert (tag, n, bm) i (lsLayouts s), lsFieldN = cnt + 1}
+                  else s {lsLayouts = M.insert (tag, n, bm) i (lsLayouts s), lsPlainN = cnt + 1}
+          put s'
+          pure i
 
 -- | The constant block of this layout, header field and words (shared with an equal one).
 -- Its constructors without fields become constant blocks too, so that all of its pointers
@@ -359,46 +377,203 @@ lower word (Program userDecls0 main0) = do
             Var x -> [x]
             _ -> concatMap mentions (children tm)
       allOps = [(o, resolveTyWord word a, resolveTyWord word r) | (_, os) <- builtinEffects, (o, a, r) <- os] ++ [o | Effect _ os <- decls, o <- os]
-      -- Definitions taking several parameters (λx y. …) also get an uncurried entry point,
+      -- Definitions taking several parameters (λx y. …) get an uncurried entry point,
       -- numbered right after the definitions, so full applications need no closures.
+      -- Their curried entry points are generated only when referenced as values, as tiny
+      -- delegation wrappers calling the uncurried function.
       uncurried =
         zip [length defs ..] [(f, ps, b) | (f, _, e) <- defs, let (ps, b) = lams e, length ps >= 2]
-  ((statics, mainF), s) <-
+      uncurriedByDef =
+        M.fromList [(f, (iUnc, ps)) | (iUnc, (f, ps, _)) <- uncurried]
+  ((statics0, mainF0), s) <-
     runStateT
       ( do
           -- Reserve the uncurried functions' numbers before anything is lifted.
-          modify (\st -> st {lsFuns = M.fromList [(i, Fun f [] 1 [] [] False (Ret (AInt 0))) | (i, (f, _, _)) <- uncurried]})
+          modify' (\st -> st {lsFuns = M.fromList [(i, Fun f [] 1 [] [] False (Ret (AInt 0))) | (i, (f, _, _)) <- uncurried]})
           forM_ uncurried $ \(i, (f, ps, b)) -> do
             ps' <- mapM (uncurry newVar) ps
-            body <- expr info (M.fromList (zip (map fst ps) (zip ps' (map snd ps)))) b (pure . Ret)
-            modify (\st -> st {lsFuns = M.insert i (Fun (f ++ "/" ++ show (length ps)) ps' 1 [] [] False body) (lsFuns st)})
-          statics <- forM (zip [0 ..] defs) $ \(i, (f, _, e)) -> case e of
-            Lam x t b -> topLam info i f x t b
-            LLam x t b -> topLam info i f x t b
+            (body, _) <- expr info (M.fromList (zip (map fst ps) (zip ps' (map snd ps)))) b (\a _ -> pure (Ret a, ()))
+            modify' (\st -> st {lsFuns = M.insert i (Fun (f ++ "/" ++ show (length ps)) ps' 1 [] [] False body) (lsFuns st)})
+          -- Lower 1-arg lambdas and cocases; defer multi-arg curried wrappers until we know
+          -- which definitions are actually referenced as values (AGlobal).
+          baseStatics <- fmap concat . forM (zip [0 ..] defs) $ \(i, (f, _, e)) -> case e of
+            Lam x t b
+              | M.member f uncurriedByDef -> pure []
+              | otherwise -> (: []) <$> topLam info i f x t b
+            LLam x t b
+              | M.member f uncurriedByDef -> pure []
+              | otherwise -> (: []) <$> topLam info i f x t b
             -- A closed cocase is a static block of observation functions.
             Cocase d _ bs -> do
               let obs = M.findWithDefault [] d (iObs info)
               is <- forM obs $ \(o, _) -> do
-                body <- expr info M.empty (fromMaybe UnitLit (lookup o bs)) (pure . Ret)
+                (body, _) <- expr info M.empty (fromMaybe UnitLit (lookup o bs)) (\a _ -> pure (Ret a, ()))
                 liftFun info (Fun (f ++ "." ++ o) ["%self"] (length obs) [] [] True body)
-              pure (i, f, is)
+              pure [(i, f, is)]
             _ -> unsupported ("top-level definition " ++ f ++ " that is neither a λ nor a cocase")
-          m <- expr info M.empty main (pure . Ret)
-          pure (statics, Fun "main" [] 1 [] [] False m)
+          (m, _) <- expr info M.empty main (\a _ -> pure (Ret a, ()))
+          let mainF' = Fun "main" [] 1 [] [] False m
+          funsSoFar <- gets lsFuns
+          let usedGlobals = S.fromList [g | fn <- mainF' : M.elems funsSoFar, AGlobal g <- exprAtoms (funBody fn)]
+          curriedStatics <- fmap concat . forM (zip [0 ..] defs) $ \(i, (f, t, _)) ->
+            case M.lookup f uncurriedByDef of
+              Just (iUnc, ps) | i `S.member` usedGlobals ->
+                (: []) <$> topCurried info i f iUnc ps (peelArrows (length ps) t)
+              _ -> pure []
+          pure (baseStatics ++ curriedStatics, mainF')
       )
-      (LS 0 M.empty S.empty S.empty Nothing M.empty M.empty M.empty)
-  let ptrs = lsPtrs s
+      (LS 0 M.empty S.empty S.empty Nothing M.empty M.empty 0 0 M.empty)
+  let rawConsts = map fst (sortOn snd (M.toList (lsConsts s)))
+      (funs1, statics1, mainF1, consts1) = pruneIR (lsFuns s) statics0 mainF0 rawConsts
+      ptrs = lsPtrs s
       -- A block's words, by its layout (packed layouts have fewer than fields).
       wordsOf = M.fromList [(lid, n) | ((_, n, _), lid) <- M.toList (lsLayouts s)]
       blockWords lid as = M.findWithDefault (length as) lid wordsOf
-      sigs = borrowSigs blockWords ptrs (lsFuns s) statics mainF
+      sigs = borrowSigs blockWords ptrs funs1 statics1 mainF1
   let counted sig f = let f' = refcount blockWords ptrs sigs sig f in f' {funBody = fuseFields (funBody f')}
-  pure (LProg (M.mapWithKey (\i -> counted (M.lookup i sigs)) (lsFuns s)) statics (counted Nothing mainF) (lsLocs s) (lsLayouts s) (map fst (sortOn snd (M.toList (lsConsts s)))) (lsWide s))
+  pure (LProg (M.mapWithKey (\i -> counted (M.lookup i sigs)) funs1) statics1 (counted Nothing mainF1) (lsLocs s) (lsLayouts s) consts1 (lsWide s))
   where
     isLam e = case e of
       Lam {} -> True
       LLam {} -> True
       _ -> False
+
+peelArrows :: Int -> Ty -> Ty
+peelArrows 0 t = t
+peelArrows n (TFun _ _ r) = peelArrows (n - 1) r
+peelArrows n (TLFun _ _ r) = peelArrows (n - 1) r
+peelArrows _ t = t
+
+-- | Curried wrapper chain for a multi-parameter definition that is referenced as a value:
+-- each step captures its arguments and the innermost closure delegates to the uncurried
+-- entry point @iUnc@, avoiding duplicating the function body.
+topCurried :: Info -> Int -> String -> Int -> [(String, Ty)] -> Ty -> M (Int, String, [Int])
+topCurried info i f iUnc ps0 retTy = case ps0 of
+  (x0, t0) : rest -> do
+    x0' <- newVar x0 t0
+    body <- chain [(x0', t0)] rest
+    modify' (\s -> s {lsFuns = M.insert i (Fun f [x0'] 1 [] [] False body) (lsFuns s)})
+    pure (i, f, [i])
+  [] -> unsupported "empty curried wrapper"
+  where
+    chain captured [(xn, tn)] = do
+      xn' <- newVar xn tn
+      res <- newVar "r" retTy
+      let args = [AVar v | (v, _) <- captured] ++ [AVar xn']
+          innerBody = Bind res (RCallKnown iUnc args) (Ret (AVar res))
+      emitStep captured xn xn' tn innerBody
+    chain captured ((xj, tj) : more) = do
+      xj' <- newVar xj tj
+      innerBody <- chain (captured ++ [(xj', tj)]) more
+      emitStep captured xj xj' tj innerBody
+    chain _ [] = error "topCurried: impossible"
+    emitStep captured xj xj' tj innerBody = do
+      let fvs = [v | (v, _) <- captured]
+          envPtrs = [v | (v, vt) <- captured, isPtr vt]
+          envTs = physical (iWord info) [vt | (_, vt) <- captured]
+      fnIdx <- liftFun info (Fun ("λ" ++ xj) [xj'] 1 fvs envPtrs True innerBody)
+      lid <- bitmap 1 (map isPtr envTs) >>= layoutId False (-1) (1 + length envTs)
+      c <- newVar "clo" (TFun tj S.empty TUnit)
+      pure (Bind c (RClosure fnIdx fvs lid) (Ret (AVar c)))
+
+-- | Prune functions, static closure blocks, and constant blocks unreachable from @main@
+-- (and @interrupt@ on freestanding targets), compacting constant indices densely.
+pruneIR ::
+  M.Map Int Fun ->
+  [(Int, String, [Int])] ->
+  Fun ->
+  [(Integer, Maybe Atom, [Atom])] ->
+  (M.Map Int Fun, [(Int, String, [Int])], Fun, [(Integer, Maybe Atom, [Atom])])
+pruneIR funs statics mainF consts = (funs', statics', mainF', consts')
+  where
+    staticMap = M.fromList [(i, fs) | (i, _, fs) <- statics]
+    irqRoots = [i | (i, fn) <- M.toList funs, funName fn == interruptDef]
+    (liveFuns, liveStatics) = walkFuns S.empty S.empty (irqRoots ++ directOf mainF) (globalsOf mainF)
+    directOf fn =
+      [j | RCallKnown j _ <- rhss (funBody fn)]
+        ++ concatMap cloFns (rhss (funBody fn))
+    cloFns rhs = case rhs of
+      RClosure j _ _ -> [j]
+      RCodata js _ _ -> js
+      _ -> []
+    globalsOf fn = [g | AGlobal g <- exprAtoms (funBody fn)]
+    walkFuns seenF seenS [] [] = (seenF, seenS)
+    walkFuns seenF seenS (f : fs) gs
+      | f `S.member` seenF = walkFuns seenF seenS fs gs
+      | otherwise = case M.lookup f funs of
+          Nothing -> walkFuns (S.insert f seenF) seenS fs gs
+          Just fn -> walkFuns (S.insert f seenF) seenS (directOf fn ++ fs) (globalsOf fn ++ gs)
+    walkFuns seenF seenS [] (g : gs)
+      | g `S.member` seenS = walkFuns seenF seenS [] gs
+      | otherwise = walkFuns seenF (S.insert g seenS) (M.findWithDefault [] g staticMap) gs
+
+    keptFuns = M.filterWithKey (\i _ -> i `S.member` liveFuns) funs
+    statics' = [st | st@(i, _, _) <- statics, i `S.member` liveStatics]
+
+    constsArr = IM.fromList (zip [0 :: Int ..] consts)
+    rootConsts = [c | fn <- mainF : M.elems keptFuns, AStatic c <- exprAtoms (funBody fn)]
+    liveConsts = walkConsts S.empty rootConsts
+    walkConsts seen [] = seen
+    walkConsts seen (c : cs)
+      | c `S.member` seen = walkConsts seen cs
+      | otherwise =
+          let extra = case IM.lookup c constsArr of
+                Just (_, mh, as) -> [j | AStatic j <- maybe [] pure mh ++ as]
+                Nothing -> []
+           in walkConsts (S.insert c seen) (extra ++ cs)
+
+    liveConstList = S.toAscList liveConsts
+    remap = IM.fromList (zip liveConstList [0 :: Int ..])
+    remapAtom a = case a of
+      AStatic c -> AStatic (IM.findWithDefault c c remap)
+      _ -> a
+    remapRhs r = case r of
+      RAtom a -> RAtom (remapAtom a)
+      RPrim op it a b -> RPrim op it (remapAtom a) (remapAtom b)
+      RCall f a -> RCall (remapAtom f) (remapAtom a)
+      RCallKnown i as -> RCallKnown i (map remapAtom as)
+      RProj a i -> RProj (remapAtom a) i
+      RAlloc lid mh as -> RAlloc lid (fmap remapAtom mh) (map remapAtom as)
+      RAllocAt tok lid mh as -> RAllocAt tok lid (fmap remapAtom mh) (map remapAtom as)
+      RField a i -> RField (remapAtom a) i
+      RRel a i -> RRel (remapAtom a) i
+      RHeader a s -> RHeader (remapAtom a) s
+      RPushHandler cs lid -> RPushHandler [(o, remapAtom a) | (o, a) <- cs] lid
+      RPopHandler a -> RPopHandler (remapAtom a)
+      RPerform op a -> RPerform op (remapAtom a)
+      RPerform2 op lid a b -> RPerform2 op lid (remapAtom a) (remapAtom b)
+      RCell k mv -> RCell (remapAtom k) (fmap remapAtom mv)
+      RConv it a -> RConv it (remapAtom a)
+      RFPrim op a b -> RFPrim op (remapAtom a) (remapAtom b)
+      RFOfInt it a -> RFOfInt it (remapAtom a)
+      RFloat op as -> RFloat op (map remapAtom as)
+      RArray op el as -> RArray op el (map remapAtom as)
+      RPar f g lid -> RPar (remapAtom f) (remapAtom g) lid
+      RParMap f xs eIn eOut -> RParMap (remapAtom f) (remapAtom xs) eIn eOut
+      RThreadSpawn f p -> RThreadSpawn (remapAtom f) p
+      RThreadJoin h -> RThreadJoin (remapAtom h)
+      RChanSend tx v p -> RChanSend (remapAtom tx) (remapAtom v) p
+      RChanClose tx -> RChanClose (remapAtom tx)
+      RChanRecv rx a b c -> RChanRecv (remapAtom rx) a b c
+      RIndex a i el -> RIndex (remapAtom a) (remapAtom i) el
+      RJoin a b -> RJoin (remapAtom a) (remapAtom b)
+      _ -> r
+    remapExpr e = case e of
+      Ret a -> Ret (remapAtom a)
+      Bind x rhs rest -> Bind x (remapRhs rhs) (remapExpr rest)
+      BindIf x c a b rest -> BindIf x (remapAtom c) (remapExpr a) (remapExpr b) (remapExpr rest)
+      BindCase x s bs rest -> BindCase x (remapAtom s) [(t, n, remapExpr b) | (t, n, b) <- bs] (remapExpr rest)
+      Dup v rest -> Dup v (remapExpr rest)
+      Drop v m rest -> Drop v m (remapExpr rest)
+      DropReuse v m tok rest -> DropReuse v m tok (remapExpr rest)
+
+    needRemap = S.size liveConsts /= length consts
+    funs' = if needRemap then M.map (\fn -> fn {funBody = remapExpr (funBody fn)}) keptFuns else keptFuns
+    mainF' = if needRemap then mainF {funBody = remapExpr (funBody mainF)} else mainF
+    consts' =
+      if needRemap
+        then [let (lid, mh, as) = constsArr IM.! c in (lid, fmap remapAtom mh, map remapAtom as) | c <- liveConstList]
+        else consts
 
 -- | The leading parameters of a definition (at most 7: they are passed in registers).
 lams :: Term -> ([(String, Ty)], Term)
@@ -418,53 +593,57 @@ spine t = (t, [])
 topLam :: Info -> Int -> String -> String -> Ty -> Term -> M (Int, String, [Int])
 topLam info i f x t b = do
   x' <- newVar x t
-  body <- expr info (M.singleton x (x', t)) b (pure . Ret)
+  (body, _) <- expr info (M.singleton x (x', t)) b (\a _ -> pure (Ret a, ()))
   -- Its block is static, so it never drops it.
-  modify (\s -> s {lsFuns = M.insert i (Fun f [x'] 1 [] [] False body) (lsFuns s)})
+  modify' (\s -> s {lsFuns = M.insert i (Fun f [x'] 1 [] [] False body) (lsFuns s)})
   pure (i, f, [i])
 
 -- | Locals in scope: source name ↦ (IR name, type).
 type Env = M.Map String (String, Ty)
 
--- | CPS-style ANF conversion: @k@ receives an atom for the value of the term.
-expr :: Info -> Env -> Term -> (Atom -> M Expr) -> M Expr
+-- | CPS-style ANF conversion: @k@ receives an atom and its type for the value of the term,
+-- avoiding repeated @typeOf@ traversals over nested subterms.
+expr :: Info -> Env -> Term -> (Atom -> Ty -> M (Expr, a)) -> M (Expr, a)
 expr info env tm k = case tm of
   -- The position holds while the term is lowered; the continuation gets the outer one back.
   At p e -> do
     outer <- gets lsPos
-    modify (\s -> s {lsPos = Just p})
-    expr info env e $ \v -> modify (\s -> s {lsPos = outer}) >> k v
+    modify' (\s -> s {lsPos = Just p})
+    expr info env e $ \v tv -> modify' (\s -> s {lsPos = outer}) >> k v tv
   Var x
-    | Just (x', _) <- M.lookup x env -> k (AVar x')
-    | otherwise -> k (maybe (AVar x) (AGlobal . fst) (M.lookup x (iGlobals info)))
-  UnitLit -> k (AInt 0)
-  BoolLit b -> k (AInt (if b then 1 else 0))
-  IntLit _ n -> k (AInt n)
+    | Just (x', t) <- M.lookup x env -> k (AVar x') t
+    | Just (i, t) <- M.lookup x (iGlobals info) -> k (AGlobal i) t
+    | otherwise -> k (AVar x) TUnit
+  UnitLit -> k (AInt 0) TUnit
+  BoolLit b -> k (AInt (if b then 1 else 0)) TBool
+  IntLit t n -> k (AInt n) (TInt t)
   -- f64 is a word of IEEE bits; 64-bit targets only.
-  FloatLit m e -> noFloat32 >> k (AInt (toInteger (castDoubleToWord64 (floatValue m e))))
-  FloatPrim op args -> noFloat32 >> subs args (\vs -> case (op, vs) of
-    (FToBits, [v]) -> k v
-    (FFromBits, [v]) -> k v
-    (FOfInt, [v]) | [a] <- args -> case typeOf info env a of
-      TInt it -> bindRhs (RFOfInt it v)
-      t -> lift (Left ("conversion of " ++ prettyTy t))
-    _ -> bindRhs (RFloat op vs))
-  Prim op a b | TFloat <- typeOf info env a -> noFloat32 >> sub a (\va -> sub b $ \vb -> bindRhs (RFPrim op va vb))
-  Prim op a b -> case typeOf info env a of
+  FloatLit m e -> noFloat32 >> k (AInt (toInteger (castDoubleToWord64 (floatValue m e)))) TFloat
+  FloatPrim op args -> noFloat32 >> subs args (\vts ->
+    let (vs, ts) = unzip vts
+        resTy = snd (floatOpType op)
+     in case (op, vs, ts) of
+          (FToBits, [v], _) -> k v resTy
+          (FFromBits, [v], _) -> k v resTy
+          (FOfInt, [v], [TInt it]) -> bindRhs resTy (RFOfInt it v)
+          (FOfInt, [_], [t]) -> lift (Left ("conversion of " ++ prettyTy t))
+          _ -> bindRhs resTy (RFloat op vs))
+  Prim op a b -> sub a $ \va ta -> case ta of
+    TFloat -> noFloat32 >> sub b (\vb _ -> bindRhs (primResTy op TFloat) (RFPrim op va vb))
     TInt it -> do
       -- @+?@'s None and Some, which the back ends build
       case op of
         Arith Optional _ -> mapM_ (\(tag, fts) -> dataLayout info tag fts) [(0, []), (1, [TInt it])]
         _ -> pure ()
-      sub a $ \va -> sub b $ \vb -> bindRhs (RPrim op it va vb)
+      sub b $ \vb _ -> bindRhs (primResTy op ta) (RPrim op it va vb)
     -- Bool is 0 or 1: == compares it as a u8, one word on every target.
-    TBool -> sub a $ \va -> sub b $ \vb -> bindRhs (RPrim op (IntTy False 8) va vb)
+    TBool -> sub b $ \vb _ -> bindRhs (primResTy op TBool) (RPrim op (IntTy False 8) va vb)
     t -> lift (Left ("arithmetic on " ++ prettyTy t))
   -- A u32 widened on a 32-bit target: the back end extends a narrow word by its sign, so the
   -- high half is given (the other narrow types are sign-extended in their word, or positive).
-  Convert to e
-    | wideAt (iWord info) (TInt to), TInt (IntTy False 32) <- typeOf info env e -> sub e $ \v -> bindRhs (RJoin v (AInt 0))
-    | otherwise -> sub e $ \v -> bindRhs (RConv to v)
+  Convert to e -> sub e $ \v te -> case te of
+    TInt (IntTy False 32) | wideAt (iWord info) (TInt to) -> bindRhs (TInt to) (RJoin v (AInt 0))
+    _ -> bindRhs (TInt to) (RConv to v)
   -- arena f: f () between opening and closing an arena, which frees everything allocated in
   -- between at once. So nothing allocated inside may escape: the result and every local f
   -- captures are not pointers, and f performs only built-in effects (a handler's clause could
@@ -477,10 +656,9 @@ expr info env tm k = case tm of
     | usesParTerm (iParDefs info) f -> lift (Left "arena: par/parMap cannot run inside an arena")
     | otherwise -> do
         open <- newVar "arena" TUnit
-        rest <- expr info env body $ \v -> do
+        mapE (Bind open (RArena True)) $ expr info env body $ \v _ -> do
           close <- newVar "arena" TUnit
-          Bind close (RArena False) <$> k v
-        pure (Bind open (RArena True) rest)
+          mapE (Bind close (RArena False)) $ k v t
     where
       body = case stripAt f of
         Lam u _ b -> Let u UnitLit b
@@ -498,75 +676,122 @@ expr info env tm k = case tm of
     | otherwise -> do
         bm <- bitmap 0 [isPtr ta, isPtr tb]
         lid <- layoutId False (-1) 2 bm
-        sub f $ \vf -> sub g $ \vg -> bindRhs (RPar vf vg lid)
+        sub f $ \vf _ -> sub g $ \vg _ -> bindRhs (TPair ta tb) (RPar vf vg lid)
   ArrayPrim AParMap (TPair ta tb) [f, xs] ->
-    sub f $ \vf -> sub xs $ \vxs -> bindRhs (RParMap vf vxs (elemOf ta) (elemOf tb))
+    sub f $ \vf _ -> sub xs $ \vxs _ -> bindRhs (TData "Array" [tb]) (RParMap vf vxs (elemOf ta) (elemOf tb))
   ArrayPrim AThreadSpawn ta [f] ->
-    sub f $ \vf -> bindRhs (RThreadSpawn vf (isPtr ta))
-  ArrayPrim AThreadJoin _ [h] ->
-    sub h $ \vh -> bindRhs (RThreadJoin vh)
-  ArrayPrim AChanNew _ [u] -> do
+    let (_, r, _) = arrayOpType AThreadSpawn ta
+     in sub f $ \vf _ -> bindRhs r (RThreadSpawn vf (isPtr ta))
+  ArrayPrim AThreadJoin ta [h] ->
+    let (_, r, _) = arrayOpType AThreadJoin ta
+     in sub h $ \vh _ -> bindRhs r (RThreadJoin vh)
+  ArrayPrim AChanNew ta [u] -> do
+    let (_, r, _) = arrayOpType AChanNew ta
     pairLid <- layoutId False (-1) 2 0
-    sub u $ \_ -> bindRhs (RChanNew pairLid)
+    sub u $ \_ _ -> bindRhs r (RChanNew pairLid)
   ArrayPrim AChanSend a [tx, val] ->
-    sub tx $ \vtx -> sub val $ \vval -> bindRhs (RChanSend vtx vval (isPtr a))
-  ArrayPrim AChanClose _ [tx] ->
-    sub tx $ \vtx -> bindRhs (RChanClose vtx)
+    let (_, r, _) = arrayOpType AChanSend a
+     in sub tx $ \vtx _ -> sub val $ \vval _ -> bindRhs r (RChanSend vtx vval (isPtr a))
+  ArrayPrim AChanClose ta [tx] ->
+    let (_, r, _) = arrayOpType AChanClose ta
+     in sub tx $ \vtx _ -> bindRhs r (RChanClose vtx)
   ArrayPrim AChanRecv a [rx] -> do
+    let (_, r, _) = arrayOpType AChanRecv a
     noneLid <- layoutId False 0 0 0
     pbm <- bitmap 0 [isPtr a, False]
     pairLid <- layoutId False (-1) 2 pbm
     (someLid, _, _) <- dataLayout info 1 [TPair a (TData "Receiver" [a])]
-    sub rx $ \vrx -> bindRhs (RChanRecv vrx noneLid someLid pairLid)
-  ArrayPrim op t args -> subs args $ \vs -> bindRhs (RArray op (elemOf t) vs)
-  ArrayLit t args -> subs args $ \vs0 ->
-    if not (all constant vs0)
-      then unsupported "non-constant array literal"
-      else
-        let el = elemOf t
-            lid = arrayLayout + elemKind el
-            n = toInteger (length args)
-            wb = iWord info `div` 8
-            build ws =
-              let payload = AInt n : AInt n : ws
-               in constBlock lid (Just (AInt (min 255 (toInteger (length payload))))) payload >>= k
-         in case el of
-              EByte _ -> build (packWords 1 wb vs0)
-              ENarrow _ -> build (packWords 4 wb vs0)
-              EPtr -> build vs0
-              EWord -> halves (zip (repeat t) vs0) build
+    sub rx $ \vrx _ -> bindRhs r (RChanRecv vrx noneLid someLid pairLid)
+  ArrayPrim op t args ->
+    let (_, r, _) = arrayOpType op t
+     in subs args $ \vts -> bindRhs r (RArray op (elemOf t) (map fst vts))
+  ArrayLit t args -> subs args $ \vts ->
+    let vs0 = map fst vts
+     in if not (all constant vs0)
+          then unsupported "non-constant array literal"
+          else
+            let el = elemOf t
+                lid = arrayLayout + elemKind el
+                n = toInteger (length args)
+                wb = iWord info `div` 8
+                arrTy = TData "Array" [t]
+                build ws =
+                  let payload = AInt n : AInt n : ws
+                   in constBlock lid (Just (AInt (min 255 (toInteger (length payload))))) payload >>= \a -> k a arrTy
+             in case el of
+                  EByte _ -> build (packWords 1 wb vs0)
+                  ENarrow _ -> build (packWords 4 wb vs0)
+                  EPtr -> build vs0
+                  EWord -> halves (zip (repeat t) vs0) build
   -- let x = y: x is another name for y, not a second reference (which would cost a dup and a
   -- drop around every use, e.g. an inlined array.length xs).
   Let x e b | Var y <- stripAt e, Just y' <- M.lookup y env -> expr info (M.insert x y' env) b k
-  Let x e b -> sub e $ \v -> do
-    let t = typeOf info env e
+  Let x e b -> sub e $ \v t -> do
     x' <- newVar x t
-    Bind x' (RAtom v) <$> expr info (M.insert x (x', t) env) b k
-  If c a b -> sub c $ \vc -> do
-    x <- newVar "if" ty
-    ea <- branch env a
-    eb <- branch env b
-    BindIf x vc ea eb <$> k (AVar x)
-  Lam x t b -> closure x t b k
-  LLam x t b -> closure x t b k
+    mapE (Bind x' (RAtom v)) $ expr info (M.insert x (x', t) env) b k
+  If c a b -> sub c $ \vc _ -> do
+    (ea, ta) <- branch env a
+    (eb, _) <- branch env b
+    x <- newVar "if" ta
+    mapE (BindIf x vc ea eb) $ k (AVar x) ta
+  Lam x t b -> closure False x t b k
+  LLam x t b -> closure True x t b k
   -- f a₁ … aₙ with all of a multi-parameter definition's arguments: one direct call.
   App _ _
     | (Var g, args) <- spine tm
     , not (M.member g env)
     , Just (i, n) <- M.lookup g (iUncurried info)
     , length args == n ->
-        subs args $ \vs -> bindRhs (RCallKnown i vs)
+        let retTy = maybe TUnit (peelArrows n . snd) (M.lookup g (iGlobals info))
+         in subs args $ \vts -> bindRhs retTy (RCallKnown i (map fst vts))
   App (Var g) a
-    | Just (i, _) <- M.lookup g (iGlobals info)
+    | Just (i, gt) <- M.lookup g (iGlobals info)
     , g `S.member` iKnown info
     , not (M.member g env) ->
-        sub a $ \va -> bindRhs (RCallKnown i [va])
-  App f a -> sub f $ \vf -> sub a $ \va -> bindRhs (RCall vf va)
-  Con c _ [] -> con c >>= \(tag, d, _) ->
-    if d `S.member` iEnums info then k (AInt tag) else layoutId False tag 0 0 >>= k . ANullary
-  -- On an enum: a chain of comparisons with the scrutinee bound once.
-  Case e alts
-    | TInt _ <- typeOf info env e -> expr info env (Let "%enum" e (tests alts)) k
+        sub a $ \va _ -> bindRhs (peelArrows 1 gt) (RCallKnown i [va])
+  App f a -> sub f $ \vf tf -> sub a $ \va _ -> bindRhs (peelArrows 1 tf) (RCall vf va)
+  Con c tys [] -> con c >>= \(tag, d, _) ->
+    if d `S.member` iEnums info then k (AInt tag) (TInt u32) else layoutId False tag 0 0 >>= \lid -> k (ANullary lid) (TData d tys)
+  Con c tys args -> do
+    (tag, d, _) <- con c
+    subs args $ \vts -> do
+      let (vs0, fts) = unzip vts
+      (lid, h, ws) <- dataLayout info tag fts
+      halves (zip fts vs0) $ \vs ->
+        let (h', ws') = ((vs !!) <$> h, map (vs !!) ws)
+         in if all constant vs then constBlock lid h' ws' >>= \a -> k a (TData d tys) else bindRhs (TData d tys) (RAlloc lid h' ws')
+  Case e alts -> sub e $ \ve te -> case te of
+    -- On an enum: a chain of comparisons with the scrutinee bound once.
+    TInt _ -> do
+      en <- newVar "%enum" te
+      mapE (Bind en (RAtom ve)) $ expr info (M.insert "%enum" (en, te) env) (tests alts) k
+    _ -> do
+      let tys = case te of
+            TData _ as -> as
+            _ -> []
+      bsWithTy <- forM alts $ \(c, xs, b) -> if c == "_" then defaultAlt b else do
+        (tag, d, fields) <- con c
+        let ps = M.findWithDefault [] d (iParams info)
+            inst = substTy (M.fromList (zip ps tys)) M.empty
+            fts = map inst fields
+        when (length ps /= length tys) $ unsupported ("case on " ++ prettyTy te)
+        (lid, h, ws) <- dataLayout info tag fts
+        let ((_, n, bm), _, _) = dataLayoutKey (iWord info) tag fts
+            pfts = physical (iWord info) fts
+        xs' <- mapM (uncurry newVar) (zip xs fts)
+        let env' = M.union (M.fromList (zip xs (zip xs' fts))) env
+            read' i = case (h, elemIndex i ws) of
+              (Just j, _) | j == i -> RHeader ve (case pfts !! i of TInt it -> signed it; _ -> False)
+              (_, Just w) | Just nw <- packedFrom bm (length ws), w >= nw -> RRel ve (nw + w)
+              (_, Just w) -> RField ve w
+              _ -> RField ve i
+        (body, brTy) <- branch env' b
+        body' <- fieldReads info read' (zip xs' fts) body
+        pure ((lid, n, body'), brTy)
+      let caseTy = case bsWithTy of (_, t) : _ -> t; [] -> TUnit
+          bs = map fst bsWithTy
+      x <- newVar "case" caseTy
+      mapE (BindCase x ve (sortOn (\(t, _, _) -> t) bs)) $ k (AVar x) caseTy
     where
       -- ponytail: a linear chain of tests; a jump table if large enums show up in profiles.
       tests as = case as of
@@ -576,59 +801,30 @@ expr info env tm k = case tm of
           let tag = maybe 0 (\(t, _, _) -> t) (M.lookup c (iCons info))
            in If (Prim Eq (Var "%enum") (IntLit u32 tag)) b (tests rest)
         [] -> UnitLit
-  Con c _ args -> do
-    (tag, _, _) <- con c
-    let fts = map (typeOf info env) args
-    (lid, h, ws) <- dataLayout info tag fts
-    subs args $ \vs0 -> halves (zip fts vs0) $ \vs ->
-      let (h', ws') = ((vs !!) <$> h, map (vs !!) ws)
-       in if all constant vs then constBlock lid h' ws' >>= k else bindRhs (RAlloc lid h' ws')
-  Case e alts -> sub e $ \ve -> do
-    x <- newVar "case" ty
-    let tys = case typeOf info env e of
-          TData _ as -> as
-          _ -> []
-    bs <- forM alts $ \(c, xs, b) -> if c == "_" then defaultAlt b else do
-      (tag, d, fields) <- con c
-      let ps = M.findWithDefault [] d (iParams info)
-          inst = substTy (M.fromList (zip ps tys)) M.empty
-          fts = map inst fields
-      when (length ps /= length tys) $ unsupported ("case on " ++ prettyTy (typeOf info env e))
-      (lid, h, ws) <- dataLayout info tag fts
-      let ((_, n, bm), _, _) = dataLayoutKey (iWord info) tag fts
-          pfts = physical (iWord info) fts
-      xs' <- mapM (uncurry newVar) (zip xs fts)
-      let env' = M.union (M.fromList (zip xs (zip xs' fts))) env
-          read' i = case (h, elemIndex i ws) of
-            (Just j, _) | j == i -> RHeader ve (case pfts !! i of TInt it -> signed it; _ -> False)
-            (_, Just w) | Just nw <- packedFrom bm (length ws), w >= nw -> RRel ve (nw + w)
-            (_, Just w) -> RField ve w
-            _ -> RField ve i
-      body <- expr info env' b (pure . Ret)
-      (lid,n,) <$> fieldReads info read' (zip xs' fts) body
-    BindCase x ve (sortOn (\(t, _, _) -> t) bs) <$> k (AVar x)
-    where
       -- The default: last (no layout id is this high), so it is the branch that falls through
       -- without a test; its blocks have different sizes, so no reuse (-1 words).
-      defaultAlt b = (1024,-1,) <$> expr info env b (pure . Ret)
-  Box e -> expr info env e k
-  Unbox e -> expr info env e k
-  Pair a b -> do
-    let ts = map (typeOf info env) [a, b]
+      defaultAlt b = do
+        (body, brTy) <- branch env b
+        pure ((1024, -1, body), brTy)
+  Box e -> sub e $ \v te -> k v (TBox te)
+  Unbox e -> sub e $ \v te -> k v (case te of TBox t -> t; t -> t)
+  Pair a b -> sub a $ \va ta -> sub b $ \vb tb -> do
+    let ts = [ta, tb]
         pts = physical (iWord info) ts
     bm <- bitmap 0 (map isPtr pts)
     lid <- layoutId False (-1) (length pts) bm
-    subs [a, b] $ \vs0 -> halves (zip ts vs0) $ \vs ->
-      if all constant vs then constBlock lid Nothing vs >>= k else bindRhs (RAlloc lid Nothing vs)
-  LetPair x y e b -> sub e $ \ve -> do
-    let (tx, tyy) = case typeOf info env e of
+    halves (zip ts [va, vb]) $ \vs ->
+      if all constant vs then constBlock lid Nothing vs >>= \p -> k p (TPair ta tb) else bindRhs (TPair ta tb) (RAlloc lid Nothing vs)
+  LetPair x y e b -> sub e $ \ve te -> do
+    let (tx, tyy) = case te of
           TPair p q -> (p, q)
           _ -> (TUnit, TUnit)
     x' <- newVar x tx
     y' <- newVar y tyy
-    rest <- expr info (M.insert x (x', tx) (M.insert y (y', tyy) env)) b k
-    fieldReads info (RField ve) [(x', tx), (y', tyy)] rest
-  Cocase d _ bs -> do
+    (rest, r) <- expr info (M.insert x (x', tx) (M.insert y (y', tyy) env)) b k
+    rest' <- fieldReads info (RField ve) [(x', tx), (y', tyy)] rest
+    pure (rest', r)
+  Cocase d tys bs -> do
     let obs = M.findWithDefault [] d (iObs info)
         ordered = [fromMaybe UnitLit (lookup o bs) | (o, _) <- obs]
         captured = [(v, ir, t) | v <- S.toList (S.unions (map freeVars ordered)), Just (ir, t) <- [M.lookup v env]]
@@ -636,26 +832,33 @@ expr info env tm k = case tm of
         base = length obs
         envB = M.fromList [(v, (ir, t)) | (v, ir, t) <- captured]
     is <- forM (zip obs ordered) $ \((o, _), e) -> do
-      body <- expr info envB e (pure . Ret)
+      (body, _) <- branch envB e
       liftFun info (Fun (d ++ "." ++ o) ["%self"] base fvs (ptrsOf captured) True body)
     let envTs = physical (iWord info) [t | (_, _, t) <- captured]
     lid <- bitmap base (map isPtr envTs) >>= layoutId False (-1) (base + length envTs)
-    bindRhs (RCodata is fvs lid)
-  Proj e o -> sub e $ \ve -> case typeOf info env e of
-    TData d _ | Just i <- elemIndex o (map fst (M.findWithDefault [] d (iObs info))) -> bindRhs (RProj ve i)
+    bindRhs (TData d tys) (RCodata is fvs lid)
+  Proj e o -> sub e $ \ve te -> case te of
+    TData d tys
+      | Just i <- elemIndex o (map fst (M.findWithDefault [] d (iObs info))) ->
+          let resTy = case lookup o (M.findWithDefault [] d (iObs info)) of
+                Just t -> substTy (M.fromList (zip (M.findWithDefault [] d (iParams info)) tys)) M.empty t
+                Nothing -> TUnit
+           in bindRhs resTy (RProj ve i)
     t -> lift (Left ("observation " ++ o ++ " on " ++ prettyTy t))
   -- Cells can't be handled: a load or a store, with no call.
-  Perform "%cellLoad" a -> sub a $ \va -> bindRhs (RCell va Nothing)
-  Perform "%cellStore" (Pair a b) -> subs [a, b] $ \vs -> case vs of
-    [va, vb] -> bindRhs (RCell va (Just vb))
+  Perform "%cellLoad" a ->
+    let r = maybe TUnit (\(_, _, rt) -> rt) (M.lookup "%cellLoad" (iOps info))
+     in sub a $ \va _ -> bindRhs r (RCell va Nothing)
+  Perform "%cellStore" (Pair a b) -> subs [a, b] $ \vts -> case map fst vts of
+    [va, vb] -> bindRhs TUnit (RCell va (Just vb))
     _ -> lift (Left "a cell store: two words expected")
-  Perform op (Pair a b) | op `elem` registerPairOps, Just (n, _, _) <- M.lookup op (iOps info) -> do
+  Perform op (Pair a b) | op `elem` registerPairOps, Just (n, _, r) <- M.lookup op (iOps info) -> do
     lid <- bitmap 0 [False, False] >>= layoutId False (-1) 2
-    subs [a, b] $ \vs -> case vs of
-      [va, vb] -> bindRhs (RPerform2 n lid va vb)
+    subs [a, b] $ \vts -> case map fst vts of
+      [va, vb] -> bindRhs r (RPerform2 n lid va vb)
       _ -> lift (Left ("operation " ++ op ++ ": two arguments expected"))
   Perform op a -> case M.lookup op (iOps info) of
-    Just (n, _, _) -> sub a $ \va -> bindRhs (RPerform n va)
+    Just (n, _, r) -> sub a $ \va _ -> bindRhs r (RPerform n va)
     Nothing -> lift (Left ("unknown operation " ++ op))
   -- Clauses become closures in a frame pushed for the body and popped after it.
   Handle _ body cs -> clauses cs []
@@ -663,31 +866,35 @@ expr info env tm k = case tm of
       clauses [] acc = do
         lid <- bitmap 0 (False : False : concat [[False, True] | _ <- acc]) >>= layoutId False (-1) (2 + 2 * length acc)
         fr <- newVar "frame" (TData "%frame" [])
-        rest <- expr info env body $ \v -> do
+        mapE (Bind fr (RPushHandler (reverse acc) lid)) $ expr info env body $ \v tv -> do
           u <- newVar "pop" TUnit
-          Bind u (RPopHandler (AVar fr)) <$> k v
-        pure (Bind fr (RPushHandler (reverse acc) lid) rest)
+          mapE (Bind u (RPopHandler (AVar fr))) $ k v tv
       clauses ((op, x, e) : more) acc = case M.lookup op (iOps info) of
-        Just (n, ta, _) -> closure x ta e $ \cv -> clauses more ((n, cv) : acc)
+        Just (n, ta, _) -> closure False x ta e $ \cv _ -> clauses more ((n, cv) : acc)
         Nothing -> lift (Left ("unknown operation " ++ op))
   _ -> unsupported (takeWhile (/= ' ') (show tm))
   where
-    ty = typeOf info env tm
+    mapE f = fmap (\(e', r) -> (f e', r))
     sub e = expr info env e
     subs es kk = go es []
       where
         go [] acc = kk (reverse acc)
-        go (e : rest) acc = sub e $ \v -> go rest (v : acc)
+        go (e : rest) acc = sub e $ \v t -> go rest ((v, t) : acc)
 
-    branch env' e = expr info env' e (pure . Ret)
+    branch env' e = expr info env' e (\a t -> pure (Ret a, t))
+
+    primResTy Eq _ = TBool
+    primResTy Lt _ = TBool
+    primResTy (Arith Optional _) t = TData "Option" [t]
+    primResTy _ t = t
 
     -- ponytail: f64 on 32-bit targets would take two words like i64; add it when one needs floats.
     noFloat32 = when (iWord info == 32) (unsupported "f64 on a 32-bit target")
 
-    bindRhs rhs = do
-      x <- newVar "t" ty
-      modify (\s -> s {lsLocs = maybe id (M.insert x) (lsPos s) (lsLocs s)})
-      Bind x rhs <$> k (AVar x)
+    bindRhs rty rhs = do
+      x <- newVar "t" rty
+      modify' (\s -> s {lsLocs = maybe id (M.insert x) (lsPos s) (lsLocs s)})
+      mapE (Bind x rhs) $ k (AVar x) rty
 
     -- A block's words for these typed values (continuation-passing, like subs): on a 32-bit
     -- target a 64-bit integer splits into its low and high halves.
@@ -701,8 +908,8 @@ expr info env tm k = case tm of
               lo <- newVar "lo" (TInt u32)
               sh <- newVar "hi" t
               hi <- newVar "hi" (TInt u32)
-              rest <- go more ([AVar lo, AVar hi] : acc)
-              pure (Bind lo (RConv u32 v) (Bind sh (RPrim (Bits Shr) it v (AInt 32)) (Bind hi (RConv u32 (AVar sh)) rest)))
+              mapE (\rest -> Bind lo (RConv u32 v) (Bind sh (RPrim (Bits Shr) it v (AInt 32)) (Bind hi (RConv u32 (AVar sh)) rest))) $
+                go more ([AVar lo, AVar hi] : acc)
           _ -> go more ([v] : acc)
 
     constant a = case a of
@@ -730,17 +937,18 @@ expr info env tm k = case tm of
     ptrsOf captured = [ir | (_, ir, t) <- captured, isPtr t]
 
     -- Lift the λ to a numbered function capturing its free locals; @kk@ gets the closure.
-    closure x t b kk = do
+    closure lin x t b kk = do
       let captured = [(v, ir, vt) | v <- S.toList (S.delete x (freeVars b)), Just (ir, vt) <- [M.lookup v env]]
           fvs = [ir | (_, ir, _) <- captured]
       x' <- newVar x t
       let env' = M.insert x (x', t) (M.fromList [(v, (ir, vt)) | (v, ir, vt) <- captured])
-      body <- expr info env' b (pure . Ret)
+      (body, retTy) <- branch env' b
       i <- liftFun info (Fun ("λ" ++ x) [x'] 1 fvs (ptrsOf captured) True body)
       let envTs = physical (iWord info) [vt | (_, _, vt) <- captured]
       lid <- bitmap 1 (map isPtr envTs) >>= layoutId False (-1) (1 + length envTs)
-      c <- newVar "clo" (TFun t S.empty TUnit)
-      Bind c (RClosure i fvs lid) <$> kk (AVar c)
+      let fnTy = (if lin then TLFun else TFun) t S.empty retTy
+      c <- newVar "clo" fnTy
+      mapE (Bind c (RClosure i fvs lid)) $ kk (AVar c) fnTy
 
 -- | Bind each variable to its field, given how to read word i: in order, a word each, except
 -- that on a 32-bit target a 64-bit integer is two (its halves, joined). Fields unused in
@@ -842,8 +1050,24 @@ freeVars tm = case tm of
 -- A function in @sigs@ borrows the parameters marked True: its caller keeps them alive across
 -- the call, and inside it they are like variables live after a branch (@keep@): never dropped,
 -- duplicated if consumed. A field read from such a variable is borrowed the same way.
+-- | Pointer-free-variable annotated expression for O(N) refcounting.
+data AExpr
+  = ARet !Atom !(S.Set String)
+  | ABind !String !Rhs AExpr !(S.Set String)
+  | ABindIf !String !Atom AExpr AExpr AExpr !(S.Set String)
+  | ABindCase !String !Atom [(Integer, Int, AExpr)] AExpr !(S.Set String)
+  | AOther !Expr !(S.Set String)
+
+afv :: AExpr -> S.Set String
+afv e = case e of
+  ARet _ s -> s
+  ABind _ _ _ s -> s
+  ABindIf _ _ _ _ _ s -> s
+  ABindCase _ _ _ _ s -> s
+  AOther _ s -> s
+
 refcount :: (Integer -> [Atom] -> Int) -> S.Set String -> Sigs -> Maybe [Bool] -> Fun -> Fun
-refcount blockWords ptrs sigs sig f = f {funBody = evalState (go owned0 keep0 M.empty (funBody f)) 0}
+refcount blockWords ptrs sigs sig f = f {funBody = evalState (go owned0 keep0 M.empty (annotate (funBody f))) 0}
   where
     isP v = v `S.member` ptrs
     borrowedPs = [p | (p, True) <- zip (funParams f) (fromMaybe [] sig)]
@@ -852,17 +1076,40 @@ refcount blockWords ptrs sigs sig f = f {funBody = evalState (go owned0 keep0 M.
     consumed = consumedIn sigs
     borrowed = borrowedIn sigs
 
-    go :: S.Set String -> S.Set String -> M.Map String Int -> Expr -> State Int Expr
-    go scope keep reuse e = case e of
-      Ret a -> do
+    ptrSet vs = S.fromList (filter isP vs)
+
+    -- Single bottom-up O(N) pass computing pointer variables referenced in each subtree.
+    annotate :: Expr -> AExpr
+    annotate e = case e of
+      Ret a -> ARet a (ptrSet (atomVars a))
+      Bind x rhs rest ->
+        let rest' = annotate rest
+            here = ptrSet (consumedIn M.empty rhs ++ borrowedIn M.empty rhs)
+         in ABind x rhs rest' (here <> afv rest')
+      BindIf x c a b rest ->
+        let a' = annotate a
+            b' = annotate b
+            rest' = annotate rest
+         in ABindIf x c a' b' rest' (ptrSet (atomVars c) <> afv a' <> afv b' <> afv rest')
+      BindCase x s brs rest ->
+        let brs' = [(t, w, annotate b) | (t, w, b) <- brs]
+            rest' = annotate rest
+         in ABindCase x s brs' rest' (ptrSet (atomVars s) <> S.unions [afv b | (_, _, b) <- brs'] <> afv rest')
+      Dup v rest -> AOther e (S.insert v (afv (annotate rest)))
+      Drop v _ rest -> AOther e (S.insert v (afv (annotate rest)))
+      DropReuse v _ _ rest -> AOther e (S.insert v (afv (annotate rest)))
+
+    go :: S.Set String -> S.Set String -> M.Map String Int -> AExpr -> State Int Expr
+    go scope keep reuse ae = case ae of
+      ARet a _ -> do
         let used = filter isP (atomVars a)
             drops = [v | v <- S.toList scope, v `S.notMember` keep, v `notElem` used]
             dups = [v | v <- used, v `S.member` keep]
         pure (foldr (`Drop` 0) (foldr Dup (Ret a) dups) drops)
-      Bind x rhs rest -> do
+      ABind x rhs rest _ -> do
         let cons = filter isP (consumed rhs)
             bor = filter isP (borrowed rhs)
-            live = S.filter isP (fv rest) <> keep
+            live = afv rest <> keep
             -- Also borrowed by the same right-hand side: the callee must not free it.
             needed v = v `S.member` live || v `elem` bor
             count v = length (filter (== v) cons)
@@ -887,21 +1134,21 @@ refcount blockWords ptrs sigs sig f = f {funBody = evalState (go owned0 keep0 M.
               _ -> afterDrops
         stmt <- foldM (flip (dropOrReuse reuse)) (Bind x rhs after) (reverse dyingUnused)
         pure (foldr Dup stmt dups)
-      BindIf x c a b rest -> do
-        let keepBr = S.filter isP (fv rest) <> keep
+      ABindIf x c a b rest _ -> do
+        let keepBr = afv rest <> keep
         a' <- go scope keepBr reuse a
         b' <- go scope keepBr reuse b
         rest' <- go (S.intersection scope keepBr <> pointer x) keep reuse rest
         pure (BindIf x c a' b' rest')
-      BindCase x s brs rest -> do
-        let keepBr = S.filter isP (fv rest) <> keep
+      ABindCase x s brs rest _ -> do
+        let keepBr = afv rest <> keep
             reusable w = case s of
               AVar v | isP v, v `S.notMember` keepBr -> M.insert v w reuse
               _ -> reuse
         brs' <- forM brs $ \(tag, w, body) -> (tag,w,) <$> go scope keepBr (reusable w) body
         rest' <- go (S.intersection scope keepBr <> pointer x) keep reuse rest
         pure (BindCase x s brs' rest')
-      _ -> pure e -- Dup/Drop only appear after this pass
+      AOther e _ -> pure e -- Dup/Drop only appear after this pass
 
     pointer x = if isP x then S.singleton x else S.empty
 
@@ -1002,30 +1249,56 @@ borrowSigs blockWords ptrs funs statics mainF = fixpoint start
         , null (funEnv f)
         , not (funDropsSelf f)
         ]
+    -- Precompute per-function invariant facts once outside the fixpoint loop.
+    candInfo =
+      [ (i, funParams f, baseOwned f, knownCallsOf (funBody f))
+      | (i, f) <- M.toList funs
+      , M.member i start
+      ]
+    baseOwned f =
+      let body = funBody f
+          rs = rhss body
+          directConsumed = S.fromList (concat [consumedIn M.empty r | r <- rs, not (isCallKnown r)] ++ rets body)
+          used = directConsumed <> reusedScrutinees blockWords body
+       in S.fromList [k | (k, p) <- zip [0 :: Int ..] (funParams f), p `S.member` used]
+    isCallKnown RCallKnown {} = True
+    isCallKnown _ = False
+    knownCallsOf body = [(j, as) | RCallKnown j as <- rhss body]
+
+    tailCallers =
+      [ (mi, funParams f, fieldEdges (funBody f), tcs)
+      | (mi, f) <- (Nothing, mainF) : [(Just i, f) | (i, f) <- M.toList funs, i `S.member` reachable]
+      , let tcs = tailCalls (funBody f)
+      , not (null tcs)
+      ]
+    -- Names are unique and subExprs lists bindings before their uses: one ordered pass.
+    fieldEdges body =
+      [ (x, a)
+      | ex <- subExprs body
+      , (x, a) <- case ex of
+          Bind x (RField (AVar a) _) _ | x `S.member` ptrs -> [(x, a)]
+          Bind x (RRel (AVar a) _) _ | x `S.member` ptrs -> [(x, a)]
+          _ -> []
+      ]
+
     fixpoint sigs = let sigs' = step sigs in if sigs' == sigs then sigs else fixpoint sigs'
     step sigs = M.mapWithKey (\i bs -> [b && (i, k) `S.notMember` owned | (k, b) <- zip [0 :: Int ..] bs]) sigs
       where
-        owned = S.fromList (concat [ownedHere i f | (i, f) <- M.toList funs, M.member i sigs] ++ tailOwned Nothing mainF ++ concat [tailOwned (Just i) f | (i, f) <- M.toList funs, i `S.member` reachable])
-        ownedHere i f =
-          let body = funBody f
-              used = S.fromList (concatMap (consumedIn sigs) (rhss body) ++ rets body) <> reusedScrutinees blockWords body
-           in [(i, k) | (k, p) <- zip [0 ..] (funParams f), p `S.member` used]
+        owned = S.fromList (concatMap ownedHere candInfo ++ concatMap tailOwned tailCallers)
+        ownedHere (i, ps, base, kcalls) =
+          let callCons = S.fromList [v | (j, as) <- kcalls, (AVar v, False) <- zip as (M.findWithDefault [] j sigs ++ repeat False)]
+           in [(i, k) | (k, p) <- zip [0 :: Int ..] ps, k `S.member` base || p `S.member` callCons]
         -- The caller's own borrowed parameters may be passed on in a tail call, and so may the
         -- pointer fields read from them (refcount keeps those too: nothing to drop after the
         -- call); owned values not.
-        tailOwned i f =
-          let bor0 = S.fromList [p | Just bs <- [i >>= (`M.lookup` sigs)], (p, True) <- zip (funParams f) bs]
-              -- Names are unique and subExprs lists bindings before their uses: one pass.
-              bor = foldl fieldOf bor0 (subExprs (funBody f))
-           in [(j, k) | (j, as) <- tailCalls (funBody f), (k, AVar v) <- zip [0 ..] as, v `S.member` ptrs, v `S.notMember` bor]
-        fieldOf s ex = case ex of
-          Bind x (RField (AVar a) _) _ | a `S.member` s, x `S.member` ptrs -> S.insert x s
-          Bind x (RRel (AVar a) _) _ | a `S.member` s, x `S.member` ptrs -> S.insert x s
-          _ -> s
+        tailOwned (mi, ps, edges, tcs) =
+          let bor0 = S.fromList [p | Just bs <- [mi >>= (`M.lookup` sigs)], (p, True) <- zip ps bs]
+              bor = foldl (\s (x, a) -> if a `S.member` s then S.insert x s else s) bor0 edges
+           in [(j, k) | (j, as) <- tcs, (k, AVar v) <- zip [0 :: Int ..] as, v `S.member` ptrs, v `S.notMember` bor]
 
--- | The functions main can reach, by calls or through closures and static blocks.
+-- | The functions main (or an interrupt handler) can reach, by calls or through closures and static blocks.
 reachableFuns :: M.Map Int Fun -> [(Int, String, [Int])] -> Fun -> S.Set Int
-reachableFuns funs statics mainF = go S.empty (calls mainF)
+reachableFuns funs statics mainF = go S.empty ([i | (i, fn) <- M.toList funs, funName fn == interruptDef] ++ calls mainF)
   where
     staticFuns = M.fromList [(i, fs) | (i, _, fs) <- statics]
     go seen [] = seen
@@ -1214,14 +1487,3 @@ usesParallel lp = any funUsesPar (lMain lp : M.elems (lFuns lp))
     rhsPar (Bind _ (RChanClose {}) _) = True
     rhsPar (Bind _ (RChanRecv {}) _) = True
     rhsPar _ = False
-
--- | Variables used anywhere in an expression (names are unique, so no shadowing to track).
-fv :: Expr -> S.Set String
-fv e = case e of
-  Ret a -> S.fromList (atomVars a)
-  Bind _ rhs rest -> S.fromList (consumedIn M.empty rhs ++ borrowedIn M.empty rhs) <> fv rest
-  BindIf _ c a b rest -> S.fromList (atomVars c) <> fv a <> fv b <> fv rest
-  BindCase _ s brs rest -> S.fromList (atomVars s) <> S.unions [fv b | (_, _, b) <- brs] <> fv rest
-  Dup v rest -> S.insert v (fv rest)
-  Drop v _ rest -> S.insert v (fv rest)
-  DropReuse v _ _ rest -> S.insert v (fv rest)

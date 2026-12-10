@@ -16,10 +16,10 @@
 -- pages are only backed when touched. There, a packed slot ((child - block) / 8 in 32 bits,
 -- spec/memory.md) reaches from any heap block to any other and to the static blocks of the
 -- binary, which -no-pie puts at 4 MB.
-module Keel.X86 (compileX86, linkCommand) where
+module Keel.X86 (compileX86, compileX86Mono, linkCommand) where
 
 import Control.Monad (forM_, unless, when)
-import Control.Monad.Trans.State.Strict (State, execState, gets, modify)
+import Control.Monad.Trans.State.Strict (State, execState, gets, modify')
 import Data.Bits ((.|.), shiftL)
 import Data.ByteString qualified as B
 import Data.Char (isAscii, isPrint)
@@ -29,7 +29,7 @@ import Data.Maybe (fromMaybe)
 import Data.Set qualified as S
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import Keel.AArch64 (Loc (..), constData, Reduction (..), allocate, bound, dataOf, header, keyOf, maxSmall, performedOps, prepare, printerTypes, pruneRuntime, reduction, runtimeBegin, runtimeEnd, template, uses)
+import Keel.AArch64 (LayoutIndex, Loc (..), constData, Reduction (..), allocate, bound, dataOf, keyOfIdx, layoutIndex, maxSmall, performedOps, prepare, prepareMonoAt, printerTypes, pruneRuntime, reduction, runtimeBegin, runtimeEnd, tailRetCount, templateIdx, uses)
 import Keel.Asm qualified as K
 import Keel.Lower
 import Keel.ParRuntime (ParAsm (..), ctxSize, emitParRuntime, maxWorkers)
@@ -42,19 +42,33 @@ compileX86 p = do
   (decls, t, lp) <- prepare p
   pure (emitProgram decls t lp)
 
+-- | Compile an already-optimized, checked monomorphic program for x86-64 Linux.
+compileX86Mono :: Program -> Ty -> Either String String
+compileX86Mono checked t = do
+  (decls, t', lp) <- prepareMonoAt 64 False checked t
+  pure (emitProgram decls t' lp)
+
 -- | How to turn the assembly into a program on x86-64 Linux.
 linkCommand :: FilePath -> FilePath -> (String, [String])
-linkCommand s out = ("gcc", ["-no-pie", "-pthread", "-o", out, s, "-lm"])
+linkCommand s out = ("gcc", ["-no-pie", "-pthread", "-Wl,-x", "-o", out, s, "-lm"])
 
 heapReserve :: Integer
 heapReserve = 14 * 1024 * 1024 * 1024
 
-data GS = GS {gsLabel :: Int, gsLines :: [String], gsStrings :: M.Map String String, gsNullary :: S.Set Integer, gsLayouts :: M.Map (Integer, Int, Integer) Integer, gsPar :: Bool}
+data GS = GS
+  { gsLabel :: !Int
+  , gsLines :: [String]
+  , gsStrings :: !(M.Map String String)
+  , gsNullary :: !(S.Set Integer)
+  , gsLayouts :: !(M.Map (Integer, Int, Integer) Integer)
+  , gsLayoutIdx :: !LayoutIndex
+  , gsPar :: !Bool
+  }
 
 type G = State GS
 
 line :: String -> G ()
-line l = modify (\s -> s {gsLines = l : gsLines s})
+line l = modify' (\s -> s {gsLines = l : gsLines s})
 
 ins :: String -> G ()
 ins i = line ("\t" ++ i)
@@ -62,7 +76,7 @@ ins i = line ("\t" ++ i)
 newLabel :: G String
 newLabel = do
   n <- gets gsLabel
-  modify (\s -> s {gsLabel = n + 1})
+  modify' (\s -> s {gsLabel = n + 1})
   pure (".Lk" ++ show n)
 
 str :: String -> G String
@@ -72,7 +86,7 @@ str s = do
     Just l -> pure l
     Nothing -> do
       let l = ".Lstr" ++ show (M.size m)
-      modify (\st -> st {gsStrings = M.insert s l m})
+      modify' (\st -> st {gsStrings = M.insert s l m})
       pure l
 
 -- | A string for .asciz: printable ASCII as is, the rest as octal escapes of its UTF-8 bytes.
@@ -128,8 +142,9 @@ address r sym = ins ("lea " ++ r ++ ", [rip + " ++ sym ++ "]")
 emitProgram :: [Decl] -> Ty -> LProg -> String
 emitProgram decls mainTy lp@(LProg funs statics mainF _ layouts consts _) = unlines (pruneRuntime (reverse (gsLines final)))
   where
+    lIdx = layoutIndex layouts
     par = usesParallel lp
-    final = execState gen (GS 0 [] M.empty S.empty layouts par)
+    final = execState gen (GS 0 [] M.empty S.empty layouts lIdx par)
     printers = printerTypes decls mainTy
     gen = do
       line "\t.intel_syntax noprefix"
@@ -149,7 +164,7 @@ emitProgram decls mainTy lp@(LProg funs statics mainF _ layouts consts _) = unli
         forM_ fs $ \f -> ins (".quad _kf_" ++ show f)
       tags <- gets gsNullary
       forM_ (S.toList tags) $ \t -> do
-        ins (".quad " ++ show (header layouts t .|. 0x80000000) ++ "\t\t# header: immortal, layout " ++ show t)
+        ins (".quad " ++ show ((1024 .|. templateIdx lIdx t) .|. 0x80000000) ++ "\t\t# header: immortal, layout " ++ show t)
         line ("_kn_" ++ show t ++ ":\t\t\t# every constructor without fields with this layout")
       mapM_ line (constData (".quad", ".quad", ".long", ".L") layouts consts)
       -- The words and pointer map of each layout whose header holds a field (spec/memory.md).
@@ -223,7 +238,7 @@ emitProgram decls mainTy lp@(LProg funs statics mainF _ layouts consts _) = unli
 -- as in "Keel.AArch64", with rbx and r12–r15). fLoop: the function's own label, when a call to
 -- itself in tail position can move its arguments into the parameters and jump back. fUses: how
 -- often each variable occurs (a comparison used once, by an if, becomes a branch).
-data Slots = Slots {fLocs :: M.Map String Loc, fSaved :: [(String, Int)], fLoop :: Maybe String, fUses :: M.Map String Int, fParams :: [String]}
+data Slots = Slots {fLocs :: M.Map String Loc, fSaved :: [(String, Int)], fLoop :: Maybe String, fRetLabel :: Maybe String, fUses :: M.Map String Int, fParams :: [String]}
 
 emitFun :: String -> Fun -> G ()
 emitFun lbl f@(Fun name params base env envPtrs dropsSelf body) = do
@@ -231,7 +246,8 @@ emitFun lbl f@(Fun name params base env envPtrs dropsSelf body) = do
   par <- gets gsPar
   let regs = if par then ["rbx", "r12", "r13", "r14"] else ["rbx", "r12", "r13", "r14", "r15"]
       (locs, saved, frame) = allocate regs f (params ++ env ++ bound body)
-      slots = Slots locs saved (if null env && not dropsSelf then Just lbl else Nothing) (M.fromListWith (+) [(v, 1) | v <- uses body]) params
+      retLbl = if tailRetCount body >= 2 then Just (".L" ++ lbl ++ "_ret") else Nothing
+      slots = Slots locs saved (if null env && not dropsSelf then Just lbl else Nothing) retLbl (M.fromListWith (+) [(v, 1) | v <- uses body]) params
   line "\t.p2align 4"
   line (lbl ++ ":\t\t\t# " ++ name)
   ins "push rbp"
@@ -247,6 +263,10 @@ emitFun lbl f@(Fun name params base env envPtrs dropsSelf body) = do
   forM_ envPtrs $ \v -> dup slots v
   when dropsSelf $ ins "call _keel_drop" -- rax is still the block
   expr slots Nothing body
+  forM_ retLbl $ \rl -> do
+    line (rl ++ ":")
+    leave slots
+    ins "ret"
 
 -- | Leave a Keel function: restore its callee-saved registers, then the frame.
 leave :: Slots -> G ()
@@ -268,7 +288,7 @@ atom slots r a = case a of
   AInt n -> li r n
   AVar v -> load' slots r v
   AGlobal i -> address r ("_kc_" ++ show i)
-  ANullary t -> modify (\s -> s {gsNullary = S.insert t (gsNullary s)}) >> address r ("_kn_" ++ show t)
+  ANullary t -> modify' (\s -> s {gsNullary = S.insert t (gsNullary s)}) >> address r ("_kn_" ++ show t)
   AStatic i -> address r (".L_ks_" ++ show i)
 
 -- | Increment a reference count inline (r11, edx). The header's low half (spec/memory.md): the
@@ -300,14 +320,32 @@ dup slots v = do
       ins ("mov " ++ mem32 "r11" (-8) ++ ", edx")
   line (lSkip ++ ":")
 
+emitReturn :: Slots -> G ()
+emitReturn slots = case fRetLabel slots of
+  Just rl -> ins ("jmp " ++ rl)
+  Nothing -> leave slots >> ins "ret"
+
 expr :: Slots -> Maybe (String, String) -> Expr -> G ()
 expr slots join e = case e of
-  Ret a -> do
-    atom slots "rax" a
-    case join of
-      Nothing -> leave slots >> ins "ret"
-      Just (v, lbl) -> store slots "rax" v >> ins ("jmp " ++ lbl)
-  Bind x rhs (Ret (AVar y)) | x == y, Nothing <- join, Just tc <- tailCall rhs -> tc
+  Ret a -> case join of
+    Nothing -> atom slots "rax" a >> emitReturn slots
+    Just (v, lbl) -> do
+      case fLocs slots M.! v of
+        InReg r -> atom slots r a
+        InSlot _ -> atom slots "rax" a >> store slots "rax" v
+      ins ("jmp " ++ lbl)
+  Bind x rhs (Ret (AVar y)) | x == y, Nothing <- join -> case tailCall rhs of
+    Just tc -> tc
+    Nothing -> do
+      direct <- rhsInto slots "rax" rhs
+      unless direct (rhsCode slots rhs)
+      emitReturn slots
+  Bind x rhs (Ret (AVar y)) | x == y, Just (v, lbl) <- join -> do
+    let d = destOf slots v
+    direct <- rhsInto slots d rhs
+    unless direct (rhsCode slots rhs)
+    when (not direct || d == "rax") $ store slots "rax" v
+    ins ("jmp " ++ lbl)
   -- A comparison used only by the if after it: compare and branch, no 0/1 value.
   Bind c (RPrim op it a b) (BindIf x (AVar c') ea eb rest)
     | c == c', op `elem` [Eq, Lt], M.lookup c (fUses slots) == Just 2 -> do
@@ -630,9 +668,10 @@ vectorLoop slots red = when (length scalars <= 3 && length (rNodes red) <= 3) $ 
 -- | Allocate a block into rax (header written). Clobbers rax, rdi, rcx, rdx, r10, r11 only.
 alloc :: Int -> Integer -> G ()
 alloc fields lid = do
-  t <- gets (\st -> template (gsLayouts st) lid)
-  -- A packed layout has fewer words than fields.
-  n <- gets (\st -> maybe fields (\(_, w, _) -> w) (keyOf (gsLayouts st) lid))
+  idx <- gets gsLayoutIdx
+  let t = templateIdx idx lid
+      -- A packed layout has fewer words than fields.
+      n = maybe fields (\(_, w, _) -> w) (keyOfIdx idx lid)
   li "rax" (toInteger n)
   li "rdi" t
   ins "call _keel_alloc"
@@ -688,7 +727,7 @@ rhsCode slots rhs = case rhs of
     load' slots "rax" tok
     ins "test rax, rax"
     ins ("jz " ++ lFresh)
-    gets (\st -> header (gsLayouts st) lid) >>= li "r9"
+    gets (\st -> 1024 .|. templateIdx (gsLayoutIdx st) lid) >>= li "r9"
     ins ("mov " ++ mem "rax" (-8) ++ ", r9")
     par <- gets gsPar
     ins (if par then "inc qword ptr [r15 + 64]" else "inc qword ptr [rip + _keel_stats + 16]")
@@ -785,7 +824,7 @@ rhsCode slots rhs = case rhs of
   RPar f g lid -> do
     atom slots "rax" f
     atom slots "rdi" g
-    t <- gets (\st -> template (gsLayouts st) lid)
+    t <- gets (\st -> templateIdx (gsLayoutIdx st) lid)
     li "rsi" t
     ins "call _keel_par"
   RParMap f xs eIn eOut -> do
@@ -796,7 +835,7 @@ rhsCode slots rhs = case rhs of
     ins "call _keel_par_map"
   RThreadSpawn f _ -> atom slots "rax" f >> ins "call _keel_spawn"
   RThreadJoin h -> atom slots "rax" h >> ins "call _keel_join"
-  RChanNew lid -> gets (\st -> template (gsLayouts st) lid) >>= li "rax" >> ins "call _keel_chan_new"
+  RChanNew lid -> gets (\st -> templateIdx (gsLayoutIdx st) lid) >>= li "rax" >> ins "call _keel_chan_new"
   RChanSend tx v ptr -> do
     atom slots "rax" tx
     atom slots "rdi" v
@@ -805,9 +844,9 @@ rhsCode slots rhs = case rhs of
   RChanClose tx -> atom slots "rax" tx >> ins "call _keel_chan_close"
   RChanRecv rx noneLid someLid pairLid -> do
     atom slots "rax" rx
-    gets (\st -> template (gsLayouts st) noneLid) >>= li "rdi"
-    gets (\st -> template (gsLayouts st) someLid) >>= li "rsi"
-    gets (\st -> template (gsLayouts st) pairLid) >>= li "r8"
+    gets (\st -> templateIdx (gsLayoutIdx st) noneLid) >>= li "rdi"
+    gets (\st -> templateIdx (gsLayoutIdx st) someLid) >>= li "rsi"
+    gets (\st -> templateIdx (gsLayoutIdx st) pairLid) >>= li "r8"
     ins "call _keel_chan_recv"
   RArray ALength _ [a] -> atom slots "r11" a >> ins ("mov rax, " ++ mem "r11" 0)
   RArray AGet e [a, i] -> do
@@ -854,7 +893,7 @@ rhsCode slots rhs = case rhs of
     -- A packed layout's pointers go in 4-byte slots after its words, relative to the block.
     fields :: Integer -> Maybe Atom -> [Atom] -> G ()
     fields lid h as = do
-      bm <- gets (\st -> maybe 0 (\(_, _, m) -> m) (keyOf (gsLayouts st) lid))
+      bm <- gets (\st -> maybe 0 (\(_, _, m) -> m) (keyOfIdx (gsLayoutIdx st) lid))
       let nw = fromMaybe (length as) (packedFrom bm (length as))
       forM_ h $ \a -> atom slots "r9" a >> ins ("mov " ++ mem32 "rax" (-4) ++ ", r9d")
       forM_ (zip [0 ..] as) $ \(j, a) -> do
@@ -998,7 +1037,7 @@ arith it@(IntTy sgn n) ov aop
             else alloc 1 some >> ins ("mov " ++ mem "rax" 0 ++ ", r8")
           ins ("jmp " ++ lDone)
           line (lOvf ++ ":")
-          atom (Slots M.empty [] Nothing M.empty []) "rax" (ANullary none)
+          atom (Slots M.empty [] Nothing Nothing M.empty []) "rax" (ANullary none)
           line (lDone ++ ":")
         _ -> pure ()
   where
@@ -1127,6 +1166,7 @@ emitPrinter decls printers lbl t = do
     TData d tys | Just (ps, cs) <- dataOf decls d -> do
       let inst = substTy (M.fromList (zip ps tys)) M.empty
       layouts <- gets gsLayouts
+      lIdx <- gets gsLayoutIdx
       -- As in "Keel.AArch64": constructors never built at this type have no block to print.
       let built = [(c, fts, lid, h, ws) | (c, fs) <- cs, let fts = map inst fs, let (key, h, ws) = dataLayoutKey 64 (conNumbers decls M.! c) (map rep fts), Just lid <- [M.lookup key layouts]]
       lDone <- newLabel
@@ -1146,7 +1186,7 @@ emitPrinter decls printers lbl t = do
           forM_ (zip [0 :: Int ..] fts) $ \(i, ft) -> do
             when (i > 0) $ printStr ", "
             let w = fromMaybe i (elemIndex i ws)
-                rel = case keyOf layouts lid of
+                rel = case keyOfIdx lIdx lid of
                   Just (_, _, bm) | Just nw <- packedFrom bm (length ws), w >= nw -> Just (nw + w)
                   _ -> Nothing
             field (if h == Just i then Left (case ft of TInt it -> signed it; _ -> False) else Right (maybe (w, False) (,True) rel)) ft

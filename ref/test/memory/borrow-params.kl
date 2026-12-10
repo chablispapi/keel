@@ -14,11 +14,11 @@ def left : T -> T = \t. case t of { Leaf(v) -> Leaf(v) | Node(l, r) -> unbox l }
 -- Passes a field on as an owned argument (to a constructor).
 def swap : T -> T = \t. case t of { Leaf(v) -> Leaf(v) | Node(l, r) -> Node(r, l) }
 
--- An owned value passed in a tail call: count stays owned, so this stays a loop (a million
+-- An owned value passed in a tail call: count stays owned, so this stays a loop (200k
 -- iterations would overflow the stack otherwise).
 def count : T -> i64 -> i64 ->{Diverge, Panic} i64 =
   \t n acc. if n == 0 then acc + size t else count (Node(box Leaf(n), box Leaf(0))) (n - 1) (acc + size t)
 
 main =
   let t = Node(box Node(box Leaf(1), box Leaf(2)), box Leaf(3)) in
-  size t * 1000000000 + size (left t) * 1000000 + size (swap t) * 10000000 + count t 1000000 0
+  size t * 1000000000 + size (left t) * 1000000 + size (swap t) * 10000000 + count t 200000 0

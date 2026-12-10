@@ -25,8 +25,8 @@ module Main (main) where
 import Control.Monad (forM_)
 import Data.Char (isSpace)
 import Data.Map.Strict qualified as M
-import Keel.AArch64 (compileNativeWith)
-import Keel.Check (TypeError (..), checkProgram)
+import Keel.AArch64 (compileNativeMonoWith)
+import Keel.Check (TypeError (..))
 import Control.Exception (IOException, try)
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
@@ -35,11 +35,11 @@ import System.IO.Unsafe (unsafePerformIO)
 import Keel.Infer (inferProgram)
 import Keel.Lsp (serve)
 import Keel.Modules (loadModules)
-import Keel.Mono (compile, typecheck)
-import Keel.X86 (compileX86, linkCommand)
+import Keel.Mono (compileFromMono, typecheckWithInfo)
+import Keel.X86 (compileX86Mono, linkCommand)
 import System.Info qualified as Info
-import Keel.RiscV (Board (..), compileRiscVFor)
-import Keel.Syntax (Program, prettyEff, prettyTy)
+import Keel.RiscV (Board (..), compileRiscVMonoFor)
+import Keel.Syntax (Eff, Program, Ty, prettyEff, prettyTy)
 import Keel.Toolchain (buildNative, buildRiscV, findRiscVTools, qemuArgs, qemuFor, RiscVTools)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, findExecutable, makeAbsolute)
 import System.Environment (getArgs)
@@ -74,18 +74,17 @@ main = do
       job <- jobFor rest
       case cmd of
         "check" -> do
-          (sources, _, mono) <- loadChecked (jobEntry job)
-          (t, eff) <- orDie (showErr sources (checkProgram mono))
+          (_, _, t, eff) <- loadChecked (jobEntry job)
           putStrLn ("ok: main : " ++ prettyTy t ++ (if null (prettyEff eff) then "" else " ! " ++ prettyEff eff))
         "run" -> do
-          (sources, core) <- load (jobEntry job)
-          mono <- orDie (showErr sources (compile core))
+          (sources, mono, _, _) <- loadChecked (jobEntry job)
+          (opt, _, _) <- orDie (showErr sources (compileFromMono False mono))
           -- getc reads stdin's bytes, lazily: a program that reads nothing doesn't wait for input.
           -- putc writes bytes.
           hSetBinaryMode stdin True
           hSetBinaryMode stdout True
           input <- getContents
-          let (outcome, output, written) = runProgramAt (wordOf (jobTarget job)) (Machine input readBytes True) mono
+          let (outcome, output, written) = runProgramAt (wordOf (jobTarget job)) (Machine input readBytes True) opt
           putStr output
           -- The evaluator keeps written files to itself until the end (pure): save them now.
           forM_ (M.toList written) $ \(path, bytes) -> B.writeFile path (BC.pack bytes)
@@ -93,8 +92,8 @@ main = do
             Done v -> putStrLn ("result: " ++ show v)
             Panicked msg -> hPutStrLn stderr ("panic: " ++ msg) >> exitWith (ExitFailure 101)
         "asm" -> do
-          (_, core) <- load (jobEntry job)
-          putStr =<< orDie (compileNativeWith (jobDebug job) core)
+          (opt, t) <- loadOptimized (jobDebug job) (jobEntry job)
+          putStr =<< orDie (compileNativeMonoWith (jobDebug job) True opt t)
         "qemu" -> do
           let xlen = if jobTarget job == RiscV32 then 32 else 64
           (tools, elf) <- buildRv (Virt xlen) (jobEntry job) (jobOut job)
@@ -179,18 +178,21 @@ newProject name = do
       writeFile (name </> ".gitignore") "build/\n"
       putStrLn ("created " ++ name ++ "/ (keel.project, src/main.kl); cd " ++ name ++ " && keelc run")
 
--- | Load the entry file with its imports, and infer: the sources (for error messages) and the
--- λK₃ program the core pipeline takes. Core errors are reported here too, with positions.
-load :: FilePath -> IO (M.Map FilePath String, Program)
-load f = (\(sources, core, _) -> (sources, core)) <$> loadChecked f
-
--- | Also the monomorphic program the check produced (keelc check needs nothing more).
-loadChecked :: FilePath -> IO (M.Map FilePath String, Program, Program)
+-- | Load the entry file with its imports, infer, and typecheck once (returning sources for
+-- error messages, the checked monomorphic program, and @main@'s type and effects).
+loadChecked :: FilePath -> IO (M.Map FilePath String, Program, Ty, Eff)
 loadChecked f = do
   (surface, sources) <- orDie =<< loadModules f
   core <- orDie (showErr sources (inferProgram surface))
-  mono <- orDie (showErr sources (typecheck core))
-  pure (sources, core, mono)
+  (mono, t, eff) <- orDie (showErr sources (typecheckWithInfo core))
+  pure (sources, mono, t, eff)
+
+-- | Load, typecheck, and optimize once, returning the checked optimized program and @main@'s type.
+loadOptimized :: Bool -> FilePath -> IO (Program, Ty)
+loadOptimized debug f = do
+  (sources, mono, _, _) <- loadChecked f
+  (opt, t, _) <- orDie (showErr sources (compileFromMono debug mono))
+  pure (opt, t)
 
 -- | With -g, cc turns the line table into DWARF and runs dsymutil (OUT.dSYM), so lldb can
 -- break on and step through .kl lines.
@@ -199,8 +201,8 @@ build job = do
   let out = jobOut job
   -- Debug info names files by absolute path, so lldb finds them from anywhere.
   entry <- if jobDebug job then makeAbsolute (jobEntry job) else pure (jobEntry job)
-  (_, core) <- load entry
-  asm <- orDie (compileNativeWith (jobDebug job) core)
+  (opt, t) <- loadOptimized (jobDebug job) entry
+  asm <- orDie (compileNativeMonoWith (jobDebug job) True opt t)
   let s = out <.> "s"
   writeFile s asm
   built <- buildNative (jobDebug job) s out
@@ -211,8 +213,8 @@ build job = do
 -- | x86-64 Linux: write OUT.s; on such a machine, link it with gcc as well.
 buildX86 :: Job -> IO ()
 buildX86 job = do
-  (_, core) <- load (jobEntry job)
-  asm <- orDie (compileX86 core)
+  (opt, t) <- loadOptimized False (jobEntry job)
+  asm <- orDie (compileX86Mono opt t)
   let out = jobOut job
       s = out <.> "s"
       (gcc, gccArgs) = linkCommand s out
@@ -231,8 +233,8 @@ wordOf t = if t `elem` [RiscV32, RP2350] then 32 else 64
 
 buildRv :: Board -> FilePath -> FilePath -> IO (RiscVTools, FilePath)
 buildRv board f out = do
-  (_, core) <- load f
-  asm <- orDie (compileRiscVFor board core)
+  (opt, t) <- loadOptimized False f
+  asm <- orDie (compileRiscVMonoFor board opt t)
   tools <- maybe (die "RISC-V needs Homebrew's llvm, lld and qemu: brew install llvm lld qemu") pure =<< findRiscVTools
   elf <- orDie =<< buildRiscV tools board out asm
   hPutStrLn stderr ("built " ++ elf ++ (case board of Virt n -> " (RV" ++ show n ++ ", QEMU virt)"; Pico2 -> " (RP2350, RISC-V)"))

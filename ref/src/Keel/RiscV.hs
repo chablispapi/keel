@@ -23,13 +23,13 @@
 -- Registers: a0 = block / result, a1 = argument; t0–t3 operands and temporaries (the allocator
 -- leaves them alone; t3 also addresses stack slots beyond 2 KB); a6/a7 for inline reference
 -- counting; s0 frame pointer.
-module Keel.RiscV (Board (..), boardXlen, compileRiscV, compileRiscVAt, compileRiscVFor, linkerScript) where
+module Keel.RiscV (Board (..), boardXlen, compileRiscV, compileRiscVAt, compileRiscVFor, compileRiscVMonoFor, linkerScript) where
 
 import Control.Monad (forM_, unless, when)
-import Control.Monad.Trans.State.Strict (State, execState, gets, modify)
+import Control.Monad.Trans.State.Strict (State, execState, gets, modify')
 import Data.Map.Strict qualified as M
 import Data.Set qualified as S
-import Keel.AArch64 (Loc (..), constData, allocate, bound, dataOf, header, heapSize, keyOf, maxSmall, prepareAt, printerTypes, pruneRuntime, runtimeBegin, runtimeEnd, template)
+import Keel.AArch64 (LayoutIndex, Loc (..), constData, allocate, bound, dataOf, heapSize, keyOfIdx, layoutIndex, maxSmall, prepareAt, prepareMonoAt, printerTypes, pruneRuntime, runtimeBegin, runtimeEnd, tailRetCount, templateIdx)
 import Data.Bits ((.&.), (.|.), shiftL, shiftR)
 import Data.List (elemIndex, isPrefixOf)
 import Data.Maybe (fromMaybe)
@@ -59,6 +59,17 @@ compileRiscVFor :: Board -> Program -> Either String String
 compileRiscVFor board p = do
   let xlen = boardXlen board
   (decls, t, lp) <- prepareAt xlen False p
+  emitRiscVChecked board decls t lp
+
+-- | Compile an already-optimized, checked monomorphic program for RISC-V.
+compileRiscVMonoFor :: Board -> Program -> Ty -> Either String String
+compileRiscVMonoFor board checked t = do
+  let xlen = boardXlen board
+  (decls, t', lp) <- prepareMonoAt xlen False checked t
+  emitRiscVChecked board decls t' lp
+
+emitRiscVChecked :: Board -> [Decl] -> Ty -> LProg -> Either String String
+emitRiscVChecked board decls t lp =
   case [f | fun <- lMain lp : M.elems (lFuns lp), Bind _ (RFloat (FLibm f) _) _ <- subExprs (funBody fun)] of
     f : _ -> Left ("not supported on this target: " ++ f ++ " (std.float's C library functions need a hosted target)")
     [] ->
@@ -115,12 +126,22 @@ linkerScript b = unlines $ case b of
 
 -- | gsWord: the word's size in bytes, 8 (RV64) or 4 (RV32).
 -- gsWide: the variables holding a 64-bit integer in two words (RV32 only).
-data GS = GS {gsLabel :: Int, gsLines :: [String], gsStrings :: M.Map String String, gsNullary :: S.Set Integer, gsLayouts :: M.Map (Integer, Int, Integer) Integer, gsWord :: Int, gsBoard :: Board, gsWide :: S.Set String}
+data GS = GS
+  { gsLabel :: !Int
+  , gsLines :: [String]
+  , gsStrings :: !(M.Map String String)
+  , gsNullary :: !(S.Set Integer)
+  , gsLayouts :: !(M.Map (Integer, Int, Integer) Integer)
+  , gsLayoutIdx :: !LayoutIndex
+  , gsWord :: !Int
+  , gsBoard :: !Board
+  , gsWide :: !(S.Set String)
+  }
 
 type G = State GS
 
 line :: String -> G ()
-line l = modify (\s -> s {gsLines = l : gsLines s})
+line l = modify' (\s -> s {gsLines = l : gsLines s})
 
 -- | An instruction, written for RV64. On RV32 a 64-bit load or store becomes a word one, and a
 -- W instruction (32 bits, sign-extended) the plain one: the registers are 32 bits wide.
@@ -144,7 +165,7 @@ xlenBits = (* 8) <$> wordSize
 newLabel :: G String
 newLabel = do
   n <- gets gsLabel
-  modify (\s -> s {gsLabel = n + 1})
+  modify' (\s -> s {gsLabel = n + 1})
   pure (".Lk" ++ show n)
 
 
@@ -155,7 +176,7 @@ str s = do
     Just l -> pure l
     Nothing -> do
       let l = "_keel_s" ++ show (M.size m)
-      modify (\st -> st {gsStrings = M.insert s l m})
+      modify' (\st -> st {gsStrings = M.insert s l m})
       pure l
 
 printStr :: String -> G ()
@@ -215,8 +236,9 @@ jumpIf cond operands target = do
 emitProgram :: Board -> [Decl] -> Ty -> LProg -> Either String String
 emitProgram board decls mainTy (LProg funs statics mainF _ layouts consts wide) = Right (unlines (pruneRuntime (reverse (gsLines final))))
   where
+    lIdx = layoutIndex layouts
     w = boardXlen board `div` 8
-    final = execState gen (GS 0 [] M.empty S.empty layouts w board (if w == 4 then wide else S.empty))
+    final = execState gen (GS 0 [] M.empty S.empty layouts lIdx w board (if w == 4 then wide else S.empty))
     printers = printerTypes decls mainTy
     gen = do
       line "\t.section .text.start, \"ax\""
@@ -237,7 +259,7 @@ emitProgram board decls mainTy (LProg funs statics mainF _ layouts consts wide) 
         forM_ fs $ \f -> ins ((if w == 8 then ".dword" else ".word") ++ " _kf_" ++ show f)
       tags <- gets gsNullary
       forM_ (S.toList tags) $ \t -> do
-        ins (".dword " ++ show (header layouts t .|. 0x80000000) ++ "\t\t# header: immortal, layout " ++ show t)
+        ins (".dword " ++ show ((1024 .|. templateIdx lIdx t) .|. 0x80000000) ++ "\t\t# header: immortal, layout " ++ show t)
         line ("_kn_" ++ show t ++ ":\t\t\t# every constructor without fields with this layout")
       mapM_ line (constData (".dword", if w == 8 then ".dword" else ".word", ".word", ".L") layouts consts)
       -- The words and pointer map of each layout whose header holds a field, as in "Keel.AArch64".
@@ -285,7 +307,7 @@ emitProgram board decls mainTy (LProg funs statics mainF _ layouts consts wide) 
 -- (register allocation as in "Keel.AArch64", with s1–s11).
 -- fLoop: the function's own label, when a call to itself in tail position can jump back to
 -- where the arguments are stored instead of leaving and re-entering the frame.
-data Slots = Slots {fLocs :: M.Map String Loc, fSaved :: [(String, Int)], fLoop :: Maybe String}
+data Slots = Slots {fLocs :: M.Map String Loc, fSaved :: [(String, Int)], fLoop :: Maybe String, fRetLabel :: Maybe String}
 
 emitFun :: String -> Fun -> G ()
 emitFun lbl f@(Fun name params base env envPtrs dropsSelf body) = do
@@ -296,7 +318,8 @@ emitFun lbl f@(Fun name params base env envPtrs dropsSelf body) = do
       wides = S.toList (S.fromList vars `S.intersection` wide)
       locs = M.union locs0 (M.fromList (zip wides (map InSlot [frame0 `div` 8 ..])))
       frame = 16 * ((frame0 + 8 * length wides + 15) `div` 16)
-      slots = Slots locs saved (if null env && not dropsSelf then Just lbl else Nothing)
+      retLbl = if tailRetCount body >= 2 then Just (".L" ++ lbl ++ "_ret") else Nothing
+      slots = Slots locs saved (if null env && not dropsSelf then Just lbl else Nothing) retLbl
   line "\t.p2align 2"
   line (lbl ++ ":\t\t\t# " ++ name)
   ins "addi sp, sp, -16"
@@ -318,6 +341,10 @@ emitFun lbl f@(Fun name params base env envPtrs dropsSelf body) = do
   forM_ envPtrs $ \v -> dup slots v
   when dropsSelf $ ins "call _keel_drop"
   expr slots Nothing body
+  forM_ retLbl $ \rl -> do
+    line (rl ++ ":")
+    leave slots
+    ins "ret"
 
 -- | Leave a Keel function: restore its callee-saved registers, then the frame.
 leave :: Slots -> G ()
@@ -415,7 +442,7 @@ atom slots r a = case a of
   AInt n -> li r n
   AVar v -> load' slots r v
   AGlobal i -> ins ("la " ++ r ++ ", _kc_" ++ show i)
-  ANullary t -> modify (\s -> s {gsNullary = S.insert t (gsNullary s)}) >> ins ("la " ++ r ++ ", _kn_" ++ show t)
+  ANullary t -> modify' (\s -> s {gsNullary = S.insert t (gsNullary s)}) >> ins ("la " ++ r ++ ", _kn_" ++ show t)
   AStatic i -> ins ("la " ++ r ++ ", .L_ks_" ++ show i)
 
 -- | Increment a reference count inline (a6, a7). The low 32 bits of the header, as in
@@ -433,14 +460,25 @@ dup slots v = do
   ins "sw a7, -8(a6)"
   line (lSkip ++ ":")
 
+emitReturn :: Slots -> G ()
+emitReturn slots = case fRetLabel slots of
+  Just rl -> ins ("j " ++ rl)
+  Nothing -> leave slots >> ins "ret"
+
 expr :: Slots -> Maybe (String, String) -> Expr -> G ()
 expr slots join e = case e of
   Ret a -> do
     atomRes slots a
     case join of
-      Nothing -> leave slots >> ins "ret"
+      Nothing -> emitReturn slots
       Just (v, lbl) -> storeRes slots v >> ins ("j " ++ lbl)
-  Bind x rhs (Ret (AVar y)) | x == y, Nothing <- join, Just tc <- tailCall rhs -> tc
+  Bind x rhs (Ret (AVar y)) | x == y, Nothing <- join -> case tailCall rhs of
+    Just tc -> tc
+    Nothing -> rhsCode slots rhs >> emitReturn slots
+  Bind x rhs (Ret (AVar y)) | x == y, Just (v, lbl) <- join -> do
+    rhsCode slots rhs
+    storeRes slots v
+    ins ("j " ++ lbl)
   Bind x rhs rest -> do
     rhsCode slots rhs
     storeRes slots x
@@ -655,7 +693,7 @@ arithWide it@(IntTy sgn _) ov aop = do
       ins "sw t3, 0(a0)"
       ins ("j " ++ lDone)
       line (lOvf ++ ":")
-      atom (Slots M.empty [] Nothing) "a0" (ANullary none)
+      atom (Slots M.empty [] Nothing Nothing) "a0" (ANullary none)
       line (lDone ++ ":")
     _ -> pure ()
   where
@@ -671,9 +709,10 @@ arithWide it@(IntTy sgn _) ov aop = do
 -- RV32, which passes the header's high half there).
 alloc :: Int -> Integer -> G ()
 alloc fields lid = do
-  t <- gets (\st -> template (gsLayouts st) lid)
-  -- A packed layout has fewer words than fields.
-  n <- gets (\st -> maybe fields (\(_, w, _) -> w) (keyOf (gsLayouts st) lid))
+  idx <- gets gsLayoutIdx
+  let t = templateIdx idx lid
+      -- A packed layout has fewer words than fields.
+      n = maybe fields (\(_, w, _) -> w) (keyOfIdx idx lid)
   li "a0" (toInteger n)
   w <- wordSize
   if w == 8 then li "a1" t else li "a1" (t .&. 0xffffffff) >> li "a2" (t `shiftR` 32)
@@ -728,7 +767,7 @@ rhsCode slots rhs = case rhs of
     lDone <- newLabel
     load' slots "a0" tok
     jumpIf "beqz" ["a0"] lFresh
-    gets (\st -> header (gsLayouts st) lid) >>= storeHeader "a0"
+    gets (\st -> 1024 .|. templateIdx (gsLayoutIdx st) lid) >>= storeHeader "a0"
     ins "la t4, _keel_stats"
     ins "ld t5, 16(t4)"
     ins "addi t5, t5, 1"
@@ -850,7 +889,7 @@ rhsCode slots rhs = case rhs of
   RPar f g lid -> do
     atom slots "a0" f
     atom slots "a1" g
-    t <- gets (\st -> template (gsLayouts st) lid)
+    t <- gets (\st -> templateIdx (gsLayoutIdx st) lid)
     li "a2" t
     ins "call _keel_par"
   RParMap f xs eIn eOut -> do
@@ -906,7 +945,7 @@ rhsCode slots rhs = case rhs of
     -- A packed layout's pointers go in 4-byte slots after its words, relative to the block.
     fields :: Integer -> Maybe Atom -> [Atom] -> G ()
     fields lid h as = do
-      bm <- gets (\st -> maybe 0 (\(_, _, m) -> m) (keyOf (gsLayouts st) lid))
+      bm <- gets (\st -> maybe 0 (\(_, _, m) -> m) (keyOfIdx (gsLayoutIdx st) lid))
       let nw = fromMaybe (length as) (packedFrom bm (length as))
       w <- wordSize
       forM_ h $ \a -> atom slots "t2" a >> ins "sw t2, -4(a0)"
@@ -988,7 +1027,7 @@ arithAt xlen it@(IntTy sgn n) ov aop
             else alloc 1 some >> ins "sd t3, 0(a0)"
           ins ("j " ++ lDone)
           line (lOvf ++ ":")
-          atom (Slots M.empty [] Nothing) "a0" (ANullary none)
+          atom (Slots M.empty [] Nothing Nothing) "a0" (ANullary none)
           line (lDone ++ ":")
         _ -> pure ()
   where
@@ -1134,6 +1173,7 @@ emitPrinter decls printers lbl t = do
     TData d tys | Just (ps, cs) <- dataOf decls d -> do
       let inst = substTy (M.fromList (zip ps tys)) M.empty
       layouts <- gets gsLayouts
+      lIdx <- gets gsLayoutIdx
       w <- wordSize
       -- As in "Keel.AArch64": constructors never built at this type have no block to print.
       let built = [(c, fts, lid, h, ws) | (c, fs) <- cs, let fts = map inst fs, let (key, h, ws) = dataLayoutKey (8 * w) (conNumbers decls M.! c) (map rep fts), Just lid <- [M.lookup key layouts]]
@@ -1155,7 +1195,7 @@ emitPrinter decls printers lbl t = do
             when (k > 0) $ printStr ", "
             let place i =
                   let j = fromMaybe i (elemIndex i ws)
-                      rel = case keyOf layouts lid of
+                      rel = case keyOfIdx lIdx lid of
                         Just (_, _, bm) | Just nw <- packedFrom bm (length ws), j >= nw -> Just (nw + j)
                         _ -> Nothing
                    in if h == Just i then Left (case ft of TInt it -> signed it && length is == 1; _ -> False) else Right (maybe (j, False) (,True) rel)

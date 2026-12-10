@@ -1,0 +1,48 @@
+-- Functions with many return paths, nested case/if, tail calls, and callee-saved register
+-- pressure: exercises shared epilogue emission and register restoration on every path.
+
+data Expr = Lit(i64) | Neg(Box Expr) | Add(Box Expr, Box Expr) | Mul(Box Expr, Box Expr) | IfZ(Box Expr, Box Expr, Box Expr)
+
+def bump : i64 ->{Panic} i64 = \x. x + 1
+
+-- Six distinct return paths with 6 live values across calls.
+def dispatch : i64 -> i64 -> i64 -> i64 -> i64 -> i64 ->{IO, Panic} i64 =
+  \tag a b c d e.
+    let a1 = bump a in
+    let b1 = bump b in
+    let c1 = bump c in
+    let d1 = bump d in
+    let e1 = bump e in
+    if tag == 0 then (out(a1 + b1); a1 + b1)
+    else if tag == 1 then b1 + c1
+    else if tag == 2 then c1 + d1
+    else if tag == 3 then d1 + e1
+    else if tag == 4 then a1 + c1 + e1
+    else if tag == 5 then b1 + d1 + e1
+    else a1 + b1 + c1 + d1 + e1
+
+def evalE : Expr ->{IO, Panic} i64 =
+  \e. case e of
+    { Lit(n) -> if n == 5 then (out(n); n) else n
+    | Neg(x) -> 0 - evalE (unbox x)
+    | Add(x, y) ->
+        let vx = evalE (unbox x) in
+        let vy = evalE (unbox y) in
+        vx + vy
+    | Mul(x, y) ->
+        let vx = evalE (unbox x) in
+        let vy = evalE (unbox y) in
+        vx * vy
+    | IfZ(c, t, f) ->
+        if evalE (unbox c) == 0 then evalE (unbox t) else evalE (unbox f) }
+
+def loop : i64 -> i64 ->{IO, Panic, Diverge} i64 =
+  \i acc.
+    if i < 0 then acc
+    else loop (i - 1) (acc + dispatch i 1 2 3 4 5)
+
+main =
+  let e = IfZ(box Add(box Lit(2), box Neg(box Lit(2))),
+              box Mul(box Add(box Lit(3), box Lit(4)), box Lit(5)),
+              box Lit(99)) in
+  loop 6 0 + evalE e

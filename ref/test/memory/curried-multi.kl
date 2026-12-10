@@ -1,0 +1,40 @@
+-- Multi-parameter functions used both directly (uncurried) and as first-class values / partial
+-- applications / stored in data, with borrowed and owned pointer arguments and linear values.
+
+linear data Tok = Tok(i64)
+data FnBox = FnBox(i64 -> i64 ->{Panic} i64)
+
+def add3 : i64 -> i64 -> i64 ->{Panic} i64 =
+  \a b c. a * 100 + b * 10 + c
+
+def sumList : List i64 ->{Panic} i64 =
+  \xs. case xs of { Nil -> 0 | Cons(x, rest) -> x + sumList (unbox rest) }
+
+-- Multi-arg function with a borrowed pointer parameter (xs) and an owned pointer parameter (ys).
+def combine : List i64 -> List i64 -> i64 ->{Panic} List i64 =
+  \xs ys k. Cons(sumList xs + k, box ys)
+
+-- Multi-arg function taking a linear value first, then a Free integer.
+def spend : Tok -> i64 -o{Panic} i64 =
+  \t n. case t of { Tok(v) -> v * n }
+
+def apply2 : (i64 -> i64 ->{Panic} i64) -> i64 -> i64 ->{Panic} i64 =
+  \f a b. f a b
+
+def runBox : FnBox -> i64 -> i64 ->{Panic} i64 =
+  \fb a b. case fb of { FnBox(f) -> f a b }
+
+main =
+  let direct = add3 1 2 3 in
+  let p1 = add3 4 in
+  let p2 = p1 5 in
+  let curried = p2 6 in
+  let boxed = runBox (FnBox(add3 7)) 8 9 in
+  let viaHO = apply2 (add3 2) 3 4 in
+  let xs = Cons(10, box Cons(20, box Nil)) in
+  let ys = Cons(1, box Cons(2, box Nil)) in
+  let c1 = combine xs ys 5 in
+  let mk = combine xs in
+  let c2 = mk (Cons(3, box Nil)) 7 in
+  let linRes = (spend (Tok(6))) 7 in
+  direct + curried + boxed + viaHO + sumList c1 + sumList c2 + linRes

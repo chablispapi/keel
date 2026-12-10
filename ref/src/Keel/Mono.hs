@@ -3,7 +3,7 @@
 --
 -- The output has no ∀, no type application, and no type variables outside data and codata
 -- declarations, which stay as layout templates instantiated at closed types.
-module Keel.Mono (monomorphize, isClosed, typecheck, compile, compileWith) where
+module Keel.Mono (monomorphize, isClosed, typecheck, typecheckWithInfo, compile, compileWith, compileFromMono) where
 
 import Control.Monad (forM_, unless)
 import Data.List (intercalate)
@@ -16,16 +16,29 @@ import Keel.Syntax
 
 -- | Every error a program can have: place rules, elaboration, type checking and
 -- monomorphization (which rejects polymorphic recursion and accidental handling). The
--- monomorphic program, checked. keelc check and the language server stop here: the optimizer
--- is most of compile's time and finds no errors in a correct compiler.
-typecheck :: Program -> Either TypeError Program
-typecheck p = do
+-- monomorphic program, checked, along with @main@'s type and effects. keelc check and the
+-- language server stop here: the optimizer is most of compile's time and finds no errors in
+-- a correct compiler.
+typecheckWithInfo :: Program -> Either TypeError (Program, Ty, Eff)
+typecheckWithInfo p = do
   checkRefs p
   let core = elaborate p
   _ <- checkProgram core
   mono <- monomorphize core
-  _ <- checkProgram mono
-  pure mono
+  (t, eff) <- checkProgram mono
+  pure (mono, t, eff)
+
+typecheck :: Program -> Either TypeError Program
+typecheck p = (\(mono, _, _) -> mono) <$> typecheckWithInfo p
+
+-- | Optimize an already-typechecked monomorphic program and check the result once, returning
+-- it together with @main@'s type and effects.
+compileFromMono :: Bool -> Program -> Either TypeError (Program, Ty, Eff)
+compileFromMono debug mono = do
+  -- Optimize (spec/perf.md) and check again: an optimizer bug shows up as a type error.
+  let opt = optimizeWith debug mono
+  (t, eff) <- checkProgram opt
+  pure (opt, t, eff)
 
 -- | The whole pipeline: typecheck, then optimization and a final check of the result.
 compile :: Program -> Either TypeError Program
@@ -35,10 +48,7 @@ compile = compileWith False
 compileWith :: Bool -> Program -> Either TypeError Program
 compileWith debug p = do
   mono <- typecheck p
-  -- Optimize (spec/perf.md) and check again: an optimizer bug shows up as a type error.
-  let opt = optimizeWith debug mono
-  _ <- checkProgram opt
-  pure opt
+  (\(opt, _, _) -> opt) <$> compileFromMono debug mono
 
 monomorphize :: Program -> Either TypeError Program
 monomorphize (Program decls main) = do

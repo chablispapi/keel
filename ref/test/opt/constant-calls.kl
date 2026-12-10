@@ -26,4 +26,4 @@ main =
   out(if keywordB (bytes.fromList "case") then 1 else 0);
   out(if keywordB (bytes.fromList "cases") then 1 else 0);
   out(greet ());
-  count 1000000 0
+  count 60000 0

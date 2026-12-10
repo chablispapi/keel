@@ -10,12 +10,13 @@
 -- argument in x1, both owned, and returns an owned result in x0. Heap blocks carry a header
 -- word at offset -8 (reference count, size, tag, pointer map) and are recycled through free lists
 -- (spec/memory.md). Panics exit with status 101 after flushing stdout.
-module Keel.AArch64 (compileNative, constData, compileNativeWith, compileNativeWithReuse, emitProgram, prepare, prepareAt, keyOf, performedOps, pruneRuntime, runtimeBegin, runtimeEnd, bound, uses, printerTypes, dataOf, header, heapSize, maxSmall, Loc (..), allocate, template, Reduction (..), reduction) where
+module Keel.AArch64 (compileNative, constData, compileNativeWith, compileNativeWithReuse, compileNativeMonoWith, emitProgram, prepare, prepareAt, prepareMonoAt, LayoutIndex, layoutIndex, keyOf, keyOfIdx, performedOps, pruneRuntime, runtimeBegin, runtimeEnd, bound, uses, printerTypes, dataOf, header, heapSize, maxSmall, Loc (..), allocate, template, templateIdx, tailRetCount, Reduction (..), reduction) where
 
 import Control.Monad (forM_, unless, when)
-import Control.Monad.Trans.State.Strict (State, execState, gets, modify)
+import Control.Monad.Trans.State.Strict (State, execState, gets, modify')
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.Char (isAlphaNum)
+import Data.IntMap.Strict qualified as IM
 import Data.List (elemIndex, isPrefixOf, isSuffixOf, nub, sortOn)
 import Data.ByteString qualified as B
 import Data.Map.Strict qualified as M
@@ -25,13 +26,12 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Numeric (showOct)
 import Keel.Asm qualified as K
-import Keel.Check (checkProgram)
 import Keel.Fold (fold)
 import Keel.Lower
 import Keel.ParRuntime (ParAsm (..), ctxSize, emitParRuntime, maxWorkers)
 import Keel.Runtime qualified as R
 import Keel.Range (ranges)
-import Keel.Mono (compileWith)
+import Keel.Mono (compileFromMono, typecheck)
 import Keel.Opt (foldConstants)
 import Keel.Syntax
 
@@ -50,6 +50,12 @@ compileNativeWithReuse debug reuse p = do
   (decls, t, lp) <- prepareWith debug p
   pure (emitProgramWithReuse reuse decls t lp)
 
+-- | Emit native assembly from an already-optimized, checked monomorphic program and @main@'s type.
+compileNativeMonoWith :: Bool -> Bool -> Program -> Ty -> Either String String
+compileNativeMonoWith debug reuse checked t = do
+  (decls, t', lp) <- prepareMonoAt 64 debug checked t
+  pure (emitProgramWithReuse reuse decls t' lp)
+
 -- | The target-independent part of every back end: the core pipeline and lowering. Returns
 -- the declarations (with built-ins), @main@'s type, and the lowered program.
 prepare :: Program -> Either String ([Decl], Ty, LProg)
@@ -61,8 +67,12 @@ prepareWith = prepareAt 64
 -- | For a word size in bits (64, or 32 for the 32-bit targets), with debug information or not.
 prepareAt :: Int -> Bool -> Program -> Either String ([Decl], Ty, LProg)
 prepareAt word debug p = do
-  checked <- either (Left . show) Right (compileWith debug p)
-  (t, _) <- either (Left . show) Right (checkProgram checked)
+  (checked, t, _) <- either (Left . show) Right (typecheck p >>= compileFromMono debug)
+  prepareMonoAt word debug checked t
+
+-- | Target-independent lowering from an already-optimized, checked monomorphic program.
+prepareMonoAt :: Int -> Bool -> Program -> Ty -> Either String ([Decl], Ty, LProg)
+prepareMonoAt word debug checked t = do
   let mono = foldConstants (resolveWord word checked)
   lp <- (if debug then id else fold) . ranges <$> lower word mono
   let Program decls _ = mono
@@ -84,12 +94,22 @@ maxSmall = 64
 
 -- | gsLocs: the line-table row (file number, line, column) for variables bound by a
 -- positioned computation; empty unless the program kept positions (debug builds).
-data GS = GS {gsLabel :: Int, gsLines :: [String], gsStrings :: M.Map String String, gsLocs :: M.Map String (Int, Int, Int), gsNullary :: S.Set Integer, gsLayouts :: M.Map (Integer, Int, Integer) Integer, gsStubs :: M.Map String String, gsPar :: Bool}
+data GS = GS
+  { gsLabel :: !Int
+  , gsLines :: [String]
+  , gsStrings :: !(M.Map String String)
+  , gsLocs :: !(M.Map String (Int, Int, Int))
+  , gsNullary :: !(S.Set Integer)
+  , gsLayouts :: !(M.Map (Integer, Int, Integer) Integer)
+  , gsLayoutIdx :: !LayoutIndex
+  , gsStubs :: !(M.Map String String)
+  , gsPar :: !Bool
+  }
 
 type G = State GS
 
 line :: String -> G ()
-line l = modify (\s -> s {gsLines = l : gsLines s})
+line l = modify' (\s -> s {gsLines = l : gsLines s})
 
 ins :: String -> G ()
 ins i = line ("\t" ++ i)
@@ -97,7 +117,7 @@ ins i = line ("\t" ++ i)
 newLabel :: G String
 newLabel = do
   n <- gets gsLabel
-  modify (\s -> s {gsLabel = n + 1})
+  modify' (\s -> s {gsLabel = n + 1})
   pure ("Lk" ++ show n)
 
 -- | Intern a C string and return its label.
@@ -108,7 +128,7 @@ str s = do
     Just l -> pure l
     Nothing -> do
       let l = "_keel_s" ++ show (M.size m)
-      modify (\st -> st {gsStrings = M.insert s l m})
+      modify' (\st -> st {gsStrings = M.insert s l m})
       pure l
 
 -- | printf a constant string (no arguments).
@@ -123,11 +143,13 @@ emitProgram :: [Decl] -> Ty -> LProg -> String
 emitProgram = emitProgramWithReuse True
 
 emitProgramWithReuse :: Bool -> [Decl] -> Ty -> LProg -> String
-emitProgramWithReuse reuse decls mainTy lp@(LProg funs statics mainF locs layouts consts _) = unlines (pruneRuntime (reverse (gsLines (execState gen (GS 0 [] M.empty rows S.empty layouts M.empty par)))))
+emitProgramWithReuse reuse decls mainTy lp@(LProg funs statics mainF locs layouts consts _) =
+  unlines (pruneRuntime (reverse (gsLines (execState gen (GS 0 [] M.empty rows S.empty layouts lIdx M.empty par)))))
   where
+    lIdx = layoutIndex layouts
     par = usesParallel lp
     printers = printerTypes decls mainTy
-    files = nub [f | (f, _, _) <- M.elems locs]
+    files = dedup [f | (f, _, _) <- M.elems locs]
     rows = M.map (\(f, l, c) -> (maybe 0 (+ 1) (elemIndex f files), l, c)) locs
     gen = do
       line "\t.section __TEXT,__text,regular,pure_instructions"
@@ -149,7 +171,7 @@ emitProgramWithReuse reuse decls mainTy lp@(LProg funs statics mainF locs layout
         forM_ fs $ \f -> ins (".quad _kf_" ++ show f)
       tags <- gets gsNullary
       forM_ (S.toList tags) $ \t -> do
-        ins (".quad " ++ show (header layouts t .|. 0x80000000) ++ "\t\t// header: immortal, layout " ++ show t)
+        ins (".quad " ++ show ((1024 .|. templateIdx lIdx t) .|. 0x80000000) ++ "\t\t// header: immortal, layout " ++ show t)
         line ("_kn_" ++ show t ++ ":\t\t\t// every constructor without fields with this layout")
       mapM_ line (constData (".quad", ".quad", ".long", "L") layouts consts)
       layoutTable layouts
@@ -220,21 +242,22 @@ runtimeEnd = "@end runtime"
 -- runtime this way.
 pruneRuntime :: [String] -> [String]
 pruneRuntime ls = case break (== runtimeBegin) ls of
-  (before, _ : rest) | (_, _ : after) <- break (== runtimeEnd) rest ->
-    let names = map fst blocks
+  (before, _ : rest) | (rtBody, _ : after) <- break (== runtimeEnd) rest ->
+    let (prefix, fs) = upToFunction rtBody
+        blocks = functions fs
+        blockMap = M.fromList blocks
+        nextBlock = M.fromList (zip (map fst blocks) (drop 1 (map fst blocks)))
         roots = refs (before ++ prefix ++ after)
         keep = grow roots
         grow seen =
           let seen' = seen <> S.unions [refs b <> fallsInto n | (n, b) <- blocks, n `S.member` seen]
            in if seen' == seen then seen else grow seen'
-        fallsInto n = case [m | (k, m) <- zip names (drop 1 names), k == n] of
-          m : _ | Just b <- lookup n blocks, not (ends b) -> S.singleton m
+        fallsInto n = case (M.lookup n nextBlock, M.lookup n blockMap) of
+          (Just m, Just b) | not (ends b) -> S.singleton m
           _ -> S.empty
      in before ++ prefix ++ concat [b | (n, b) <- blocks, n `S.member` keep] ++ after
   _ -> ls
   where
-    -- The lines before the first function, and each function: (its name, its lines).
-    (prefix, blocks) = let (p, fs) = upToFunction (drop 1 (snd (break (== runtimeBegin) ls))) in (p, functions fs)
     functions xs = case xs of
       a : l : more | Just n <- label l -> let (b, rest) = upToFunction more in (n, a : l : b) : functions rest
       _ -> []
@@ -248,14 +271,23 @@ pruneRuntime ls = case break (== runtimeBegin) ls of
       (n, ':' : _) | "_keel_" `isPrefixOf` n -> Just n
       _ -> Nothing
     refs = S.fromList . concatMap symbols
-    symbols l = case l of
+    symbols l = case dropWhile (/= '_') l of
       [] -> []
-      _ | "_keel_" `isPrefixOf` l -> let (n, rest) = span (\c -> isAlphaNum c || c == '_') l in n : symbols rest
-      _ : more -> symbols more
+      s | "_keel_" `isPrefixOf` s -> let (n, rest) = span (\c -> isAlphaNum c || c == '_') s in n : symbols rest
+        | otherwise -> symbols (drop 1 s)
     -- The last instruction (not a label or a directive; comments cut) leaves the function.
     ends b = case reverse [w | x <- b, w@(op : _) <- [words (takeWhile (/= '/') (takeWhile (/= '#') x))], not (":" `isSuffixOf` op), not ("." `isPrefixOf` op)] of
       (op : args) : _ -> op `elem` ["ret", "b", "br", "jmp", "j", "jr", "tail"] || (op `elem` ["bl", "call"] && any (`elem` ["_exit", "exit", "_keel_exit"]) args)
       _ -> False
+
+-- | Order-preserving O(N log N) deduplication.
+dedup :: (Ord a) => [a] -> [a]
+dedup = go S.empty
+  where
+    go _ [] = []
+    go seen (x : xs)
+      | x `S.member` seen = go seen xs
+      | otherwise = x : go (S.insert x seen) xs
 
 -- Functions -------------------------------------------------------------------------------
 
@@ -273,7 +305,7 @@ allocate :: [String] -> Fun -> [String] -> (M.Map String Loc, [(String, Int)], I
 allocate calleeSaved (Fun _ params _ env _ _ body) vars0 =
   (M.fromList ([(v, InReg r) | (v, r) <- M.toList colours] ++ zip spilled (map InSlot [0 ..])), saved, frame)
   where
-    vars = nub vars0
+    vars = dedup vars0
     counts = M.fromListWith (+) [(v, 1 :: Int) | v <- uses body ++ params ++ env]
     conflicts = interference (params ++ env) body
     -- Arguments of self tail calls: the parameter each would like to share a register with.
@@ -286,7 +318,7 @@ allocate calleeSaved (Fun _ params _ env _ _ body) vars0 =
             r : _ -> M.insert v r done
             [] -> done
     spilled = [v | v <- vars, v `M.notMember` colours]
-    used = nub (M.elems colours)
+    used = dedup (M.elems colours)
     saved = [(r, 8 * (length spilled + i)) | (i, r) <- zip [0 ..] used]
     frame = 16 * ((8 * (length spilled + length used) + 15) `div` 16)
 
@@ -296,7 +328,7 @@ interference :: [String] -> Expr -> M.Map String (S.Set String)
 interference entry body = M.fromListWith S.union (concat [(x, ys) : [(y, S.singleton x) | y <- S.toList ys] | (x, ys) <- edges])
   where
     edges = [(p, S.fromList (filter (/= p) entry)) | p <- entry] ++ execState (live Nothing body) []
-    def x after = modify ((x, S.delete x after) :) >> pure (S.delete x after)
+    def x after = modify' ((x, S.delete x after) :) >> pure (S.delete x after)
     -- The variables live before an expression; join: the variable a branch's result goes to
     -- and what is live after the join.
     live :: Maybe (String, S.Set String) -> Expr -> State [(String, S.Set String)] (S.Set String)
@@ -304,7 +336,7 @@ interference entry body = M.fromListWith S.union (concat [(x, ys) : [(y, S.singl
       Ret a -> case join of
         Nothing -> pure (atomSet a)
         Just (x, after) -> (<> atomSet a) <$> def x after
-      Bind x rhs rest -> live join rest >>= def x >>= \s -> pure (s <> S.fromList (rhsUses rhs))
+      Bind x rhs rest -> live join rest >>= def x >>= \s -> pure (s <> S.fromList (rhsVars rhs))
       BindIf x c a b rest -> do
         after <- live join rest
         la <- live (Just (x, after)) a
@@ -320,7 +352,6 @@ interference entry body = M.fromListWith S.union (concat [(x, ys) : [(y, S.singl
       Drop v _ rest -> S.insert v <$> live join rest
       DropReuse v _ t rest -> live join rest >>= def t . S.insert v >>= pure . S.insert v
     atomSet a = S.fromList [v | AVar v <- [a]]
-    rhsUses rhs = drop 1 (uses (Bind "" rhs (Ret (AInt 0))))
 
 data Loc = InReg String | InSlot Int
   deriving (Eq)
@@ -328,8 +359,28 @@ data Loc = InReg String | InSlot Int
 -- | A function's frame: where each variable lives and which registers to restore.
 -- fLoop: the function's own label, when a call to itself in tail position can jump back to
 -- where the arguments are stored instead of leaving and re-entering the frame.
+-- fRetLabel: shared return epilogue label when the function has multiple tail returns.
 -- fUses: how often each variable occurs (a comparison used once, by an if, becomes a branch).
-data Slots = Slots {fLocs :: M.Map String Loc, fSaved :: [(String, Int)], fLoop :: Maybe String, fUses :: M.Map String Int, fParams :: [String], fFullReuse :: S.Set String}
+data Slots = Slots {fLocs :: M.Map String Loc, fSaved :: [(String, Int)], fLoop :: Maybe String, fRetLabel :: Maybe String, fUses :: M.Map String Int, fParams :: [String], fFullReuse :: S.Set String}
+
+-- | Count non-tail-call return sites in tail position of an expression (for shared epilogues).
+tailRetCount :: Expr -> Int
+tailRetCount e = case e of
+  Ret _ -> 1
+  Bind x rhs (Ret (AVar y)) | x == y, isTailRhs rhs -> 0
+  Bind _ _ rest -> tailRetCount rest
+  BindIf x _ a b (Ret (AVar y)) | x == y -> tailRetCount a + tailRetCount b
+  BindIf _ _ _ _ rest -> tailRetCount rest
+  BindCase x _ bs (Ret (AVar y)) | x == y -> sum [tailRetCount b | (_, _, b) <- bs]
+  BindCase _ _ _ rest -> tailRetCount rest
+  Dup _ rest -> tailRetCount rest
+  Drop _ _ rest -> tailRetCount rest
+  DropReuse _ _ _ rest -> tailRetCount rest
+  where
+    isTailRhs RCall {} = True
+    isTailRhs RCallKnown {} = True
+    isTailRhs RProj {} = True
+    isTailRhs _ = False
 
 -- | Tokens whose case branch proves that all pointer fields are taken over. Facts are
 -- local to a branch, and die when the parent is consumed. No uniqueness is assumed here:
@@ -358,14 +409,21 @@ emitFun reuse lbl f@(Fun name params base env envPtrs dropsSelf body) = do
   when (length params > 7) $ error "more than 7 parameters"
   layouts <- gets gsLayouts
   par <- gets gsPar
+  rows <- gets gsLocs
   let regs = ["x" ++ show r | r <- [19 .. (if par then 27 else 28 :: Int)]]
       (locs, saved, frame) = allocate regs f (params ++ env ++ bound body)
-      slots = Slots locs saved (if null env && not dropsSelf then Just lbl else Nothing) (M.fromListWith (+) [(v, 1) | v <- uses body]) params (if reuse then fullFieldReuse layouts body else S.empty)
+      loopLbl = if null env && not dropsSelf then Just lbl else Nothing
+      hasSelfLoop = any isSelfLoop (subExprs body)
+        where
+          isSelfLoop (Bind x (RCallKnown i _) (Ret (AVar y))) = x == y && loopLbl == Just ("_kf_" ++ show i)
+          isSelfLoop _ = False
+      retLbl = if tailRetCount body >= 2 then Just ("L" ++ lbl ++ "_ret") else Nothing
+      slots = Slots locs saved loopLbl retLbl (M.fromListWith (+) [(v, 1) | v <- uses body]) params (if reuse then fullFieldReuse layouts body else S.empty)
+      needBounds = not (M.null rows) || lbl == "_kf_main"
   line "\t.p2align 2"
   line (lbl ++ ":\t\t\t// " ++ name)
-  line ("L" ++ lbl ++ "_begin:")
+  when needBounds $ line ("L" ++ lbl ++ "_begin:")
   -- The prologue belongs to the function's first line, so a breakpoint on it stops there.
-  rows <- gets gsLocs
   case [r | v <- bound body, Just r <- [M.lookup v rows]] of
     r : _ -> lineRow r
     [] -> unless (M.null rows) $ ins ".loc 1 0 0"
@@ -378,12 +436,16 @@ emitFun reuse lbl f@(Fun name params base env envPtrs dropsSelf body) = do
     store slots "x9" v
   forM_ (zip [1 :: Int ..] params) $ \(r, p) -> store slots ("x" ++ show r) p
   forM_ (fLoop slots >> reduction lbl f) (vectorLoop slots)
-  line ("L" ++ lbl ++ "_loop:")
+  when hasSelfLoop $ line ("L" ++ lbl ++ "_loop:")
   -- Own the captured pointers, then release the block (x0 is still the block: dup uses x16/x17).
   forM_ envPtrs $ \v -> dup slots v
   when dropsSelf $ ins "bl _keel_drop"
   expr slots Nothing body
-  line ("L" ++ lbl ++ "_end:")
+  forM_ retLbl $ \rl -> do
+    line (rl ++ ":")
+    leave slots
+    ins "ret"
+  when needBounds $ line ("L" ++ lbl ++ "_end:")
 
 subSp :: Int -> G ()
 subSp n
@@ -421,40 +483,45 @@ uses e = case e of
   where
     av (AVar v) = [v]
     av _ = []
-    rhsVars rhs = case rhs of
-      RAtom a -> av a
-      RPrim _ _ a b -> av a ++ av b
-      RCall f a -> av f ++ av a
-      RCallKnown _ as -> concatMap av as
-      RClosure _ fvs _ -> fvs
-      RCodata _ fvs _ -> fvs
-      RProj a _ -> av a
-      RAlloc _ h as -> concatMap av (maybe [] pure h ++ as)
-      RAllocAt t _ h as -> t : concatMap av (maybe [] pure h ++ as)
-      RField a _ -> av a
-      RRel a _ -> av a
-      RHeader a _ -> av a
-      RPushHandler cs _ -> concatMap (av . snd) cs
-      RPopHandler a -> av a
-      RPerform _ a -> av a
-      RPerform2 _ _ a b -> av a ++ av b
-      RCell k v -> av k ++ maybe [] av v
-      RConv _ a -> av a
-      RFPrim _ a b -> av a ++ av b
-      RFOfInt _ a -> av a
-      RFloat _ as -> concatMap av as
-      RArray _ _ as -> concatMap av as
-      RPar f g _ -> av f ++ av g
-      RParMap f xs _ _ -> av f ++ av xs
-      RThreadSpawn f _ -> av f
-      RThreadJoin h -> av h
-      RChanNew _ -> []
-      RChanSend tx v _ -> av tx ++ av v
-      RChanClose tx -> av tx
-      RChanRecv rx _ _ _ -> av rx
-      RIndex a i _ -> av a ++ av i
-      RJoin a b -> av a ++ av b
-      RArena _ -> []
+
+rhsVars :: Rhs -> [String]
+rhsVars rhs = case rhs of
+  RAtom a -> av a
+  RPrim _ _ a b -> av a ++ av b
+  RCall f a -> av f ++ av a
+  RCallKnown _ as -> concatMap av as
+  RClosure _ fvs _ -> fvs
+  RCodata _ fvs _ -> fvs
+  RProj a _ -> av a
+  RAlloc _ h as -> concatMap av (maybe [] pure h ++ as)
+  RAllocAt t _ h as -> t : concatMap av (maybe [] pure h ++ as)
+  RField a _ -> av a
+  RRel a _ -> av a
+  RHeader a _ -> av a
+  RPushHandler cs _ -> concatMap (av . snd) cs
+  RPopHandler a -> av a
+  RPerform _ a -> av a
+  RPerform2 _ _ a b -> av a ++ av b
+  RCell k v -> av k ++ maybe [] av v
+  RConv _ a -> av a
+  RFPrim _ a b -> av a ++ av b
+  RFOfInt _ a -> av a
+  RFloat _ as -> concatMap av as
+  RArray _ _ as -> concatMap av as
+  RPar f g _ -> av f ++ av g
+  RParMap f xs _ _ -> av f ++ av xs
+  RThreadSpawn f _ -> av f
+  RThreadJoin h -> av h
+  RChanNew _ -> []
+  RChanSend tx v _ -> av tx ++ av v
+  RChanClose tx -> av tx
+  RChanRecv rx _ _ _ -> av rx
+  RIndex a i _ -> av a ++ av i
+  RJoin a b -> av a ++ av b
+  RArena _ -> []
+  where
+    av (AVar v) = [v]
+    av _ = []
 
 -- | Variables bound in a body.
 bound :: Expr -> [String]
@@ -480,7 +547,7 @@ atom slots r a = case a of
   AInt n -> movImm r n
   AVar v -> load' slots r v
   AGlobal i -> address r ("_kc_" ++ show i)
-  ANullary t -> modify (\s -> s {gsNullary = S.insert t (gsNullary s)}) >> address r ("_kn_" ++ show t)
+  ANullary t -> modify' (\s -> s {gsNullary = S.insert t (gsNullary s)}) >> address r ("_kn_" ++ show t)
   AStatic i -> address r ("L_ks_" ++ show i)
 
 -- | The register holding an atom: its own, if it lives in one; otherwise it is loaded into @r@.
@@ -511,17 +578,25 @@ address r sym = do
   ins ("adrp " ++ r ++ ", " ++ sym ++ "@PAGE")
   ins ("add " ++ r ++ ", " ++ r ++ ", " ++ sym ++ "@PAGEOFF")
 
--- | Load any 64-bit constant (two's complement) with movz/movk.
+-- | Load any 64-bit constant (two's complement) with movz/movn/movk.
 movImm :: String -> Integer -> G ()
-movImm r n =
-  case [(k, c) | (k, c) <- zip [0 :: Int ..] chunks, c /= 0] of
-    [] -> ins ("mov " ++ r ++ ", #0")
-    (k0, c0) : rest -> do
-      ins ("movz " ++ r ++ ", #" ++ show c0 ++ shift k0)
-      forM_ rest $ \(k, c) -> ins ("movk " ++ r ++ ", #" ++ show c ++ shift k)
+movImm r n
+  | null posChunks = ins ("mov " ++ r ++ ", #0")
+  | length negChunks < length posChunks = case negChunks of
+      [] -> ins ("movn " ++ r ++ ", #0")
+      (k0, c0) : rest -> do
+        ins ("movn " ++ r ++ ", #" ++ show (0xffff - c0) ++ shift k0)
+        forM_ rest $ \(k, c) -> ins ("movk " ++ r ++ ", #" ++ show c ++ shift k)
+  | otherwise = case posChunks of
+      (k0, c0) : rest -> do
+        ins ("movz " ++ r ++ ", #" ++ show c0 ++ shift k0)
+        forM_ rest $ \(k, c) -> ins ("movk " ++ r ++ ", #" ++ show c ++ shift k)
+      [] -> ins ("mov " ++ r ++ ", #0")
   where
     u = n `mod` (2 ^ (64 :: Int))
-    chunks = [(u `shiftR` (16 * k)) .&. 0xffff | k <- [0 .. 3]]
+    chunks = [(k, (u `shiftR` (16 * k)) .&. 0xffff) | k <- [0 .. 3 :: Int]]
+    posChunks = [(k, c) | (k, c) <- chunks, c /= 0]
+    negChunks = [(k, c) | (k, c) <- chunks, c /= 0xffff]
     shift k = if k == 0 then "" else ", lsl #" ++ show (16 * k)
 
 -- | DWARF for debug builds: a compile unit pointing at the line table the assembler builds
@@ -600,7 +675,7 @@ jumpIf cond regs target = do
           Just l -> pure l
           Nothing -> do
             l <- newLabel
-            modify (\st -> st {gsStubs = M.insert target l stubs})
+            modify' (\st -> st {gsStubs = M.insert target l stubs})
             pure l
       else pure target
   ins (cond ++ " " ++ concatMap (++ ", ") regs ++ l)
@@ -611,16 +686,16 @@ withStubs g = do
   g
   stubs <- gets gsStubs
   forM_ (M.toList stubs) $ \(target, l) -> line (l ++ ":") >> ins ("b " ++ target)
-  modify (\st -> st {gsStubs = M.empty})
+  modify' (\st -> st {gsStubs = M.empty})
 
--- | Increment the reference count of a variable's block (inline; uses x16, x17). Immortal
--- blocks (bit 31) are skipped; a count of zero means a freed block, which is a bug.
+-- | Increment the reference count of a variable's block (inline; uses x17 and x16 if spilled/MT).
+-- Immortal blocks (bit 31) are skipped; a count of zero means a freed block, which is a bug.
 dup :: Slots -> String -> G ()
 dup slots v = do
   par <- gets gsPar
   lSkip <- newLabel
-  load' slots "x16" v
-  ins "ldr w17, [x16, #-8]"
+  r <- operand slots "x16" (AVar v)
+  ins ("ldr w17, [" ++ r ++ ", #-8]")
   ins ("tbnz w17, #31, " ++ lSkip)
   if par
     then do
@@ -629,26 +704,48 @@ dup slots v = do
       ins "tst w17, #0x3ffffc00"
       jumpIf "b.eq" [] "_keel_panic_rc"
       ins "add w17, w17, #1024"
-      ins "str w17, [x16, #-8]"
+      ins ("str w17, [" ++ r ++ ", #-8]")
       ins ("b " ++ lSkip)
       line (lMt ++ ":")
+      unless (r == "x16") $ ins ("mov x16, " ++ r)
       ins "bl _keel_dup_mt"
     else do
       ins "tst w17, #0x7ffffc00"
       jumpIf "b.eq" [] "_keel_panic_rc"
       ins "add w17, w17, #1024"
-      ins "str w17, [x16, #-8]"
+      ins ("str w17, [" ++ r ++ ", #-8]")
   line (lSkip ++ ":")
+
+-- | Leave the function and return, jumping to the shared epilogue when present.
+emitReturn :: Slots -> G ()
+emitReturn slots = case fRetLabel slots of
+  Just rl -> ins ("b " ++ rl)
+  Nothing -> leave slots >> ins "ret"
 
 -- | @join@ is Nothing in tail position (return), or the slot and label a branch delivers to.
 expr :: Slots -> Maybe (String, String) -> Expr -> G ()
 expr slots join e = case e of
-  Ret a -> do
-    atom slots "x0" a
-    case join of
-      Nothing -> leave slots >> ins "ret"
-      Just (v, lbl) -> store slots "x0" v >> ins ("b " ++ lbl)
-  Bind x rhs (Ret (AVar y)) | x == y, Nothing <- join, Just tc <- tailCall rhs -> loc x >> tc
+  Ret a -> case join of
+    Nothing -> atom slots "x0" a >> emitReturn slots
+    Just (v, lbl) -> do
+      case fLocs slots M.! v of
+        InReg r -> atom slots r a
+        InSlot _ -> atom slots "x0" a >> store slots "x0" v
+      ins ("b " ++ lbl)
+  Bind x rhs (Ret (AVar y)) | x == y, Nothing <- join -> case tailCall rhs of
+    Just tc -> loc x >> tc
+    Nothing -> do
+      loc x
+      direct <- rhsInto slots "x0" rhs
+      unless direct (rhsCode slots rhs)
+      emitReturn slots
+  Bind x rhs (Ret (AVar y)) | x == y, Just (v, lbl) <- join -> do
+    loc x
+    let d = destOf slots v
+    direct <- rhsInto slots d rhs
+    unless direct (rhsCode slots rhs)
+    when (not direct || d == "x0") $ store slots "x0" v
+    ins ("b " ++ lbl)
   -- A comparison used only by the if after it: compare and branch, no 0/1 value.
   Bind c (RPrim op it a b) (BindIf x (AVar c') ea eb rest)
     | c == c', op `elem` [Eq, Lt], M.lookup c (fUses slots) == Just 2 -> do
@@ -961,6 +1058,21 @@ moves slots ms0 = go [(d, src a) | (d, a) <- ms0, src a /= Left d] ["x10", "x11"
       InReg x -> unless (x == r) $ ins ("mov " ++ r ++ ", " ++ x)
       InSlot i -> ins ("ldr " ++ r ++ ", [sp, #" ++ show (8 * i) ++ "]")
 
+-- | Inverse layout index for O(1) lookup by layout id.
+type LayoutIndex = IM.IntMap (Integer, Int, Integer)
+
+layoutIndex :: M.Map (Integer, Int, Integer) Integer -> LayoutIndex
+layoutIndex layouts = IM.fromList [(fromIntegral lid, k) | (k, lid) <- M.toList layouts]
+
+keyOfIdx :: LayoutIndex -> Integer -> Maybe (Integer, Int, Integer)
+keyOfIdx idx lid = IM.lookup (fromIntegral lid) idx
+
+templateIdx :: LayoutIndex -> Integer -> Integer
+templateIdx idx lid
+  | lid < fieldLayouts, Just (_, n, bm) <- IM.lookup (fromIntegral lid) idx =
+      lid .|. (toInteger n `shiftL` 32) .|. (bm `shiftL` 40)
+  | otherwise = lid
+
 -- | A layout's key: (constructor, words, pointer map).
 keyOf :: M.Map (Integer, Int, Integer) Integer -> Integer -> Maybe (Integer, Int, Integer)
 keyOf layouts lid = listToMaybe [k | (k, i) <- M.toList layouts, i == lid]
@@ -969,9 +1081,10 @@ keyOf layouts lid = listToMaybe [k | (k, i) <- M.toList layouts, i == lid]
 -- The runtime allocator clobbers only x0, x1 and x13–x16.
 alloc :: Int -> Integer -> G ()
 alloc fields lid = do
-  t <- gets (\st -> template (gsLayouts st) lid)
-  -- A packed layout has fewer words than fields.
-  n <- gets (\st -> maybe fields (\(_, w, _) -> w) (keyOf (gsLayouts st) lid))
+  idx <- gets gsLayoutIdx
+  let t = templateIdx idx lid
+      -- A packed layout has fewer words than fields.
+      n = maybe fields (\(_, w, _) -> w) (keyOfIdx idx lid)
   movImm "x0" (toInteger n)
   movImm "x1" t
   ins "bl _keel_alloc"
@@ -1002,14 +1115,15 @@ header layouts lid = 1024 .|. template layouts lid
 constData :: (String, String, String, String) -> M.Map (Integer, Int, Integer) Integer -> [(Integer, Maybe Atom, [Atom])] -> [String]
 constData (quad, wordD, long, local) layouts consts = concat (zipWith block [0 :: Int ..] consts)
   where
+    idx = layoutIndex layouts
     lbl i = local ++ "_ks_" ++ show i
     block i (lid, h, as) =
-      ["\t" ++ quad ++ " " ++ show (header layouts lid .|. 0x80000000 .|. (maybe 0 (\a -> (value a .&. 0xffffffff) `shiftL` 32) h)), lbl i ++ ":"]
+      ["\t" ++ quad ++ " " ++ show ((1024 .|. templateIdx idx lid) .|. 0x80000000 .|. (maybe 0 (\a -> (value a .&. 0xffffffff) `shiftL` 32) h)), lbl i ++ ":"]
         ++ ["\t" ++ wordD ++ " " ++ word a | a <- take nw as]
         ++ ["\t" ++ long ++ " " ++ slot a | a <- drop nw as]
         ++ ["\t" ++ long ++ " 0" | odd (length as - nw)]
       where
-        nw = fromMaybe (length as) (packedFrom (maybe 0 (\(_, _, m) -> m) (keyOf layouts lid)) (length as))
+        nw = fromMaybe (length as) (packedFrom (maybe 0 (\(_, _, m) -> m) (keyOfIdx idx lid)) (length as))
         slot a = case a of
           AStatic j -> "(" ++ lbl j ++ " - " ++ lbl i ++ ")/8"
           _ -> error "constData: a packed slot that is not a constant block"
@@ -1182,7 +1296,7 @@ rhsCode slots rhs = case rhs of
     lDone <- newLabel
     load' slots "x0" tok
     ins ("cbz x0, " ++ lFresh)
-    gets (\st -> header (gsLayouts st) lid) >>= movImm "x15"
+    gets (\st -> 1024 .|. templateIdx (gsLayoutIdx st) lid) >>= movImm "x15"
     ins "str x15, [x0, #-8]"
     par <- gets gsPar
     if par
@@ -1292,7 +1406,7 @@ rhsCode slots rhs = case rhs of
   RPar f g lid -> do
     atom slots "x0" f
     atom slots "x1" g
-    t <- gets (\st -> template (gsLayouts st) lid)
+    t <- gets (\st -> templateIdx (gsLayoutIdx st) lid)
     movImm "x2" t
     ins "bl _keel_par"
   RParMap f xs eIn eOut -> do
@@ -1303,7 +1417,7 @@ rhsCode slots rhs = case rhs of
     ins "bl _keel_par_map"
   RThreadSpawn f _ -> atom slots "x0" f >> ins "bl _keel_spawn"
   RThreadJoin h -> atom slots "x0" h >> ins "bl _keel_join"
-  RChanNew lid -> gets (\st -> template (gsLayouts st) lid) >>= movImm "x0" >> ins "bl _keel_chan_new"
+  RChanNew lid -> gets (\st -> templateIdx (gsLayoutIdx st) lid) >>= movImm "x0" >> ins "bl _keel_chan_new"
   RChanSend tx v ptr -> do
     atom slots "x0" tx
     atom slots "x1" v
@@ -1312,9 +1426,9 @@ rhsCode slots rhs = case rhs of
   RChanClose tx -> atom slots "x0" tx >> ins "bl _keel_chan_close"
   RChanRecv rx noneLid someLid pairLid -> do
     atom slots "x0" rx
-    gets (\st -> template (gsLayouts st) noneLid) >>= movImm "x1"
-    gets (\st -> template (gsLayouts st) someLid) >>= movImm "x2"
-    gets (\st -> template (gsLayouts st) pairLid) >>= movImm "x9"
+    gets (\st -> templateIdx (gsLayoutIdx st) noneLid) >>= movImm "x1"
+    gets (\st -> templateIdx (gsLayoutIdx st) someLid) >>= movImm "x2"
+    gets (\st -> templateIdx (gsLayoutIdx st) pairLid) >>= movImm "x9"
     ins "bl _keel_chan_recv"
   -- Arrays (spec/memory.md): length and get read the block; the rest are runtime routines.
   RArray ALength _ [a] -> atom slots "x9" a >> ins "ldr x0, [x9]"
@@ -1359,23 +1473,33 @@ rhsCode slots rhs = case rhs of
       kind = show (elemKind e)
   where
     storeAll :: Int -> [String] -> G ()
-    storeAll from vs = forM_ (zip [from ..] vs) $ \(j, v) -> do
-      load' slots "x11" v
-      ins ("str x11, [x0, #" ++ show (8 * j) ++ "]")
+    storeAll from vs = storeWords from (map AVar vs)
+    storeWords :: Int -> [Atom] -> G ()
+    storeWords j as = case as of
+      a1 : a2 : more | 8 * j <= 504 -> do
+        r1 <- operand slots "x11" a1
+        r2 <- operand slots "x12" a2
+        ins ("stp " ++ r1 ++ ", " ++ r2 ++ ", [x0, #" ++ show (8 * j) ++ "]")
+        storeWords (j + 2) more
+      a : more -> do
+        r <- operand slots "x11" a
+        ins ("str " ++ r ++ ", [x0, #" ++ show (8 * j) ++ "]")
+        storeWords (j + 1) more
+      [] -> pure ()
     fields :: Integer -> Maybe Atom -> [Atom] -> G ()
     -- A packed layout's pointers go in 4-byte slots after its words, relative to the block.
     fields lid h as = do
-      bm <- gets (\st -> maybe 0 (\(_, _, m) -> m) (keyOf (gsLayouts st) lid))
+      bm <- gets (\st -> maybe 0 (\(_, _, m) -> m) (keyOfIdx (gsLayoutIdx st) lid))
       let nw = fromMaybe (length as) (packedFrom bm (length as))
-      forM_ h $ \a -> atom slots "x11" a >> ins "str w11, [x0, #-4]"
-      forM_ (zip [0 :: Int ..] as) $ \(j, a) -> do
-        atom slots "x11" a
-        if j < nw
-          then ins ("str x11, [x0, #" ++ show (8 * j) ++ "]")
-          else do
-            ins "sub x11, x11, x0"
-            ins "asr x11, x11, #3"
-            ins ("str w11, [x0, #" ++ show (4 * (nw + j)) ++ "]")
+      forM_ h $ \a -> do
+        r <- operand slots "x11" a
+        ins ("str w" ++ drop 1 r ++ ", [x0, #-4]")
+      storeWords 0 (take nw as)
+      forM_ (zip [nw ..] (drop nw as)) $ \(j, a) -> do
+        r <- operand slots "x11" a
+        ins ("sub x11, " ++ r ++ ", x0")
+        ins "asr x11, x11, #3"
+        ins ("str w11, [x0, #" ++ show (4 * (nw + j)) ++ "]")
 
 -- | Integer arithmetic (spec §2.5) with x9, x10 as operands and the result in x0. Values are
 -- canonical: sign- or zero-extended to 64 bits by their type.
@@ -1403,7 +1527,7 @@ arith it@(IntTy sgn n) ov aop
             else alloc 1 some >> ins "str x12, [x0]"
           ins ("b " ++ lDone)
           line (lOvf ++ ":")
-          atom (Slots M.empty [] Nothing M.empty [] S.empty) "x0" (ANullary none)
+          atom (Slots M.empty [] Nothing Nothing M.empty [] S.empty) "x0" (ANullary none)
           line (lDone ++ ":")
         _ -> pure ()
   where
@@ -1595,6 +1719,7 @@ emitPrinter decls printers lbl t = do
     TData d tys | Just (ps, cs) <- dataOf decls d -> do
       let inst = substTy (M.fromList (zip ps tys)) M.empty
       layouts <- gets gsLayouts
+      lIdx <- gets gsLayoutIdx
       -- Constructors never built at this type have no layout, and no block to print.
       let built = [(c, fts, lid, h, ws) | (c, fs) <- cs, let fts = map inst fs, let (key, h, ws) = dataLayoutKey 64 (conNumbers decls M.! c) (map rep fts), Just lid <- [M.lookup key layouts]]
       lDone <- newLabel
@@ -1615,7 +1740,7 @@ emitPrinter decls printers lbl t = do
           forM_ (zip [0 :: Int ..] fts) $ \(i, ft) -> do
             when (i > 0) $ printStr ", "
             let w = fromMaybe i (elemIndex i ws)
-                rel = case keyOf layouts lid of
+                rel = case keyOfIdx lIdx lid of
                   Just (_, _, bm) | Just nw <- packedFrom bm (length ws), w >= nw -> Just (nw + w)
                   _ -> Nothing
             field (if h == Just i then Left (case ft of TInt it -> signed it; _ -> False) else Right (maybe (w, False) (,True) rel)) ft

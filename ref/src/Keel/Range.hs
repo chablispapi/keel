@@ -13,7 +13,8 @@
 -- so a fact stays true wherever its variables are in scope.
 module Keel.Range (ranges) where
 
-import Control.Monad.Trans.State.Strict (State, modify, runState)
+import Control.Monad.Trans.State.Strict (State, modify', runState)
+import Data.IntMap.Strict qualified as IM
 import Data.Map.Strict qualified as M
 import Data.Maybe (fromMaybe)
 import Data.Set qualified as S
@@ -45,21 +46,29 @@ ranges lp = lp {lFuns = M.mapWithKey (\i f -> f {funBody = fst (walk (entry i f)
     referenced = S.fromList (concatMap (closureRefs . funBody) (lMain lp : M.elems funs))
     reachable = reachableFuns funs (lStatics lp) (lMain lp)
     callers = (-1, lMain lp) : [(i, f) | (i, f) <- M.toList funs, i `S.member` reachable]
-    invs = houdini (M.fromList [(i, candidates f) | (i, f) <- M.toList funs, i `S.notMember` referenced, null (funEnv f)])
+    invs = houdini (M.fromList [(i, cs) | (i, f) <- M.toList funs, i `S.notMember` referenced, null (funEnv f), let cs = candidates f, not (null cs)])
     entry = entryWith invs
     entryWith cs i _ = none {fRel = [(a, b, False) | (a, b) <- M.findWithDefault [] i cs]}
-    houdini cs =
-      let obls = concat [snd (snd (walk (entryWith cs i f) (funBody f))) | (i, f) <- callers]
-          cs' = M.mapWithKey (\j ps -> [c | c <- ps, all (holds j c) [o | o@(j', _, _) <- obls, j' == j]]) cs
-          holds j (a, b) (_, fs, args) =
-            let sub t = case t of
-                  V p -> atomTm fs <$> lookup p (zip (params j) args)
-                  Len p -> case lookup p (zip (params j) args) of
-                    Just (AVar v) | V w <- norm fs v -> Just (Len w)
-                    _ -> Nothing
-                  _ -> Just t
-             in maybe False (\(a', b') -> le fs a' b' False) ((,) <$> sub a <*> sub b)
-       in if M.map length cs' == M.map length cs then cs else houdini cs'
+    houdini cs
+      | M.null cs = cs
+      | otherwise =
+          let oblsByCallee =
+                IM.fromListWith (++)
+                  [ (j', [(fs, args)])
+                  | (i, f) <- callers
+                  , (j', fs, args) <- snd (snd (walk (entryWith cs i f) (funBody f)))
+                  , M.member j' cs
+                  ]
+              cs' = M.mapWithKey (\j ps -> [c | c <- ps, all (holds j c) (IM.findWithDefault [] j oblsByCallee)]) cs
+              holds j (a, b) (fs, args) =
+                let sub t = case t of
+                      V p -> atomTm fs <$> lookup p (zip (params j) args)
+                      Len p -> case lookup p (zip (params j) args) of
+                        Just (AVar v) | V w <- norm fs v -> Just (Len w)
+                        _ -> Nothing
+                      _ -> Just t
+                 in maybe False (\(a', b') -> le fs a' b' False) ((,) <$> sub a <*> sub b)
+           in if M.map length cs' == M.map length cs then cs else houdini cs'
     params j = maybe [] funParams (M.lookup j funs)
     -- Candidates from the comparisons in a function's body, over its parameters.
     candidates f =
@@ -130,8 +139,8 @@ walk fs0 e0 = runState (go fs0 e0) ([], [])
       Ret _ -> pure e
       Bind x rhs rest -> do
         case rhs of
-          RCallKnown j as -> modify (\(c, o) -> (c, (j, fs, as) : o))
-          RPrim op _ a b | op `elem` [Eq, Lt] -> modify (\(c, o) -> ((atomTm fs a, atomTm fs b) : c, o))
+          RCallKnown j as -> modify' (\(c, o) -> (c, (j, fs, as) : o))
+          RPrim op _ a b | op `elem` [Eq, Lt] -> modify' (\(c, o) -> ((atomTm fs a, atomTm fs b) : c, o))
           _ -> pure ()
         let (rhs', fs') = bind fs x rhs
         Bind x rhs' <$> go fs' rest

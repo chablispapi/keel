@@ -338,6 +338,23 @@ so updating a static array clones cleanly without touching static memory. Tested
 `test/opt/constant-calls.kl` (`allocs=0`) and `test/memory/static-arrays.kl` (AArch64, RV64,
 RV32; `live=0`).
 
+**Compile time, binary size, and test suite improvements** (2026-12-10).
+- **Pipeline deduplication (`Mono.typecheckWithInfo`, `compileFromMono`, `prepareMonoAt`)**: `keelc` and the test runner no longer re-run `typecheck` or double-call `checkProgram` on already-checked optimized programs.
+- **Curried wrapper delegation & unreachable IR pruning (`Keel.Lower`)**: multi-parameter definitions no longer re-lower their entire body inside curried closures; curried wrappers are emitted only when referenced as values (`AGlobal`) and delegate to the uncurried entry point. Unreachable functions, static `_kc_*` blocks, and constant `L_ks_*` blocks (keeping `main` and `interrupt` as roots) are pruned before `borrowSigs`, `refcount`, `Range`, `Fold`, and codegen (removing 1,512 unreachable `_kf_*` functions and 950 unused `_kc_*` blocks in `selfhost/repl.kl`).
+- **Algorithmic pass fixes**: O(N) bottom-up pointer-FV annotation in `Lower.refcount`, single-pass CPS typing in `Lower.expr`, precomputed invariants in `Lower.borrowSigs`, O(1) `layoutId` counters, `IntMap`-grouped call obligations in `Range.houdini`, O(1) inverse layout lookup (`LayoutIndex`) across all three back ends, O(V log V) `allocate` deduplication, and faster `pruneRuntime` symbol scanning.
+- **Compact codegen & linker stripping**: shared function epilogues (`L_kf_N_ret` / `.L_kf_N_ret`) across AArch64, RISC-V, and x86-64; direct-destination `Bind x rhs (Ret (AVar y))` and branch joins; direct operands & `stp` pairing in AArch64 `storeAll`/`fields`; direct-operand inline `dup`; `movn` for negative immediates; omitting unused `_begin`/`_end`/`_loop` labels in non-debug builds; `-Wl,-x -Wl,-dead_strip` on non-debug native links (`-Wl,-x` on x86-64).
+
+Medians of 3 runs on Apple Silicon:
+
+| File | `check` | `build` | Binary size | Assembly lines |
+|---|---|---|---|---|
+| `selfhost/repl.kl` | 0.93 → 0.78 s | 7.04 → 3.28 s (2.15×) | 1.8 MB → 857 KB (−53.5%) | 468,547 → 220,412 (−53.0%) |
+| `selfhost/check.kl` | 0.62 s | 2.76 s | 744 KB | 191,818 |
+| `selfhost/parse.kl` | 0.15 s | 1.14 → 0.71 s (1.61×) | 322 → 194 KB (−39.7%) | 74,439 → 43,941 (−41.0%) |
+| `examples/hello.kl` | 0.02 s | 0.19 s | 49 → 48 KB | 178 → 176 |
+
+On `selfhost/repl.kl`, `__text` shrank from 1,591,900 to 706,860 bytes (−55.6%), `__data` from 133,792 to 118,592 bytes (−11.4%), and `__LINKEDIT` from 114,688 to 16,384 bytes (−85.7%; 3,465 → 18 symbols). Runtime sanity checks (median of 3): `bench/loop.kl` 128.7 ms, `bench/sort.kl` 78.4 ms, `bench/map.kl` 14.0 ms, `parse(checker.kl)` 29.9 ms.
+
 ## Not done from the M4 roadmap
 
 SSA form and our own Mach-O/ELF writers (`cc`, `clang` and

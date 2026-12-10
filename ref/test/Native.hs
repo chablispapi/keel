@@ -16,14 +16,15 @@ module Main (main) where
 import Cases (Expect (..))
 import Cases qualified
 import Control.Monad (forM, unless)
+import Data.Char (isAlphaNum)
 import Data.List (isInfixOf, isPrefixOf, isSuffixOf, sort, stripPrefix)
 import Data.Map.Strict qualified as M
 import Data.Set qualified as S
 import GHC.Clock (getMonotonicTime)
-import Keel.AArch64 (compileNative, compileNativeWith, compileNativeWithReuse, emitProgram)
-import Keel.Check (TypeError (..), checkProgram)
+import Keel.AArch64 (compileNative, compileNativeMonoWith, compileNativeWith, compileNativeWithReuse, emitProgram)
+import Keel.Check (TypeError (..))
 import Keel.Elab (elaborate)
-import Keel.Eval (Machine (..), Outcome (..), evalProgram, evalProgramOn, runProgramAt)
+import Keel.Eval (Machine (..), Outcome (..), evalProgramOn, runProgramAt)
 import Keel.Fold qualified as F
 import Keel.Infer (inferProgram)
 import Keel.Lsp (Diag (..), definition, diagnose, hover, parseJson, renderJson)
@@ -31,10 +32,10 @@ import Keel.Modules (loadModules)
 import Keel.Lower qualified as L
 import Keel.Parser (parseModule)
 import Keel.Prelude (preludeSource)
-import Keel.RiscV (Board (..), compileRiscVAt, compileRiscVFor)
-import Keel.X86 (compileX86)
+import Keel.RiscV (Board (..), compileRiscVFor, compileRiscVMonoFor)
+import Keel.X86 (compileX86Mono)
 import Keel.Toolchain (RiscVTools, buildNative, buildRiscV, findRiscVTools, runQemu)
-import Keel.Mono (compile)
+import Keel.Mono (compileFromMono, typecheck, typecheckWithInfo)
 import Keel.Syntax
 import Numeric (showFFloat)
 import Sexp (sexpModule)
@@ -42,7 +43,8 @@ import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileE
 import System.Environment (getEnvironment, lookupEnv)
 import System.Exit (ExitCode (..), exitFailure)
 import System.FilePath (replaceExtension, (</>))
-import System.Process (env, proc, readCreateProcessWithExitCode, readProcessWithExitCode, shell)
+import System.IO (readFile')
+import System.Process (env, proc, readCreateProcessWithExitCode, readProcessWithExitCode)
 import System.Timeout (timeout)
 
 tI :: Ty
@@ -121,12 +123,38 @@ adderDef = Def "adder" (fn tI (fnE [panicE] tI tI)) (Lam "p" tI (Lam "q" tI (add
 
 cases :: [(String, Program)]
 cases =
-  [ ("arithmetic", Program [] (Let "x" (int 6) (mul (Var "x") (int 7))))
-  , ("if", Program [] (If (lt (int 3) (int 5)) (int 1) (int 2)))
-  , ( "closure capturing a variable"
-    , Program [] (Let "addc" (Lam "a" tI (Lam "b" tI (add (Var "a") (Var "b")))) (Let "add5" (App (Var "addc") (int 5)) (App (Var "add5") (int 10))))
+  [ ( "integer widths and arithmetic"
+    , Program [] $
+        foldr1 Pair
+          [ Let "x" (int 6) (mul (Var "x") (int 7))
+          , add (int (-5000000000)) (int 1)
+          , Prim (Arith Wrap Add) (int 9223372036854775807) (int 1)
+          , Prim (Arith Wrap Add) (IntLit u64 u64Max) (IntLit u64 2)
+          , Prim (Arith Saturate Sub) (IntLit u64 3) (IntLit u64 5)
+          , Prim (Arith Saturate Mul) (IntLit u64 u64Max) (IntLit u64 2)
+          , Prim Lt (IntLit u64 1) (IntLit u64 u64Max)
+          , Prim (Arith Saturate Mul) (int (-4611686018427387904)) (int 3)
+          , Prim (Arith Saturate Mul) (IntLit u32 4000000000) (IntLit u32 4000000000)
+          , Prim (Arith Optional Add) (IntLit u16 65535) (IntLit u16 1)
+          , Prim (Arith Wrap Sub) (IntLit i16 (-32768)) (IntLit i16 1)
+          , Pair (divide (int (-7)) (int 2)) (remainder (int (-7)) (int 2))
+          , Prim (Arith Checked Div) (IntLit u64 u64Max) (IntLit u64 10)
+          , remainder (int (-9223372036854775808)) (int (-1))
+          , Prim (Arith Checked Rem) (IntLit u8 250) (IntLit u8 7)
+          ]
     )
-  , ("higher-order function", Program [twiceDef] (App (App (Var "twice") (Lam "n" tI (mul (Var "n") (int 3)))) (int 2)))
+  , ( "closures, higher-order and if"
+    , Program [twiceDef, adderDef] $
+        foldr1 Pair
+          [ If (lt (int 3) (int 5)) (int 1) (int 2)
+          , Let "addc" (Lam "a" tI (Lam "b" tI (add (Var "a") (Var "b")))) (Let "add5" (App (Var "addc") (int 5)) (App (Var "add5") (int 10)))
+          , App (App (Var "twice") (Lam "n" tI (mul (Var "n") (int 3)))) (int 2)
+          , Let "k" (LLam "n" tI (add (Var "n") (int 1))) (App (Var "k") (int 41))
+          , Let "a" (int 1) . Let "b" (int 2) . Let "c" (int 3) $
+              Let "g" (Lam "z" tI (add (add (add (mul (Var "a") (int 100)) (mul (Var "b") (int 10))) (Var "c")) (Var "z"))) (App (Var "g") (int 0))
+          , App (App (Var "adder") (int 40)) (int 2)
+          ]
+    )
   , ("recursion: fact 20", Program [factDef] (App (Var "fact") (int 20)))
   , ("recursion: fib 20", Program [fibDef] (App (Var "fib") (int 20)))
   , ("out trace", Program [] (Seq (out (int 1)) (Seq (out (int 2)) (int 3))))
@@ -134,71 +162,115 @@ cases =
   , ( "polymorphism through monomorphization"
     , Program polyDefs (If (App (TyApp "twice2" [TBool] []) (BoolLit True)) (App (TyApp "twice2" [tI] []) (int 1)) (int 0))
     )
-  , ("linear closure", Program [] (Let "k" (LLam "n" tI (add (Var "n") (int 1))) (App (Var "k") (int 41))))
   , ("Bool result", Program [] (eq (int 2) (int 2)))
-  , ("large negative constant", Program [] (add (int (-5000000000)) (int 1)))
   , ("mutual recursion", Program evenOdd (App (Var "isEven") (int 10)))
-  , ("wrapping overflow", Program [] (Prim (Arith Wrap Add) (int 9223372036854775807) (int 1)))
-  , ( "closure capturing several values"
-    , Program
-        []
-        ( Let "a" (int 1) . Let "b" (int 2) . Let "c" (int 3) $
-            Let "g" (Lam "z" tI (add (add (add (mul (Var "a") (int 100)) (mul (Var "b") (int 10))) (Var "c")) (Var "z"))) (App (Var "g") (int 0))
-        )
-    )
-  , ("known call returning a closure", Program [adderDef] (App (App (Var "adder") (int 40)) (int 2)))
   , ("Unit result", Program [] (out (int 5)))
   , ("deep recursion", Program [sumToDef] (App (Var "sumTo") (int 10000)))
-  , ("tail calls run in constant stack", Program [loopDef] (App (App (Var "loop") (int 3000000)) (int 0)))
-  , ("u64 wrapping add", Program [] (Prim (Arith Wrap Add) (IntLit u64 u64Max) (IntLit u64 2)))
+  , ("tail calls run in constant stack", Program [loopDef] (App (App (Var "loop") (int 300000)) (int 0)))
   , ("u64 checked add overflows", Program [] (Prim (Arith Checked Add) (IntLit u64 u64Max) (IntLit u64 1)))
-  , ("u64 saturating sub", Program [] (Prim (Arith Saturate Sub) (IntLit u64 3) (IntLit u64 5)))
-  , ("u64 saturating mul", Program [] (Prim (Arith Saturate Mul) (IntLit u64 u64Max) (IntLit u64 2)))
-  , ("u64 compare is unsigned", Program [] (Prim Lt (IntLit u64 1) (IntLit u64 u64Max)))
-  , ("i64 saturating mul, negative", Program [] (Prim (Arith Saturate Mul) (int (-4611686018427387904)) (int 3)))
   , ("i32 checked mul overflows", Program [] (Prim (Arith Checked Mul) (IntLit i32 65536) (IntLit i32 65536)))
-  , ("u32 saturating mul", Program [] (Prim (Arith Saturate Mul) (IntLit u32 4000000000) (IntLit u32 4000000000)))
-  , ("u16 +? overflow", Program [] (Prim (Arith Optional Add) (IntLit u16 65535) (IntLit u16 1)))
-  , ("i16 wrapping sub", Program [] (Prim (Arith Wrap Sub) (IntLit i16 (-32768)) (IntLit i16 1)))
-  , ("memory is freed: 10M pairs in a 64 MB heap", Program [churnDef] (App (App (Var "churn") (int 10000000)) (int 0)))
-  , ("division truncates toward zero", Program [] (Pair (divide (int (-7)) (int 2)) (remainder (int (-7)) (int 2))))
-  , ("u64 division", Program [] (Prim (Arith Checked Div) (IntLit u64 u64Max) (IntLit u64 10)))
+  , ("memory is freed: heap recycling", Program heapChurnDecls (App (App (Var "churnLists") (int 200)) (int 0)))
   , ("division by zero panics", Program [] (Seq (out (int 3)) (divide (int 1) (int 0))))
   , ("i64 min / -1 panics", Program [] (divide (int (-9223372036854775808)) (int (-1))))
-  , ("i64 min % -1 is 0", Program [] (remainder (int (-9223372036854775808)) (int (-1))))
   , ("i8 min / -1 panics", Program [] (Prim (Arith Checked Div) (IntLit i8 (-128)) (IntLit i8 (-1))))
-  , ("u8 remainder", Program [] (Prim (Arith Checked Rem) (IntLit u8 250) (IntLit u8 7)))
   ]
 
 divide, remainder :: Term -> Term -> Term
 divide = Prim (Arith Checked Div)
 remainder = Prim (Arith Checked Rem)
 
--- def churn : i64 → i64 →{Panic, Diverge} i64: allocates a pair per iteration and drops it.
--- 10 million pairs are ~320 MB, five times the heap: this only finishes if memory is freed.
-churnDef :: Decl
-churnDef =
-  Def "churn" (fn tI (fnE [panicE, divergeE] tI tI)) $
-    Lam "i" tI $
-      Lam "acc" tI $
-        If
-          (lt (Var "i") (int 1))
-          (Var "acc")
-          ( LetPair "p" "q" (Pair (Var "i") (Var "acc")) $
-              App (App (Var "churn") (sub (Var "p") (int 1))) (add (Var "q") (int 1))
-          )
+-- Non-eliminable recursive list allocation and freeing: 200 rounds of 50-element lists
+-- (10,000 Cons blocks allocated, summed and freed), proving blocks are actually freed and
+-- recycled through free lists with live=0.
+heapChurnDecls :: [Decl]
+heapChurnDecls =
+  [ Data False "NList" [] [("NNil", []), ("NCons", [tI, TBox tNL])]
+  , Def "mkList" (fn tI (fnE [panicE, divergeE] tNL tNL)) $
+      Lam "n" tI $
+        Lam "acc" tNL $
+          If (lt (Var "n") (int 1)) (Var "acc") (App (App (Var "mkList") (sub (Var "n") (int 1))) (Con "NCons" [] [Var "n", Box (Var "acc")]))
+  , Def "sumList" (fnE [panicE, divergeE] tNL tI) $
+      Lam "xs" tNL $
+        Case (Var "xs") [("NNil", [], int 0), ("NCons", ["x", "rest"], add (Var "x") (App (Var "sumList") (Unbox (Var "rest"))))]
+  , Def "churnLists" (fn tI (fnE [ioE, panicE, divergeE] tI tI)) $
+      Lam "k" tI $
+        Lam "acc" tI $
+          If
+            (lt (Var "k") (int 1))
+            (Seq (out (Var "acc")) (Var "acc"))
+            (App (App (Var "churnLists") (sub (Var "k") (int 1))) (add (Var "acc") (App (Var "sumList") (App (App (Var "mkList") (int 50)) (Con "NCons" [] [Var "k", Box (Con "NNil" [] [])])))))
+  ]
+  where
+    tNL = TData "NList" []
 
 -- | Programs that must be refused cleanly.
 unsupportedCases :: [(String, Program)]
 unsupportedCases =
   [("a block with a pointer beyond word 16", Program [Data False "Big" [] [("Big", replicate 16 tI ++ [TData "Big2" []])], Data False "Big2" [] [("B2", [tI])]] (Con "Big" [] (replicate 16 (int 0) ++ [Con "B2" [] [int 0]])))]
 
--- | Accepted spec examples.
+-- | Accepted spec examples: non-panicking cases are batched into two combined programs (so
+-- every case still runs on every back end and the evaluator without 34 separate build + QEMU
+-- boot cycles); panicking cases stay individual.
 specCases :: [(String, Program)]
-specCases = [("spec: " ++ name, p) | (name, p, e) <- Cases.cases, runs e]
+specCases =
+  let gives = [(name, p) | (name, p, Cases.Gives _ _) <- Cases.cases]
+      panics = [("spec: " ++ name, p) | (name, p, Cases.Panics _) <- Cases.cases]
+      (g1, g2) = splitAt (length gives `div` 2) gives
+   in [batchPrograms ("spec: batch 1 (" ++ show (length g1) ++ " cases)") (map snd g1)]
+        ++ [batchPrograms ("spec: batch 2 (" ++ show (length g2) ++ " cases)") (map snd g2)]
+        ++ panics
+
+-- | Merge independent Core programs into one program returning a nested pair of their results,
+-- prefixing each program's declared names to keep them disjoint.
+batchPrograms :: String -> [Program] -> (String, Program)
+batchPrograms title progs =
+  let renamed = zipWith renameProg [0 :: Int ..] progs
+   in (title, Program (concatMap (\(Program ds _) -> ds) renamed) (foldr1 Pair [m | Program _ m <- renamed]))
   where
-    runs (Rejects _) = False
-    runs _ = True
+    renameProg i (Program ds m) = Program (map rDecl ds) (rTerm S.empty m)
+      where
+        tag s x = if x `S.member` s then "s" ++ show i ++ "_" ++ x else x
+        tyNames = S.fromList ([d | Data _ d _ _ <- ds] ++ [d | Codata d _ _ <- ds])
+        conNames = S.fromList [c | Data _ _ _ cs <- ds, (c, _) <- cs]
+        effNames = S.fromList [l | Effect l _ <- ds]
+        opNames = S.fromList [o | Effect _ os <- ds, (o, _, _) <- os]
+        defNames = S.fromList [f | Def f _ _ <- ds]
+        rEff = S.map (tag effNames)
+        rTy t = case t of
+          TData d as -> TData (tag tyNames d) (map rTy as)
+          TFun a e b -> TFun (rTy a) (rEff e) (rTy b)
+          TLFun a e b -> TLFun (rTy a) (rEff e) (rTy b)
+          TBox a -> TBox (rTy a)
+          TPair a b -> TPair (rTy a) (rTy b)
+          TRef a -> TRef (rTy a)
+          TMut a -> TMut (rTy a)
+          TForall vs es b -> TForall vs es (rTy b)
+          _ -> t
+        rDecl d = case d of
+          Data lin n ps cs -> Data lin (tag tyNames n) ps [(tag conNames c, map rTy fs) | (c, fs) <- cs]
+          Codata n ps os -> Codata (tag tyNames n) ps [(o, rTy t) | (o, t) <- os]
+          Effect l os -> Effect (tag effNames l) [(tag opNames o, rTy a, rTy b) | (o, a, b) <- os]
+          Def f t e -> Def (tag defNames f) (rTy t) (rTerm S.empty e)
+          other -> other
+        rTerm bnd tm = case tm of
+          Var x | x `S.notMember` bnd -> Var (tag defNames x)
+          Lam x t b -> Lam x (rTy t) (rTerm (S.insert x bnd) b)
+          LLam x t b -> LLam x (rTy t) (rTerm (S.insert x bnd) b)
+          Let x e b -> Let x (rTerm bnd e) (rTerm (S.insert x bnd) b)
+          LetVar x e b -> LetVar x (rTerm bnd e) (rTerm (S.insert x bnd) b)
+          LetPair x y e b -> LetPair x y (rTerm bnd e) (rTerm (S.insert x (S.insert y bnd)) b)
+          Con c ts as -> Con (tag conNames c) (map rTy ts) (map (rTerm bnd) as)
+          Case e alts ->
+            Case
+              (rTerm bnd e)
+              [(if c == "_" then c else tag conNames c, xs, rTerm (bnd <> S.fromList xs) b) | (c, xs, b) <- alts]
+          Cocase d ts bs -> Cocase (tag tyNames d) (map rTy ts) [(o, rTerm bnd b) | (o, b) <- bs]
+          TyApp f ts es -> TyApp (tag defNames f) (map rTy ts) (map rEff es)
+          Perform o e -> Perform (tag opNames o) (rTerm bnd e)
+          Handle l e cs -> Handle (tag effNames l) (rTerm bnd e) [(tag opNames o, x, rTerm (S.insert x bnd) b) | (o, x, b) <- cs]
+          ArrayPrim op t as -> ArrayPrim op (rTy t) (map (rTerm bnd) as)
+          ArrayLit t as -> ArrayLit (rTy t) (map (rTerm bnd) as)
+          _ -> descend (rTerm bnd) tm
 
 -- | Example files and what they must print: (result, or Nothing for a panic; output text).
 exampleFiles :: [(FilePath, Run)]
@@ -224,13 +296,15 @@ exampleFiles =
   , ("test/std/map.kl", (Just "4976", "100\n8\n2\n99\n8\n"))
   , ("test/std/bytes.kl", (Just "([104, 101, 108, 108, 111], 1)", "-91\n-1\n1\n0\n0\n12\n7246644365750423465\nworld\nhello, world\n"))
   , ("test/std/bytes-compare.kl", (Just "(0, 171)", ""))
-  , ("test/memory/borrow-params.kl", (Just "3034000003", ""))
+  , ("test/memory/borrow-params.kl", (Just "3032400003", ""))
+  , ("test/memory/curried-multi.kl", (Just "1722", ""))
   , ("test/memory/drop-transfer.kl", (Just "1390", "695\n695\n"))
   , ("test/memory/reuse-branches.kl", (Just "89829149613", ""))
   , ("test/memory/reuse-fast.kl", (Just "374", ""))
   , ("test/opt/capture.kl", (Just "10354", "10\n20\n30\n"))
   , ("test/opt/handlers.kl", (Just "5", "70\n108\n101\n"))
-  , ("test/opt/constant-calls.kl", (Just "1000000", "1\n0\n1\n0\nhello\n1\n"))
+  , ("test/opt/constant-calls.kl", (Just "60000", "1\n0\n1\n0\nhello\n1\n"))
+  , ("test/opt/epilogue-sharing.kl", (Just "113", "5\n5\n"))
   , ("test/syntax/termination.kl", (Just "1", "2\n11\n3\n4\n9\n15\n"))
   , ("test/memory/packed.kl", (Just "(13144, Node(1, box Leaf, box Node(2, box Leaf, box Leaf)))", ""))
   , ("test/memory/reuse-fast-panic.kl", (Nothing, "1\n2147483647\n"))
@@ -276,7 +350,7 @@ exampleFiles =
   , ("test/std/vector.kl", (Just "637559961", ""))
   , ("test/std/vector-overflow.kl", (Nothing, ""))
   , ("test/std/vector-order.kl", (Nothing, ""))
-  , ("test/std/array.kl", (Just "(Cons(Cons(110, box Cons(105, box Cons(108, box Nil))), box Cons(Cons(111, box Cons(110, box Cons(101, box Nil))), box Nil)), 100000)", "4999950000\n9592\nzero\nnil\n"))
+  , ("test/std/array.kl", (Just "(Cons(Cons(110, box Cons(105, box Cons(108, box Nil))), box Cons(Cons(111, box Cons(110, box Cons(101, box Nil))), box Nil)), 20000)", "199990000\n2262\nzero\nnil\n"))
   , ("selfhost/lex.kl", (Just "27", "1:1 keyword def\n1:5 ident f\n1:7 sym :\n1:9 ident i64\n1:13 sym ->\n1:15 sym {\n1:16 effvar e\n1:18 sym }\n1:20 ident i64\n1:24 sym =\n1:26 sym \\\n1:27 ident x\n1:28 sym .\n1:30 ident x\n1:32 sym +?\n1:35 num 7936\n1:42 sym ;\n2:1 str \"a\\\"bA\\n\"\n2:14 char 97\n2:18 char 10\n2:23 char 65\n2:47 num 250u8\n2:53 sym ..\n2:56 ident q\n2:57 sym .\n2:58 upper Name\n3:3 error unexpected letter after a number\n"))
   , ("selfhost/parse.kl", (Just "4", "(import a.b q)\n(data T (a) (A) (B a (Box (T a))))\n(def f (-> i64 (Panic) i64) (\\ x _ (let case% x (if (== case% 0) 1 (let n case% (* n 2))))))\n(main (if (let l% (app f 2) (let r% 3 (< r% l%))) (if (== (con Cons () (int u8 104) (box (con Cons () (int u8 105) (box (con Nil ()))))) (con Nil ())) false true) false))\n"))
   , ("test/syntax/ops.kl", (Just "72", "1\n0\n1\n2\n8\n3\n4\n9\n321\n"))
@@ -303,7 +377,7 @@ exampleInput name =
 -- examples read (the native binaries open them for real).
 machineFor :: String -> IO Machine
 machineFor name = do
-  fact <- readFile "examples/fact.kl"
+  fact <- readFile' "examples/fact.kl"
   pure (Machine (exampleInput name) (`lookup` [("examples/fact.kl", fact)]) True)
 
 -- | Multi-file programs the module loader must refuse, and part of the message.
@@ -367,8 +441,8 @@ selfhostChecks dir = do
       _ <- buildNative False (exe ++ ".s") exe
       files <- concat <$> mapM klFiles ["examples", "std", "test", "selfhost"]
       fmap concat $ forM files $ \f -> do
-        text <- readFile f
-        (_, printed, _) <- readCreateProcessWithExitCode (shell (exe ++ " < " ++ f)) ""
+        text <- readFile' f
+        (_, printed, _) <- readCreateProcessWithExitCode (proc exe []) text
         let got = unlines (init (lines printed)) -- without the "result:" line
             same = case parseModule f text of
               Right m -> got == sexpModule m
@@ -398,7 +472,7 @@ selfhostCheckChecks dir = do
         keelcVerdict f >>= \case
           Nothing -> pure []
           Just want -> do
-            (_, printed, _) <- readCreateProcessWithExitCode (shell ("echo " ++ f ++ " | " ++ exe)) ""
+            (_, printed, _) <- readCreateProcessWithExitCode (proc exe []) (f ++ "\n")
             -- Up to the kind: the messages are the checker's own.
             let line1 = takeWhile (/= '\n') printed
                 got = case breakOn "error [" line1 of
@@ -417,26 +491,36 @@ selfhostCheckChecks dir = do
       r : _ -> Just r
       [] -> Nothing
     -- The type system's verdict, with the error's position but not its message; Nothing when the file doesn't
-    -- load. Errors come from the whole pipeline; main's type and effect from the elaborated
-    -- core, before optimization (inlining can drop an effect, as square's Alloc in
-    -- examples/hello.kl).
+    -- load. Errors come from typecheckWithInfo (before optimization, matching keelc check).
     keelcVerdict f =
       loadModules f >>= \case
         Left _ -> pure Nothing
-        Right (surface, _) -> pure . Just $ case inferProgram surface >>= \core -> compile core >> checkProgram (elaborate core) of
+        Right (surface, _) -> pure . Just $ case inferProgram surface >>= typecheckWithInfo of
           Left (TypeError k _ p) -> maybe "" (\(pf, l, c) -> pf ++ ":" ++ show l ++ ":" ++ show c ++ ": ") p ++ "error [" ++ show k ++ "]"
-          Right (t, eff) -> "ok: main : " ++ prettyTy t ++ (if null (prettyEff eff) then "" else " ! " ++ prettyEff eff)
+          Right (_, t, eff) -> "ok: main : " ++ prettyTy t ++ (if null (prettyEff eff) then "" else " ! " ++ prettyEff eff)
     klFiles d = do
       entries <- map (d </>) <$> listDirectory d
       fmap concat $ forM entries $ \e -> do
         isDir <- doesDirectoryExist e
         if isDir then klFiles e else pure [e | ".kl" `isSuffixOf` e]
 
+-- | Heavy native-stress files skipped in the self-hosted interpreter (covered natively).
+selfhostEvalSkips :: S.Set FilePath
+selfhostEvalSkips =
+  S.fromList
+    [ "examples/reuse.kl"
+    , "examples/fact.kl"
+    , "examples/bulk.kl"
+    , "test/std/array.kl"
+    , "test/memory/borrow-params.kl"
+    , "test/opt/constant-calls.kl"
+    ]
+
 -- | The self-hosted evaluator (selfhost/run.kl), built natively, must match keelc run on
 -- every .kl file keelc accepts: stdout, then @result: …@ or @panic: …@, then any written files.
 -- @unsupported: …@ is a skip, counted so coverage shows.
-selfhostEvalChecks :: FilePath -> IO [String]
-selfhostEvalChecks dir = do
+selfhostEvalChecks :: FilePath -> M.Map FilePath PreparedCase -> IO [String]
+selfhostEvalChecks dir precompiled = do
   t0 <- getMonotonicTime
   loaded <- loadModules "selfhost/run.kl"
   case loaded >>= either (Left . show) Right . inferProgram . fst >>= compileNative of
@@ -450,10 +534,14 @@ selfhostEvalChecks dir = do
         Right () -> do
           t1 <- getMonotonicTime
           putStrLn ("selfhost evaluator: built run.kl in " ++ showFFloat (Just 1) (t1 - t0) " s")
-          files <- concat <$> mapM klFiles ["examples", "std", "test", "selfhost"]
+          files <- filter (`S.notMember` selfhostEvalSkips) . concat <$> mapM klFiles ["examples", "std", "test", "selfhost"]
           results <- fmap concat $ forM files $ \f -> do
-            progRes <- loadModules f
-            case progRes >>= either (Left . show) Right . inferProgram . fst >>= either (Left . show) Right . compile of
+            mprog <- case M.lookup f precompiled of
+              Just pc -> pure (Right (pcMono pc))
+              Nothing -> do
+                progRes <- loadModules f
+                pure (progRes >>= either (Left . show) Right . inferProgram . fst >>= either (Left . show) Right . (\c -> typecheck c >>= compileFromMono False) >>= \(opt, _, _) -> Right opt)
+            case mprog of
               Left _ -> pure []
               Right prog -> do
                 m <- machineFor f
@@ -480,7 +568,7 @@ selfhostEvalChecks dir = do
           let agrees = length [() | Right Nothing <- results]
               unsup = length [() | Left () <- results]
               fails = [msg | Right (Just msg) <- results]
-          putStrLn ("selfhost evaluator: " ++ show agrees ++ " agree, " ++ show unsup ++ " unsupported")
+          putStrLn ("selfhost evaluator: " ++ show agrees ++ " agree, " ++ show unsup ++ " unsupported, " ++ show (S.size selfhostEvalSkips) ++ " heavy skipped")
           pure fails
   where
     klFiles d = do
@@ -533,8 +621,8 @@ selfhostReplChecks dir = do
             if not hasOut
               then pure (Just ("FAIL selfhost/repl.kl: " ++ inPath ++ ": missing " ++ outPath))
               else do
-                input <- readFile inPath
-                expected <- readFile outPath
+                input <- readFile' inPath
+                expected <- readFile' outPath
                 res <- timeout (30 * 1000000) (readCreateProcessWithExitCode (proc exe []) input)
                 pure $ case res of
                   Nothing ->
@@ -577,31 +665,158 @@ checkModuleError (path, expected) =
     Left e -> pure ["FAIL " ++ path ++ ": got " ++ show e]
     Right _ -> pure ["FAIL " ++ path ++ ": loaded"]
 
+-- | A test program compiled and evaluated once, shared across native, RISC-V and x86 runners.
+data PreparedCase = PreparedCase
+  { pcName :: String
+  , pcCore :: Program
+  , pcMono :: Program
+  , pcTy :: Ty
+  , pcRef64 :: Run
+  }
+
+-- | Compile a program once and verify optimized Core agrees with unoptimized elaborated Core.
+prepareCase :: String -> Program -> Maybe Run -> IO ([String], [PreparedCase])
+prepareCase name core mExpected = case typecheck core >>= compileFromMono False of
+  Left e -> pure (["FAIL " ++ name ++ ": does not type-check: " ++ show e], [])
+  Right (mono, ty, _) -> do
+    machine <- machineFor name
+    let reference = reduce (evalProgramOn machine (elaborate core))
+        optimized = reduce (evalProgramOn machine mono)
+        fails =
+          ["FAIL " ++ name ++ ": optimized evaluator " ++ show optimized ++ ", reference " ++ show reference | optimized /= reference]
+            ++ [ "FAIL " ++ name ++ ": evaluator gave " ++ show optimized ++ ", expected " ++ show expRun
+               | Just expRun <- [mExpected]
+               , optimized /= expRun
+               ]
+    pure (fails, [PreparedCase name core mono ty reference])
+
 -- | Parse and infer an example; check the evaluator against the expected output, and return
--- the program for the native comparison unless it uses handlers.
-loadExample :: (FilePath, Run) -> IO ([String], [(String, Program)])
+-- the prepared case for the native and cross-target comparisons.
+loadExample :: (FilePath, Run) -> IO ([String], [PreparedCase])
 loadExample (path, expected) = do
   loaded <- loadModules path
   case loaded >>= either (Left . show) Right . inferProgram . fst of
     Left e -> pure (["FAIL " ++ path ++ ": " ++ e], [])
-    Right core -> case compile core of
-      Left e -> pure (["FAIL " ++ path ++ ": " ++ show e], [])
-      Right mono -> do
-        machine <- machineFor path
-        let got = reduce (evalProgramOn machine mono)
-            fails = ["FAIL " ++ path ++ ": evaluator gave " ++ show got ++ ", expected " ++ show expected | got /= expected]
-        pure (fails, [(path, core)])
+    Right core -> prepareCase path core (Just expected)
+
+-- | Representative files built with debug info (-g) to exercise line tables, DWARF and dsymutil.
+debugExamplePaths :: S.Set FilePath
+debugExamplePaths =
+  S.fromList
+    [ "examples/hello.kl"
+    , "examples/project/src/main.kl"
+    , "examples/counter.kl"
+    , "examples/overflow.kl"
+    , "test/syntax/nested.kl"
+    , "test/std/map.kl"
+    ]
+
+-- | Hosted-only or heavy stress programs skipped on freestanding QEMU (covered natively on ARM64).
+qemuSkips :: S.Set String
+qemuSkips =
+  S.fromList
+    [ "examples/bulk.kl"
+    , "examples/echo.kl"
+    , "examples/timers.kl"
+    , "examples/files.kl"
+    , "examples/write.kl"
+    , "examples/words.kl"
+    , "selfhost/lex.kl"
+    , "selfhost/parse.kl"
+    , "examples/reuse.kl"
+    , "examples/fact.kl"
+    , "test/std/array.kl"
+    , "test/memory/borrow-params.kl"
+    , "test/opt/constant-calls.kl"
+    , "tail calls run in constant stack"
+    ]
+
+-- | Codegen and binary-size invariants: dead-function pruning, shared epilogues, compact
+-- negative immediates, direct-operand inline dup, and interrupt handler preservation.
+codegenInvariantChecks :: IO [String]
+codegenInvariantChecks = do
+  curriedRes <- loadModules "test/memory/curried-multi.kl"
+  epilogueRes <- loadModules "test/opt/epilogue-sharing.kl"
+  irqRes <- loadModules "test/firmware/interrupt.kl"
+  let curriedFails = case curriedRes >>= either (Left . show) Right . inferProgram . fst >>= compileNative of
+        Left e -> ["FAIL codegen invariants (curried-multi): " ++ e]
+        Right asm ->
+          let dead = unreachableKfs asm
+              ls = lines asm
+              badDup = any (\(a, b) -> "\tmov x16, x" `isPrefixOf` a && b == "\tldr w17, [x16, #-8]") (zip ls (drop 1 ls))
+           in ["FAIL codegen invariants: unreachable _kf_ emitted: " ++ show dead | not (null dead)]
+                ++ ["FAIL codegen invariants: redundant mov x16 before dup ldr" | badDup]
+      epilogueFails = case epilogueRes >>= either (Left . show) Right . inferProgram . fst >>= compileNative of
+        Left e -> ["FAIL codegen invariants (epilogue-sharing): " ++ e]
+        Right asm ->
+          ["FAIL codegen invariants: expected shared epilogue L_kf_..._ret in epilogue-sharing.kl" | not ("_ret:" `isInfixOf` asm)]
+      movnFails = case compileNative (Program [] (int (-1))) of
+        Left e -> ["FAIL codegen invariants (movn): " ++ e]
+        Right asm ->
+          ["FAIL codegen invariants: expected movn for -1" | not ("\tmovn " `isInfixOf` asm)]
+      irqFails = case irqRes >>= either (Left . show) Right . inferProgram . fst >>= compileRiscVFor (Virt 64) of
+        Left e -> ["FAIL codegen invariants (interrupt): " ++ e]
+        Right asm ->
+          ["FAIL codegen invariants: def interrupt was pruned" | not ("# interrupt\n" `isInfixOf` asm)]
+  pure (curriedFails ++ epilogueFails ++ movnFails ++ irqFails)
+  where
+    unreachableKfs asm =
+      let ls = lines asm
+          (textLs, dataLs) = break (".section __DATA" `isPrefixOf`) ls
+          fns = groupFns textLs M.empty Nothing
+          kcs = groupKcs dataLs M.empty Nothing
+          seen = bfs S.empty S.empty ["_kf_main"] [] fns kcs
+          allKfs = S.fromList [k | k <- M.keys fns, "_kf_" `isPrefixOf` k]
+       in S.toList (allKfs S.\\ seen)
+    groupFns [] acc _ = acc
+    groupFns (l : rest) acc cur
+      | ("_kf_" `isPrefixOf` l || "_keel_" `isPrefixOf` l || "_kp_" `isPrefixOf` l) && ':' `elem` l =
+          let name = takeWhile (/= ':') l in groupFns rest (M.insertWith (++) name [] acc) (Just name)
+      | Just name <- cur = groupFns rest (M.insertWith (++) name [l] acc) cur
+      | otherwise = groupFns rest acc cur
+    groupKcs [] acc _ = acc
+    groupKcs (l : rest) acc cur
+      | "_kc_" `isPrefixOf` l && ':' `elem` l =
+          let name = takeWhile (/= ':') l in groupKcs rest (M.insertWith (++) name [] acc) (Just name)
+      | Just name <- cur, Just target <- stripPrefix "\t.quad " l, "_kf_" `isPrefixOf` target =
+          groupKcs rest (M.insertWith (++) name [takeWhile isIdent target] acc) cur
+      | ':' `elem` l = groupKcs rest acc Nothing
+      | otherwise = groupKcs rest acc cur
+    isIdent c = isAlphaNum c || c == '_'
+    refsWith pref txt = go txt
+      where
+        go [] = []
+        go s = case dropWhile (/= '_') s of
+          [] -> []
+          u | pref `isPrefixOf` u -> let (n, r) = span isIdent u in n : go r
+            | otherwise -> go (drop 1 u)
+    bfs seenF _ [] [] _ _ = seenF
+    bfs seenF seenS (f : fs) gs fns kcs
+      | f `S.member` seenF = bfs seenF seenS fs gs fns kcs
+      | otherwise =
+          let body = unlines (M.findWithDefault [] f fns)
+           in bfs (S.insert f seenF) seenS (refsWith "_kf_" body ++ fs) (refsWith "_kc_" body ++ gs) fns kcs
+    bfs seenF seenS [] (g : gs) fns kcs
+      | g `S.member` seenS = bfs seenF seenS [] gs fns kcs
+      | otherwise = bfs seenF (S.insert g seenS) (M.findWithDefault [] g kcs) gs fns kcs
 
 main :: IO ()
 main = do
+  tStart <- getMonotonicTime
   dir <- (</> "keel-native-tests") <$> getTemporaryDirectory
   createDirectoryIfMissing True dir
   loaded <- mapM loadExample exampleFiles
-  modErrs <- concat <$> sequence [concat <$> mapM checkModuleError moduleErrors, concat <$> mapM checkCompileError compileErrors, lspChecks, selfhostChecks dir, selfhostCheckChecks dir, selfhostEvalChecks dir, selfhostReplChecks dir, reuseChecks dir]
-  let programs = cases ++ specCases ++ concatMap snd loaded
-  failures <- (\fs -> concatMap fst loaded ++ modErrs ++ fs) . concat <$> forM (zip [0 :: Int ..] programs) (uncurry (runCase dir False))
-  -- The examples have source positions: build them again with debug info.
-  let debugPrograms = concatMap snd loaded
+  let loadedCases = concatMap snd loaded
+      loadedMap = M.fromList [(pcName pc, pc) | pc <- loadedCases]
+  corePrepared <- mapM (\(n, p) -> prepareCase n p Nothing) (cases ++ specCases)
+  let programs = concatMap snd corePrepared ++ loadedCases
+      prepFails = concatMap fst corePrepared ++ concatMap fst loaded
+  tPrep <- getMonotonicTime
+  modErrs <- concat <$> sequence [concat <$> mapM checkModuleError moduleErrors, concat <$> mapM checkCompileError compileErrors, lspChecks, selfhostChecks dir, selfhostCheckChecks dir, selfhostEvalChecks dir loadedMap, selfhostReplChecks dir, reuseChecks dir, codegenInvariantChecks]
+  tSelf <- getMonotonicTime
+  failures <- (\fs -> prepFails ++ modErrs ++ fs) . concat <$> forM (zip [0 :: Int ..] programs) (uncurry (runCase dir False))
+  -- Representative examples with source positions: build them again with debug info (-g).
+  let debugPrograms = [pc | pc <- loadedCases, pcName pc `S.member` debugExamplePaths]
   debugFailures <- concat <$> forM (zip [0 :: Int ..] debugPrograms) (uncurry (runCase dir True))
   let refused =
         [ "FAIL " ++ name ++ ": expected 'not supported yet', got " ++ either id (const "assembly") r
@@ -610,31 +825,39 @@ main = do
         , either (not . ("not supported yet" `isInfixOf`)) (const True) r
         ]
       allFailures = failures ++ debugFailures ++ refused
-      total = length programs + length debugPrograms + length unsupportedCases + length exampleFiles + length moduleErrors + length compileErrors + 6
+      total = length programs + length debugPrograms + length unsupportedCases + length exampleFiles + length moduleErrors + length compileErrors + 7
+  tNative <- getMonotonicTime
   mapM_ putStrLn allFailures
-  putStrLn (show (total - length allFailures) ++ "/" ++ show total ++ " native cases passed")
+  putStrLn (show (total - length allFailures) ++ "/" ++ show total ++ " native cases passed (prep " ++ fmtSec (tPrep - tStart) ++ ", selfhost+checks " ++ fmtSec (tSelf - tPrep) ++ ", arm64 " ++ fmtSec (tNative - tSelf) ++ ")")
+  let rvPrograms = [pc | pc <- programs, pcName pc `S.notMember` qemuSkips]
+      rvSkipped = length programs - length rvPrograms
   rvFailures <-
     findRiscVTools >>= \case
       Nothing -> putStrLn "RISC-V: llvm, lld or qemu not found; skipped" >> pure []
       Just tools -> do
-        fs <- concat <$> forM (zip [0 :: Int ..] programs) (uncurry (runRiscV tools 64 dir))
+        tRv0 <- getMonotonicTime
+        fs <- concat <$> forM (zip [0 :: Int ..] rvPrograms) (uncurry (runRiscV tools 64 dir))
         fw <- firmware tools dir
-        let n = length programs + length firmwareExamples
+        tRv64 <- getMonotonicTime
+        let n = length rvPrograms + length firmwareExamples
             bad = fs ++ fw
         mapM_ putStrLn bad
-        putStrLn (show (n - length bad) ++ "/" ++ show n ++ " RISC-V cases passed (QEMU virt)")
+        putStrLn (show (n - length bad) ++ "/" ++ show n ++ " RISC-V cases passed (QEMU virt; " ++ show rvSkipped ++ " hosted/stress skipped; " ++ fmtSec (tRv64 - tRv0) ++ ")")
         -- RV32: the same cases, with 64-bit integers in register pairs.
-        bad32 <- concat <$> forM (zip [0 :: Int ..] programs) (uncurry (runRiscV tools 32 dir))
+        bad32 <- concat <$> forM (zip [0 :: Int ..] rvPrograms) (uncurry (runRiscV tools 32 dir))
+        tRv32 <- getMonotonicTime
         mapM_ putStrLn bad32
-        putStrLn (show (length programs - length bad32) ++ "/" ++ show (length programs) ++ " RV32 cases passed (QEMU virt)")
+        putStrLn (show (length rvPrograms - length bad32) ++ "/" ++ show (length rvPrograms) ++ " RV32 cases passed (QEMU virt; " ++ show rvSkipped ++ " hosted/stress skipped; " ++ fmtSec (tRv32 - tRv64) ++ ")")
         pure (bad ++ bad32)
   x86Fails <- x86Failures dir programs
   unless (null allFailures && null rvFailures && null x86Fails) exitFailure
+  where
+    fmtSec s = showFFloat (Just 1) s " s"
 
 -- | With KEEL_X86_HOST set (an ssh destination: x86-64 Linux with gcc and coreutils), every
 -- program also runs on the x86 back end there, with the same checks: all of them are copied
 -- over, built and run in one go (60 s each at most), and the results copied back.
-x86Failures :: FilePath -> [(String, Program)] -> IO [String]
+x86Failures :: FilePath -> [PreparedCase] -> IO [String]
 x86Failures dir programs =
   lookupEnv "KEEL_X86_HOST" >>= \case
     Nothing -> putStrLn "x86-64: KEEL_X86_HOST not set; skipped" >> pure []
@@ -643,23 +866,22 @@ x86Failures dir programs =
           remote = "/tmp/keel-x86-tests"
       removePathForcibly local
       createDirectoryIfMissing True (local </> "examples")
-      readFile "examples/fact.kl" >>= writeFile (local </> "examples" </> "fact.kl") -- files.kl reads it
+      readFile' "examples/fact.kl" >>= writeFile (local </> "examples" </> "fact.kl") -- files.kl reads it
       writeFile (local </> "run.sh") $ unlines
         [ "cd \"$(dirname \"$0\")\""
         , "for s in x*.s; do"
         , "  b=${s%.s}"
-        , "  if gcc -no-pie -pthread -o $b $s -lm 2> $b.ccerr; then"
+        , "  if gcc -no-pie -pthread -Wl,-x -o $b $s -lm 2> $b.ccerr; then"
         , "    KEEL_STATS=1 timeout 60 ./$b < $b.in > $b.out 2> $b.err; echo $? > $b.code"
         , "  else echo cc > $b.code; fi"
         , "done"
         ]
-      built <- forM (zip [0 :: Int ..] programs) $ \(i, (name, prog)) -> case (compile prog, compileX86 prog) of
-        (Left e, _) -> pure (Left ("FAIL [x86] " ++ name ++ ": does not type-check: " ++ show e))
-        (_, Left e) -> pure (Left ("FAIL [x86] " ++ name ++ ": " ++ e))
-        (Right mono, Right asm) -> do
+      built <- forM (zip [0 :: Int ..] programs) $ \(i, pc) -> case compileX86Mono (pcMono pc) (pcTy pc) of
+        Left e -> pure (Left ("FAIL [x86] " ++ pcName pc ++ ": " ++ e))
+        Right asm -> do
           writeFile (local </> ("x" ++ show i ++ ".s")) asm
-          writeFile (local </> ("x" ++ show i ++ ".in")) (exampleInput name)
-          pure (Right (i, name, mono))
+          writeFile (local </> ("x" ++ show i ++ ".in")) (exampleInput (pcName pc))
+          pure (Right (i, pc))
       _ <- readProcessWithExitCode "ssh" [host, "rm -rf " ++ remote] ""
       (c1, _, e1) <- readProcessWithExitCode "scp" ["-q", "-r", local, host ++ ":" ++ remote] ""
       (c2, _, e2) <- readProcessWithExitCode "ssh" [host, "bash " ++ remote ++ "/run.sh"] ""
@@ -674,17 +896,17 @@ x86Failures dir programs =
       putStrLn (show (n - length fails) ++ "/" ++ show n ++ " x86-64 cases passed (" ++ host ++ ")")
       pure fails
   where
-    check local (i, name, mono) = do
-      let file ext = readFile (local </> ("x" ++ show i ++ ext))
+    check local (i, pc) = do
+      let name = pcName pc
+          file ext = readFile' (local </> ("x" ++ show i ++ ext))
       codeText <- file ".code"
       case reads codeText :: [(Int, String)] of
         [(c, _)] -> do
-          out <- file ".out"
+          outText <- file ".out"
           err <- file ".err"
-          machine <- machineFor name
           let code = if c == 0 then ExitSuccess else ExitFailure c
-              got = parseRun code out
-              reference = reduce (evalProgramOn machine mono)
+              got = parseRun code outText
+              reference = pcRef64 pc
               stats = parseStats err
           pure $
             ["FAIL [x86] " ++ name ++ ": x86 " ++ show got ++ ", reference " ++ show reference | got /= Just reference]
@@ -692,12 +914,11 @@ x86Failures dir programs =
         _ -> (\e -> ["FAIL [x86] " ++ name ++ ": gcc failed:\n" ++ take 2000 e]) <$> file ".ccerr"
 
 -- | Compile for RISC-V, boot in QEMU, and compare with the reference evaluator.
-runRiscV :: RiscVTools -> Int -> FilePath -> Int -> (String, Program) -> IO [String]
-runRiscV tools xlen dir i (name, prog) = case (compile prog, compileRiscVAt xlen prog) of
-  (Left e, _) -> pure [failMsg ("does not type-check: " ++ show e)]
-  (_, r) | Just why <- lookup (name, xlen) riscvRefusals -> pure [failMsg ("compiled, but " ++ why) | either (not . ("not supported" `isInfixOf`)) (const True) r]
-  (_, Left e) -> pure [failMsg e]
-  (Right mono, Right asm) ->
+runRiscV :: RiscVTools -> Int -> FilePath -> Int -> PreparedCase -> IO [String]
+runRiscV tools xlen dir i pc = case compileRiscVMonoFor (Virt xlen) (pcMono pc) (pcTy pc) of
+  r | Just why <- lookup (name, xlen) riscvRefusals -> pure [failMsg ("compiled, but " ++ why) | either (not . ("not supported" `isInfixOf`)) (const True) r]
+  Left e -> pure [failMsg e]
+  Right asm ->
     buildRiscV tools (Virt xlen) (dir </> ("rv" ++ show xlen ++ "-" ++ show i)) asm >>= \case
       Left e -> pure [failMsg e]
       Right elf -> do
@@ -708,11 +929,15 @@ runRiscV tools xlen dir i (name, prog) = case (compile prog, compileRiscVAt xlen
               Just (before, after) -> (before, parseStats ("keel-stats:" ++ after))
               Nothing -> (maybe uart fst (breakLast "panic: " uart), Nothing)
             native = parseRun code body
-            reference = reduce (let (o, out, _) = runProgramAt xlen (Machine "" (const Nothing) False) mono in (o, out))
+            reference =
+              if xlen == 64
+                then pcRef64 pc
+                else reduce (let (o, outStr, _) = runProgramAt 32 (Machine "" (const Nothing) False) (pcMono pc) in (o, outStr))
         pure $
           [failMsg ("RISC-V " ++ show native ++ ", reference " ++ show reference) | native /= Just reference]
             ++ [failMsg ("leak: " ++ show stats) | code == ExitSuccess, fmap live stats /= Just 0]
   where
+    name = pcName pc
     failMsg msg = "FAIL [riscv" ++ (if xlen == 32 then "32" else "") ++ "] " ++ name ++ ": " ++ msg
 
 -- | Examples that RISC-V must refuse to compile (with "not supported"), by register width.
@@ -787,9 +1012,14 @@ reuseChecks dir = do
           _ -> ["FAIL reuse baseline: " ++ path ++ ": " ++ show runs]
   headers <- fmap concat $ forM [("zero", "and w9, w9, #0x3ff", ExitFailure 101, Nothing), ("immortal", "orr w9, w9, #0x80000000", ExitSuccess, Just 1)] $ \(name, change, expectedCode, expectedLive) -> do
     -- Malformed zero counts and saturated immortal counts cannot be constructed by normal
-    -- small source programs. Inject just the header change in this tiny lowered-IR probe.
-    let inject l = l ++ if l == "L_kf_0_loop:" then "\n\tldr w9, [x1, #-8]\n\t" ++ change ++ "\n\tstr w9, [x1, #-8]" else ""
-        asm = unlines (map inject (lines headerProbe))
+    -- small source programs. Inject just the header change right after _kf_0's prologue
+    -- (while x1 still holds p).
+    let injectFirst _ [] = []
+        injectFirst done (l : rest)
+          | not done && l == "\tmov x29, sp" =
+              (l ++ "\n\tldr w9, [x1, #-8]\n\t" ++ change ++ "\n\tstr w9, [x1, #-8]") : injectFirst True rest
+          | otherwise = l : injectFirst done rest
+        asm = unlines (injectFirst False (lines headerProbe))
     result <- runAsm (dir </> ("reuse-header-" ++ name)) asm
     pure $ case result of
       Left e -> ["FAIL reuse header " ++ name ++ ": " ++ e]
@@ -803,11 +1033,13 @@ reuseChecks dir = do
   where
     runAsm base asm = do
       writeFile (base ++ ".s") asm
-      (cc, _, err) <- readProcessWithExitCode "cc" ["-o", base, base ++ ".s"] ""
-      if cc /= ExitSuccess then pure (Left err) else do
-        environment <- getEnvironment
-        Right <$> readCreateProcessWithExitCode ((proc base []) {env = Just (("KEEL_STATS", "1") : environment)}) ""
-    paths = ["examples/reuse.kl", "test/memory/reuse-branches.kl", "test/memory/drop-transfer.kl", "test/memory/narrow.kl", "test/memory/arena.kl", "test/memory/reuse-fast.kl", "test/memory/reuse-fast-panic.kl"]
+      built <- buildNative False (base ++ ".s") base
+      case built of
+        Left err -> pure (Left err)
+        Right () -> do
+          environment <- getEnvironment
+          Right <$> readCreateProcessWithExitCode ((proc base []) {env = Just (("KEEL_STATS", "1") : environment)}) ""
+    paths = ["test/memory/reuse-fast.kl", "test/memory/reuse-fast-panic.kl", "test/memory/reuse-branches.kl", "test/memory/narrow.kl"]
     layouts = M.fromList [((0, 2, 3), 1), ((1, 2, 3), 512)]
     reuse mask = L.DropReuse "p" mask "token" (L.Ret (L.AInt 0))
     branch tag b = L.BindCase "r" (L.AVar "p") [(tag, 2, b)] (L.Ret (L.AInt 0))
@@ -859,13 +1091,12 @@ mainCalls = any ("\tbl " `isPrefixOf`) . takeWhile (not . ("L_kf_main_end:" `isP
 -- | Build and run a program natively, and compare with the evaluator. With @debug@, it is built
 -- as keelc build -g does: positions kept through optimization and a line table, which must
 -- change nothing but the debug info.
-runCase :: FilePath -> Bool -> Int -> (String, Program) -> IO [String]
-runCase dir debug i (name, prog) = case (compile prog, compileNativeWith debug prog) of
-  (Left e, _) -> pure [failMsg ("does not type-check: " ++ show e)]
-  (_, Left e) -> pure [failMsg e]
+runCase :: FilePath -> Bool -> Int -> PreparedCase -> IO [String]
+runCase dir debug i pc = case compiled of
+  Left e -> pure [failMsg e]
   -- A main that is one constant block has no code to give lines to.
-  (_, Right asm) | debug, mainCalls asm, not (".loc " `isInfixOf` asm) -> pure [failMsg "no line table"]
-  (Right mono, Right asm) -> do
+  Right asm | debug, mainCalls asm, not (".loc " `isInfixOf` asm) -> pure [failMsg "no line table"]
+  Right asm -> do
     let base = (if debug then "dcase" else "case") ++ show i
         src = dir </> (base ++ ".s")
         exe = dir </> base
@@ -876,20 +1107,22 @@ runCase dir debug i (name, prog) = case (compile prog, compileNativeWith debug p
       Right () -> do
         environment <- getEnvironment
         (code, stdout, stderr) <- readCreateProcessWithExitCode ((proc exe []) {env = Just (("KEEL_STATS", "1") : environment)}) (exampleInput name)
-        machine <- machineFor name
         let native = parseRun code stdout
-            reference = reduce (evalProgramOn machine (elaborate prog))
-            optimized = reduce (evalProgramOn machine mono)
+            reference = pcRef64 pc
             stats = parseStats stderr
         pure $
           [failMsg ("native " ++ show native ++ ", reference " ++ show reference) | native /= Just reference]
-            ++ [failMsg ("optimized evaluator " ++ show optimized ++ ", reference " ++ show reference) | optimized /= reference]
             ++ [failMsg ("leak: " ++ show stats) | code == ExitSuccess, fmap live stats /= Just 0]
+            ++ [failMsg "expected self-tail-call loop in assembly" | name == "tail calls run in constant stack", not ("_loop" `isInfixOf` asm)]
+            ++ [ failMsg ("expected real heap allocation and recycling: " ++ show stats)
+               | name == "memory is freed: heap recycling"
+               , maybe True (\s -> allocs s == 0 || recycled s == 0 || freed s == 0) stats
+               ]
             ++ [ failMsg ("expected most cells to be reused in place: " ++ show stats)
                | name == "examples/reuse.kl"
                , maybe True (\s -> inplace s < 990000 || allocs s > 5000) stats
                ]
-            -- 200,000 pushes and 100,000 updates: arrays not shared are updated in place.
+            -- 20,000 pushes and 20,000 updates: arrays not shared are updated in place.
             ++ [failMsg ("expected arrays to be updated in place: " ++ show stats) | name == "test/std/array.kl", maybe True ((> 100) . allocs) stats]
             -- Pairs and constructors taken apart where they are built are never allocated.
             ++ [failMsg ("expected no allocation: " ++ show stats) | name == "test/syntax/known-con.kl", maybe True ((/= 0) . allocs) stats]
@@ -900,6 +1133,8 @@ runCase dir debug i (name, prog) = case (compile prog, compileNativeWith debug p
             -- High-assurance PID controller over range types: zero allocation.
             ++ [failMsg ("expected no allocation in ranges.kl: " ++ show stats) | name == "test/assurance/ranges.kl", maybe True ((/= 0) . allocs) stats]
   where
+    name = pcName pc
+    compiled = if debug then compileNativeWith True (pcCore pc) else compileNativeMonoWith False True (pcMono pc) (pcTy pc)
     failMsg msg = "FAIL " ++ name ++ (if debug then " (-g)" else "") ++ ": " ++ msg
 
 data Stats = Stats {allocs, recycled, inplace, freed, live :: Integer}

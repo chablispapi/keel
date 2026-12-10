@@ -46,20 +46,21 @@ buildNative :: Bool -> FilePath -> FilePath -> IO (Either String ())
 buildNative debug s out = do
   clang <- llvmClang
   let g = ["-g" | debug]
+      linkFlags = if debug then [] else ["-Wl,-x", "-Wl,-dead_strip"]
   (code, _, err) <- case clang of
     Just c -> do
       let o = out <.> "o"
       r@(c1, _, _) <- readProcessWithExitCode c (g ++ ["-c", "-o", o, s]) ""
       linked <- case c1 of
         ExitSuccess -> do
-          l@(c2, _, _) <- readProcessWithExitCode "cc" ["-o", out, o] ""
+          l@(c2, _, _) <- readProcessWithExitCode "cc" (linkFlags ++ ["-o", out, o]) ""
           -- cc makes OUT.dSYM only when it assembled the file itself; dsymutil reads the
           -- object's debug information, so before the object goes.
           if debug && c2 == ExitSuccess then readProcessWithExitCode "dsymutil" [out] "" else pure l
         _ -> pure r
       removeFile o `catch` \(_ :: IOException) -> pure ()
       pure linked
-    Nothing -> readProcessWithExitCode "cc" (g ++ ["-o", out, s]) ""
+    Nothing -> readProcessWithExitCode "cc" (g ++ linkFlags ++ ["-o", out, s]) ""
   pure (if code == ExitSuccess then Right () else Left err)
 
 -- | Assemble and link a RISC-V program for a board: @out.s@ → @out@ (an ELF image).
