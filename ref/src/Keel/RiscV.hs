@@ -1730,7 +1730,7 @@ emitRuntime = do
   -- No file system: openFile, createFile and appendFile drop the path and fail; writeBytes
   -- drops its pair and fails; readByte and closeFile, which only a successful open would
   -- reach, give -1.
-  forM_ [("putc", ".L_putc_op"), ("getc", ".L_getc_op"), ("read8", ".L_read8"), ("read32", ".L_read32"), ("write8", ".L_write8"), ("write32", ".L_write32"), ("csrRead", ".L_csr_read"), ("csrSet", ".L_csr_set"), ("wfi", ".L_wfi"), ("openFile", ".L_open_op"), ("createFile", ".L_open_op"), ("appendFile", ".L_open_op"), ("writeBytes", ".L_net_drop"), ("readByte", ".L_no_file"), ("closeFile", ".L_no_file")] $ \(op, l) ->
+  forM_ [("putc", ".L_putc_op"), ("getc", ".L_getc_op"), ("read8", ".L_read8"), ("read32", ".L_read32"), ("write8", ".L_write8"), ("write32", ".L_write32"), ("csrRead", ".L_csr_read"), ("csrSet", ".L_csr_set"), ("wfi", ".L_wfi"), ("openFile", ".L_open_op"), ("createFile", ".L_open_op"), ("appendFile", ".L_open_op"), ("writeBytes", ".L_net_drop"), ("readByte", ".L_no_file"), ("readAllBytes", ".L_net_recv"), ("closeFile", ".L_no_file")] $ \(op, l) ->
     ins ("li t0, " ++ show (opNumber op)) >> ins ("beq a0, t0, " ++ l)
   ins ("li t0, " ++ show (opNumber "tcpListen")) -- the Net operations, the last ones
   ins "bgeu a0, t0, .L_no_net"

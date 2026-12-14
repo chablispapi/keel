@@ -17,6 +17,9 @@ def open : List u8 ->{Files} i64 = \path. openFile(pathBytes path arrayEmpty)
 -- The next byte, or -1 at the end.
 def getByte : i64 ->{Files} i64 = \h. readByte(h)
 
+-- All remaining bytes from an open handle into a byte-packed Array u8.
+def getBytes : i64 ->{Files} Array u8 = \h. readAllBytes(h)
+
 def close : i64 ->{Files} Unit = \h. closeFile(h)
 
 -- A handle to write: create empties the file (or makes it), openAppend writes after its
@@ -44,3 +47,8 @@ private def readOnto : i64 -> List u8 ->{Files, Diverge} List u8 =
 def read : List u8 ->{Files, Diverge} Option (List u8) =
   \path. let h = open path in
     if h < 0 then None else (let text = readOnto h Nil in close h; Some(text))
+
+-- The whole file as a byte-packed Array u8, or None if it can't be opened.
+def readBytes : List u8 ->{Files} Option (Array u8) =
+  \path. let h = open path in
+    if h < 0 then None else (let bs = readAllBytes(h) in close h; Some(bs))

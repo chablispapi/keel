@@ -355,7 +355,10 @@ Medians of 3 runs on Apple Silicon:
 
 On `selfhost/repl.kl`, `__text` shrank from 1,591,900 to 706,860 bytes (−55.6%), `__data` from 133,792 to 118,592 bytes (−11.4%), and `__LINKEDIT` from 114,688 to 16,384 bytes (−85.7%; 3,465 → 18 symbols). Runtime sanity checks (median of 3): `bench/loop.kl` 128.7 ms, `bench/sort.kl` 78.4 ms, `bench/map.kl` 14.0 ms, `parse(checker.kl)` 29.9 ms.
 
+**Parallel self-hosted frontend, direct ARM64 Mach-O object writer, `-O0` mode, and bulk `readAllBytes`** (2026-12-14).
+- **Self-hosted frontend (`ref/selfhost/{checker,load,lexer}.kl`, `ParRuntime.hs`):** Configured 8 MiB pthread stacks in `ParRuntime.hs` (fixing macOS's 512 KiB worker stack default), added `parMapList` (work-stealing recursive `par`) over `inferAll`, `checkCore`, `checkRefs`, `elabDecl`, `polyRecursionWith`, `recursiveGroups`, `terminatingGroups`, and `load.resolve`, precomputed `std.map` lookup tables (`plainMap`, `dupPubs`, `freeDefs`, `reachMaps`, `dup`), skipped `sidesErr` when a program declares no queues and redundant `buildSig` validation in pass 1, and added bulk `readAllBytes` + `Array u8`-native `lexer.lexBytes`. On `selfhost/core.kl` (median of 7, 4 P-cores): `selfcheck` **628.1 → 228.8 ms (2.75×)**, `check` **616.8 → 213.9 ms (2.88×)**, total heap frees **15.77M → 7.60M (−52%, `live=0`)**.
+- **Direct ARM64 Mach-O `.o` writer (`Keel.AArch64.Encode`, `Keel.MachO`) & parallel Haskell backend (`Keel.Par`, `-O0`, `--verify-ir`):** Encodes all AArch64 instructions directly in-process in parallel and writes a relocatable 64-bit ARM64 Mach-O `.o` directly (skipping the 2.15 s `clang -c` subprocess on non-debug native builds), enables GHC `-threaded -N4`, parallelizes `Lower.refcount`, `Range.ranges`, and `AArch64.emitFun`, gates the redundant 2nd/3rd `checkProgram` passes in CLI builds behind `--verify-ir` (always on in `cabal test`), and adds `-O0` fast builds. On `selfhost/repl.kl` (median of 3): `keelc check` **1,297 → 900 ms (1.44×)**, `keelc build` **5,483 → 2,979 ms (1.84×)**, `keelc build -O0` **2,192 ms (2.50×)**; `cabal test native` arm64 suite **57.6 → 32.8 s (−43%)**.
+
 ## Not done from the M4 roadmap
 
-SSA form and our own Mach-O/ELF writers (`cc`, `clang` and
-`ld.lld` still assemble and link). These are the remaining M4 items.
+SSA form, direct ELF writers for RISC-V/x86-64 (`clang` and `ld.lld` still assemble and link those targets; macOS AArch64 non-debug builds now use `Keel.MachO` + `cc` linking), and moving `ref/selfhost/` names onto `Array u8` / `std.bytes` (`spec/packed-strings.md` Step 4).

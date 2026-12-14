@@ -363,6 +363,13 @@ machine "readByte" (VInt _ h) = do
     Just (c : rest) -> lift (put w {wOpen = M.insert h rest (wOpen w)}) >> pure (byte c)
     Just [] -> pure (VInt i64 (-1))
     Nothing -> throwE "readByte on a handle that isn't open"
+machine "readAllBytes" (VInt _ h) = do
+  w <- lift get
+  case M.lookup h (wOpen w) of
+    Just bytes -> do
+      lift (put w {wOpen = M.insert h [] (wOpen w)})
+      pure (VArray (Seq.fromList [VInt u8 (toInteger (fromEnum c)) | c <- bytes]))
+    Nothing -> throwE "readAllBytes on a handle that isn't open"
 machine "closeFile" (VInt _ h) = lift (modify (\w -> w {wOpen = M.delete h (wOpen w), wWriting = M.delete h (wWriting w)})) >> pure VUnit
 machine op v | op `elem` [o | (l, os) <- builtinEffects, l == netE, (o, _, _) <- os] = do
   w <- lift get

@@ -558,6 +558,7 @@ builtinEffects =
       , ("createFile", TData "Array" [TInt u8], TInt i64)
       , ("appendFile", TData "Array" [TInt u8], TInt i64)
       , ("writeBytes", TPair (TInt i64) (TData "Array" [TInt u8]), TInt i64)
+      , ("readAllBytes", TInt i64, TData "Array" [TInt u8])
       ]
     )
   , ( netE

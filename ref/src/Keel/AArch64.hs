@@ -2147,7 +2147,7 @@ emitRuntime used = do
   ins "ldp x29, x30, [sp], #32"
   ins "ret"
   line "L_perform_machine:"
-  forM_ [("putc", "putc"), ("getc", "getc"), ("openFile", "open"), ("createFile", "create"), ("appendFile", "append"), ("readByte", "read"), ("closeFile", "close"), ("writeBytes", "write")] $ \(op, l) ->
+  forM_ [("putc", "putc"), ("getc", "getc"), ("openFile", "open"), ("createFile", "create"), ("appendFile", "append"), ("readByte", "read"), ("readAllBytes", "readAll"), ("closeFile", "close"), ("writeBytes", "write")] $ \(op, l) ->
     when (performs op) $ ins ("cmp x0, #" ++ show (opNumber op)) >> ins ("b.eq L_perform_" ++ l)
   when (any performs netOpNames) $ do
     ins ("cmp x0, #" ++ show (opNumber "tcpListen")) -- the Net operations, the last ones
@@ -2218,6 +2218,45 @@ emitRuntime used = do
     ins "mov x0, x1"
     ins "bl _getc_unlocked" -- a byte, or EOF (-1)
     ins "sxtw x0, w0"
+    ins "ldp x29, x30, [sp], #32"
+    ins "ret"
+  when (performs "readAllBytes") $ do
+    -- readAllBytes(fp): read all remaining bytes into one byte-packed Array u8 via fseek/ftell/fread.
+    line "L_perform_readAll:"
+    ins "sub sp, sp, #16"
+    ins "str x1, [sp, #0]" -- fp
+    ins "mov x0, x1"
+    ins "bl _ftell"
+    ins "str x0, [x29, #16]" -- cur pos
+    ins "ldr x0, [sp, #0]"
+    ins "mov x1, #0"
+    ins "mov x2, #2" -- SEEK_END
+    ins "bl _fseek"
+    ins "ldr x0, [sp, #0]"
+    ins "bl _ftell" -- end pos
+    ins "ldr x9, [x29, #16]" -- cur pos
+    ins "subs x0, x0, x9" -- remaining = end - cur
+    ins "csel x0, xzr, x0, lt"
+    ins "str x0, [sp, #8]" -- remaining
+    ins "ldr x0, [sp, #0]"
+    ins "ldr x1, [x29, #16]"
+    ins "mov x2, #0" -- SEEK_SET
+    ins "bl _fseek"
+    ins "ldr x0, [sp, #8]" -- capacity = remaining
+    ins "mov x1, #3" -- elemKind EByte
+    ins "bl _keel_array_alloc"
+    ins "str x0, [x29, #16]" -- arr
+    ins "ldr x2, [sp, #8]" -- remaining
+    ins "cbz x2, L_readAll_done"
+    ins "add x0, x0, #16" -- dst = arr + 16
+    ins "mov x1, #1" -- size = 1
+    ins "ldr x3, [sp, #0]" -- fp
+    ins "bl _fread"
+    ins "ldr x9, [x29, #16]" -- arr
+    ins "str x0, [x9, #0]" -- arr->len = bytes read
+    line "L_readAll_done:"
+    ins "ldr x0, [x29, #16]"
+    ins "add sp, sp, #16"
     ins "ldp x29, x30, [sp], #32"
     ins "ret"
   when (performs "closeFile") $ do

@@ -533,7 +533,7 @@ def i64V : i64 -> Value = \n. VInt(i64W (), n)
 
 -- Files (Eval.hs's machine) ----------------------------------------------------------------
 
-def fileOps : Unit ->{Diverge} List (List u8) = \u. string.split ' ' "openFile createFile appendFile readByte writeBytes closeFile"
+def fileOps : Unit ->{Diverge} List (List u8) = \u. string.split ' ' "openFile createFile appendFile readByte readAllBytes writeBytes closeFile"
 
 -- Handles count up from 3. A file the program wrote is read as it wrote it.
 def nextHandle : Fs -> i64 =
@@ -572,6 +572,12 @@ def fileOp : List u8 -> Value -> World ->{Diverge, Panic} Out =
                 | Nil -> Val(i64V (0 -% 1), w) })
             | None -> Bad("readByte on a handle that isn't open", w) })
         | _ -> Bad("stuck: readByte", w) })
+    else if string.equal op "readAllBytes" then
+      (case v of
+        { VInt(hw, k) -> (case lookupI k open of
+            { Some(bytes) -> Val(VArray(box (array.fromList (map (\b. VInt(W(false, 8), b as i64)) bytes))), World(c, Fs(disk, putI k Nil open, written, writing), n, th))
+            | None -> Bad("readAllBytes on a handle that isn't open", w) })
+        | _ -> Bad("stuck: readAllBytes", w) })
     else (case v of
       { VInt(hw, k) -> Val(VUnit, World(c, Fs(disk, delI k open, written, delI k writing), n, th))
       | _ -> Bad("stuck: closeFile", w) }) } }

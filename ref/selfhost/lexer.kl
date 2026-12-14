@@ -3,6 +3,7 @@
 -- Error token.
 
 import std.string
+import std.bytes
 
 data Tok =
     Ident(List u8) | Upper(List u8) | Keyword(List u8) | EffVar(List u8)
@@ -11,209 +12,228 @@ data Tok =
 -- A token and where it starts: line and column, both from 1, columns in bytes.
 data Token = At(i64, i64, Tok)
 
--- An escape after a backslash: the byte, the rest of the input, and how many bytes it took.
-private data Escape = Esc(u8, List u8, i64) | BadEscape
+-- An escape after a backslash: the byte, the next buffer index, and how many bytes it took.
+private data Escape = Esc(u8, i64, i64) | BadEscape
 
 def lex : List u8 -> i64 -> i64 ->{Diverge, Panic} List Token =
-  \s line col. case s of
-    { Nil -> Cons(At(line, col, End), box Nil)
-    | Cons(c, rest) ->
-        let r = unbox rest in
-        if c == '\n' then lex r (line + 1) 1
-        else if string.isSpace c then lex r line (col + 1)
-        else if c == '-' && starts '-' r then lex (dropLine r) line col
-        else if c == '{' && starts '-' r then block (tail r) 1 line (col + 2) line col
-        else if string.isAlpha c then
-          (let (w, more) = span isIdentChar s in
-           let kind = if isKeyword w then Keyword(w) else if isUpper c then Upper(w) else Ident(w) in
-           emit line col kind more (length w))
-        else if c == '0' && starts 'x' r then number 16 0 0 (tail r) line col 2
-        else if string.isDigit c then number 10 0 0 s line col 0
-        else if c == '"' then str r Nil line (col + 1) line col
-        else if c == '\'' then quote r line col
-        else if isOpChar c then (let (w, more) = span isOpChar s in emit line col (Sym(w)) more (length w))
-        else if c == '.' && starts '.' r then emit line col (Sym("..")) (tail r) 2
-        else if isPunct c then emit line col (Sym(Cons(c, box Nil))) r 1
-        else stop line col "unexpected character" }
+  \s line col. lexBytes (bytes.fromList s) line col
 
-private def emit : i64 -> i64 -> Tok -> List u8 -> i64 ->{Diverge, Panic} List Token =
-  \line col t rest width. Cons(At(line, col, t), box (lex rest line (col + width)))
+def lexBytes : Array u8 -> i64 -> i64 ->{Diverge, Panic} List Token =
+  \buf line col. lexAt buf (arrayLength buf) 0 line col
+
+private def lexAt : Array u8 -> i64 -> i64 -> i64 -> i64 ->{Diverge, Panic} List Token =
+  \buf n i line col.
+    if i >= n then Cons(At(line, col, End), box Nil)
+    else
+      let c = arrayGet buf i in
+      let next = i + 1 in
+      if c == '\n' then lexAt buf n next (line + 1) 1
+      else if string.isSpace c then lexAt buf n next line (col + 1)
+      else if c == '-' && byteIs buf n next '-' then lexAt buf n (dropLineB buf n (i + 2)) line col
+      else if c == '{' && byteIs buf n next '-' then blockB buf n (i + 2) 1 line (col + 2) line col
+      else if string.isAlpha c then
+        (let end = scanIdent buf n next in
+         let w = sliceList buf i end in
+         let kind = if isKeyword w then Keyword(w) else if isUpper c then Upper(w) else Ident(w) in
+         emitB buf n line col kind end (end - i))
+      else if c == '0' && byteIs buf n next 'x' then numberB buf n 16 0 0 (i + 2) line col 2
+      else if string.isDigit c then numberB buf n 10 0 0 i line col 0
+      else if c == '"' then strB buf n next Nil line (col + 1) line col
+      else if c == '\'' then quoteB buf n next line col
+      else if isOpChar c then
+        (let end = scanOp buf n next in
+         emitB buf n line col (Sym(sliceList buf i end)) end (end - i))
+      else if c == '.' && byteIs buf n next '.' then emitB buf n line col (Sym("..")) (i + 2) 2
+      else if isPunct c then emitB buf n line col (Sym(Cons(c, box Nil))) next 1
+      else stop line col "unexpected character"
+
+private def emitB : Array u8 -> i64 -> i64 -> i64 -> Tok -> i64 -> i64 ->{Diverge, Panic} List Token =
+  \buf n line col t next width. Cons(At(line, col, t), box (lexAt buf n next line (col + width)))
 
 private def stop : i64 -> i64 -> List u8 -> List Token =
   \line col msg. Cons(At(line, col, Error(msg)), box Nil)
 
 -- {- … -}, nested; (sl, sc) is where it started.
-private def block : List u8 -> i64 -> i64 -> i64 -> i64 -> i64 ->{Diverge, Panic} List Token =
-  \s depth line col sl sc. case s of
-    { Nil -> stop sl sc "unterminated comment"
-    | Cons(c, rest) ->
-        let r = unbox rest in
-        if c == '-' && starts '}' r then
-          (if depth == 1 then lex (tail r) line (col + 2) else block (tail r) (depth - 1) line (col + 2) sl sc)
-        else if c == '{' && starts '-' r then block (tail r) (depth + 1) line (col + 2) sl sc
-        else if c == '\n' then block r depth (line + 1) 1 sl sc
-        else block r depth line (col + 1) sl sc }
+private def blockB : Array u8 -> i64 -> i64 -> i64 -> i64 -> i64 -> i64 -> i64 ->{Diverge, Panic} List Token =
+  \buf n i depth line col sl sc.
+    if i >= n then stop sl sc "unterminated comment"
+    else
+      let c = arrayGet buf i in
+      let next = i + 1 in
+      if c == '-' && byteIs buf n next '}' then
+        (if depth == 1 then lexAt buf n (i + 2) line (col + 2) else blockB buf n (i + 2) (depth - 1) line (col + 2) sl sc)
+      else if c == '{' && byteIs buf n next '-' then blockB buf n (i + 2) (depth + 1) line (col + 2) sl sc
+      else if c == '\n' then blockB buf n next depth (line + 1) 1 sl sc
+      else blockB buf n next depth line (col + 1) sl sc
 
 -- Digits in base 10 or 16, _ between them, then an optional width suffix (250u8). n counts
 -- the digits; width the bytes so far.
-private def number : i64 -> u64 -> i64 -> List u8 -> i64 -> i64 -> i64 ->{Diverge, Panic} List Token =
-  \base v n s line col width.
-    let d = digit base s in
-    if d == -2 then number base v n (tail s) line col (width + 1)
+private def numberB : Array u8 -> i64 -> i64 -> u64 -> i64 -> i64 -> i64 -> i64 -> i64 ->{Diverge, Panic} List Token =
+  \buf n base v cnt i line col width.
+    let d = digitAt buf n base i in
+    if d == -2 then numberB buf n base v cnt (i + 1) line col (width + 1)
     else if d < 0 then
-      (if base == 10 && floatStart s then
-         (if starts '.' s then fraction v 0 (tail s) line col (width + 1) else exponent v 0 s line col width)
-       else suffix v n s line col width)
+      (if base == 10 && floatStartB buf n i then
+         (if byteIs buf n i '.' then fractionB buf n v 0 (i + 1) line col (width + 1) else exponentB buf n v 0 i line col width)
+       else suffixB buf n v cnt i line col width)
     else case v *? (base as u64) of
       { None -> stop line col "number too large"
       | Some(m) -> case m +? (d as u64) of
           { None -> stop line col "number too large"
-          | Some(v2) -> number base v2 (n + 1) (tail s) line col (width + 1) } }
+          | Some(v2) -> numberB buf n base v2 (cnt + 1) (i + 1) line col (width + 1) } }
 
-private def suffix : u64 -> i64 -> List u8 -> i64 -> i64 -> i64 ->{Diverge, Panic} List Token =
-  \v n s line col width.
-    if n == 0 then stop line col "expected digits"
+private def suffixB : Array u8 -> i64 -> u64 -> i64 -> i64 -> i64 -> i64 -> i64 ->{Diverge, Panic} List Token =
+  \buf n v cnt i line col width.
+    if cnt == 0 then stop line col "expected digits"
     else
-      let (w, more) = span isIdentChar s in
-      case w of
-        { Nil -> emit line col (Num(v, Nil)) more width
-        | Cons(x, xs) ->
-            if member w (string.split ' ' "i8 i16 i32 i64 u8 u16 u32 u64 usize")
-            then emit line col (Num(v, w)) more (width + length w)
-            else stop line (col + width) "unexpected letter after a number" }
+      let end = scanIdent buf n i in
+      if end == i then emitB buf n line col (Num(v, Nil)) i width
+      else
+        let w = sliceList buf i end in
+        if member w (string.split ' ' "i8 i16 i32 i64 u8 u16 u32 u64 usize")
+        then emitB buf n line col (Num(v, w)) end (width + (end - i))
+        else stop line (col + width) "unexpected letter after a number"
 
 -- A float: m·10^e, m the digits before and after the point. After the digits, .5 or e-3
 -- (a digit must follow) make the number a float.
-private def floatStart : List u8 ->{Panic} Bool =
-  \s. case s of
-    { Nil -> false
-    | Cons(c, rest) ->
-        let r = unbox rest in
-        if c == '.' then digit 10 r >= 0
-        else if c == 'e' || c == 'E' then digit 10 r >= 0 || ((starts '-' r || starts '+' r) && digit 10 (tail r) >= 0)
-        else false }
+private def floatStartB : Array u8 -> i64 -> i64 ->{Panic} Bool =
+  \buf n i.
+    if i >= n then false
+    else
+      let c = arrayGet buf i in
+      let next = i + 1 in
+      if c == '.' then digitAt buf n 10 next >= 0
+      else if c == 'e' || c == 'E' then digitAt buf n 10 next >= 0 || ((byteIs buf n next '-' || byteIs buf n next '+') && digitAt buf n 10 (i + 2) >= 0)
+      else false
 
 -- The digits after the point; k counts them.
-private def fraction : u64 -> i64 -> List u8 -> i64 -> i64 -> i64 ->{Diverge, Panic} List Token =
-  \v k s line col width.
-    let d = digit 10 s in
-    if d == -2 then fraction v k (tail s) line col (width + 1)
-    else if d < 0 then exponent v k s line col width
+private def fractionB : Array u8 -> i64 -> u64 -> i64 -> i64 -> i64 -> i64 -> i64 ->{Diverge, Panic} List Token =
+  \buf n v k i line col width.
+    let d = digitAt buf n 10 i in
+    if d == -2 then fractionB buf n v k (i + 1) line col (width + 1)
+    else if d < 0 then exponentB buf n v k i line col width
     else case v *? 10 of
       { None -> stop line col "number too large"
       | Some(m) -> case m +? (d as u64) of
           { None -> stop line col "number too large"
-          | Some(v2) -> fraction v2 (k + 1) (tail s) line col (width + 1) } }
+          | Some(v2) -> fractionB buf n v2 (k + 1) (i + 1) line col (width + 1) } }
 
-private def exponent : u64 -> i64 -> List u8 -> i64 -> i64 -> i64 ->{Diverge, Panic} List Token =
-  \v k s line col width.
-    if floatStart s && not (starts '.' s) then
-      (let r = tail s in
-       if starts '-' r then expDigits true 0 (tail r) v k line col (width + 2)
-       else if starts '+' r then expDigits false 0 (tail r) v k line col (width + 2)
-       else expDigits false 0 r v k line col (width + 1))
-    else floatEnd v (0 - k) s line col width
+private def exponentB : Array u8 -> i64 -> u64 -> i64 -> i64 -> i64 -> i64 -> i64 ->{Diverge, Panic} List Token =
+  \buf n v k i line col width.
+    if floatStartB buf n i && not (byteIs buf n i '.') then
+      (let next = i + 1 in
+       if byteIs buf n next '-' then expDigitsB buf n true 0 (i + 2) v k line col (width + 2)
+       else if byteIs buf n next '+' then expDigitsB buf n false 0 (i + 2) v k line col (width + 2)
+       else expDigitsB buf n false 0 next v k line col (width + 1))
+    else floatEndB buf n v (0 - k) i line col width
 
-private def expDigits : Bool -> i64 -> List u8 -> u64 -> i64 -> i64 -> i64 -> i64 ->{Diverge, Panic} List Token =
-  \neg e s v k line col width.
-    let d = digit 10 s in
-    if d == -2 then expDigits neg e (tail s) v k line col (width + 1)
-    else if d < 0 then floatEnd v ((if neg then 0 - e else e) - k) s line col width
-    else expDigits neg (e * 10 + d) (tail s) v k line col (width + 1)
+private def expDigitsB : Array u8 -> i64 -> Bool -> i64 -> i64 -> u64 -> i64 -> i64 -> i64 -> i64 ->{Diverge, Panic} List Token =
+  \buf n neg e i v k line col width.
+    let d = digitAt buf n 10 i in
+    if d == -2 then expDigitsB buf n neg e (i + 1) v k line col (width + 1)
+    else if d < 0 then floatEndB buf n v ((if neg then 0 - e else e) - k) i line col width
+    else expDigitsB buf n neg (e * 10 + d) (i + 1) v k line col (width + 1)
 
-private def floatEnd : u64 -> i64 -> List u8 -> i64 -> i64 -> i64 ->{Diverge, Panic} List Token =
-  \v e s line col width.
-    let (w, more) = span isIdentChar s in
-    case w of
-      { Nil -> emit line col (Flt(v, e)) more width
-      | _ -> stop line (col + width) "unexpected letter after a number" }
+private def floatEndB : Array u8 -> i64 -> u64 -> i64 -> i64 -> i64 -> i64 -> i64 ->{Diverge, Panic} List Token =
+  \buf n v e i line col width.
+    let end = scanIdent buf n i in
+    if end == i then emitB buf n line col (Flt(v, e)) i width
+    else stop line (col + width) "unexpected letter after a number"
 
--- The value of the first byte as a digit in base, -2 for _, -1 for anything else.
-private def digit : i64 -> List u8 ->{Panic} i64 =
-  \base s. case s of
-    { Nil -> -1
-    | Cons(c, rest) ->
-        let v = if string.isDigit c then (c as i64) - 48
-                else if c >= 'A' && c <= 'F' then (c as i64) - 55
-                else if c >= 'a' && c <= 'f' then (c as i64) - 87
-                else -1 in
-        if c == '_' then -2 else if v < base then v else -1 }
+-- The value of the byte at i as a digit in base, -2 for _, -1 for anything else.
+private def digitAt : Array u8 -> i64 -> i64 -> i64 ->{Panic} i64 =
+  \buf n base i.
+    if i >= n then -1
+    else
+      let c = arrayGet buf i in
+      let v = if string.isDigit c then (c as i64) - 48
+              else if c >= 'A' && c <= 'F' then (c as i64) - 55
+              else if c >= 'a' && c <= 'f' then (c as i64) - 87
+              else -1 in
+      if c == '_' then -2 else if v < base then v else -1
 
 -- A string's bytes after the opening quote, reversed onto acc.
-private def str : List u8 -> List u8 -> i64 -> i64 -> i64 -> i64 ->{Diverge, Panic} List Token =
-  \s acc line col sl sc. case s of
-    { Nil -> stop sl sc "unterminated string"
-    | Cons(c, rest) ->
-        let r = unbox rest in
-        case c of
-          { '"' -> Cons(At(sl, sc, Str(reverse acc)), box (lex r line (col + 1)))
-          | '\n' -> stop sl sc "unterminated string"
-          | '\\' ->
-              (case escape r of
-                { BadEscape -> stop line col "bad escape"
-                | Esc(b, more, w) -> str more (Cons(b, box acc)) line (col + 1 + w) sl sc })
-          | _ -> str r (Cons(c, box acc)) line (col + 1) sl sc } }
+private def strB : Array u8 -> i64 -> i64 -> List u8 -> i64 -> i64 -> i64 -> i64 ->{Diverge, Panic} List Token =
+  \buf n i acc line col sl sc.
+    if i >= n then stop sl sc "unterminated string"
+    else
+      let c = arrayGet buf i in
+      let next = i + 1 in
+      case c of
+        { '"' -> Cons(At(sl, sc, Str(reverse acc)), box (lexAt buf n next line (col + 1)))
+        | '\n' -> stop sl sc "unterminated string"
+        | '\\' ->
+            (case escapeB buf n next of
+              { BadEscape -> stop line col "bad escape"
+              | Esc(b, more, w) -> strB buf n more (Cons(b, box acc)) line (col + 1 + w) sl sc })
+        | _ -> strB buf n next (Cons(c, box acc)) line (col + 1) sl sc }
 
 -- ponytail: \n \t \r \\ \" \' and ASCII codes (\65, \x41); Haskell's \NUL names, \& and
 -- string gaps are left out, and so are codes above 127.
-private def escape : List u8 ->{Diverge, Panic} Escape =
-  \s. case s of
-    { Nil -> BadEscape
-    | Cons(c, rest) ->
-        let r = unbox rest in
-        case c of
-          { 'n' -> Esc('\n', r, 1)
-          | 't' -> Esc('\t', r, 1)
-          | 'r' -> Esc('\r', r, 1)
-          | 'x' -> (case code 16 0 0 r of { BadEscape -> BadEscape | Esc(b, more, w) -> Esc(b, more, w + 1) })
-          | _ ->
-              if c == '\\' || c == '"' || c == '\'' then Esc(c, r, 1)
-              else if string.isDigit c then code 10 0 0 s
-              else BadEscape } }
+private def escapeB : Array u8 -> i64 -> i64 ->{Diverge, Panic} Escape =
+  \buf n i.
+    if i >= n then BadEscape
+    else
+      let c = arrayGet buf i in
+      let next = i + 1 in
+      case c of
+        { 'n' -> Esc('\n', next, 1)
+        | 't' -> Esc('\t', next, 1)
+        | 'r' -> Esc('\r', next, 1)
+        | 'x' -> (case codeB buf n 16 0 0 next of { BadEscape -> BadEscape | Esc(b, more, w) -> Esc(b, more, w + 1) })
+        | _ ->
+            if c == '\\' || c == '"' || c == '\'' then Esc(c, next, 1)
+            else if string.isDigit c then codeB buf n 10 0 0 i
+            else BadEscape }
 
-private def code : i64 -> i64 -> i64 -> List u8 ->{Diverge, Panic} Escape =
-  \base v n s.
-    let d = digit base s in
-    if d < 0 then (if n == 0 then BadEscape else Esc(v as u8, s, n))
+private def codeB : Array u8 -> i64 -> i64 -> i64 -> i64 -> i64 ->{Diverge, Panic} Escape =
+  \buf n base v cnt i.
+    let d = digitAt buf n base i in
+    if d < 0 then (if cnt == 0 then BadEscape else Esc(v as u8, i, cnt))
     else if v * base + d > 127 then BadEscape
-    else code base (v * base + d) (n + 1) (tail s)
+    else codeB buf n base (v * base + d) (cnt + 1) (i + 1)
 
 -- After a quote: a character ('a', '\n') or an effect variable ('e).
-private def quote : List u8 -> i64 -> i64 ->{Diverge, Panic} List Token =
-  \s line col. case s of
-    { Nil -> stop line col "unexpected '"
-    | Cons(c, rest) ->
-        let r = unbox rest in
-        if c == '\\' then
-          (case escape r of
-            { BadEscape -> stop line col "bad escape"
-            | Esc(b, more, w) ->
-                if starts '\'' more then emit line col (Char(b)) (tail more) (w + 3)
-                else stop line col "unterminated character" })
-        else if starts '\'' r then emit line col (Char(c)) (tail r) 3
-        else if isIdentChar c then (let (w, more) = span isIdentChar s in emit line col (EffVar(w)) more (1 + length w))
-        else stop line col "unexpected '" }
+private def quoteB : Array u8 -> i64 -> i64 -> i64 -> i64 ->{Diverge, Panic} List Token =
+  \buf n i line col.
+    if i >= n then stop line col "unexpected '"
+    else
+      let c = arrayGet buf i in
+      let next = i + 1 in
+      if c == '\\' then
+        (case escapeB buf n next of
+          { BadEscape -> stop line col "bad escape"
+          | Esc(b, more, w) ->
+              if byteIs buf n more '\'' then emitB buf n line col (Char(b)) (more + 1) (w + 3)
+              else stop line col "unterminated character" })
+      else if byteIs buf n next '\'' then emitB buf n line col (Char(c)) (i + 2) 3
+      else if isIdentChar c then
+        (let end = scanIdent buf n next in
+         emitB buf n line col (EffVar(sliceList buf i end)) end (1 + (end - i)))
+      else stop line col "unexpected '"
 
 -- Byte helpers -----------------------------------------------------------------------------
 
-private def starts : u8 -> List u8 -> Bool = \c s. case s of { Nil -> false | Cons(d, rest) -> c == d }
+private def byteIs : Array u8 -> i64 -> i64 -> u8 ->{Panic} Bool =
+  \buf n i c. if i < n then arrayGet buf i == c else false
 
-private def tail : List u8 -> List u8 = \s. case s of { Nil -> Nil | Cons(c, rest) -> unbox rest }
+private def dropLineB : Array u8 -> i64 -> i64 ->{Diverge, Panic} i64 =
+  \buf n i. if i >= n then i else if arrayGet buf i == '\n' then i else dropLineB buf n (i + 1)
 
-private def dropLine : List u8 ->{Diverge} List u8 =
-  \s. case s of { Nil -> Nil | Cons(c, rest) -> if c == '\n' then Cons(c, rest) else dropLine (unbox rest) }
+private def scanIdent : Array u8 -> i64 -> i64 ->{Diverge, Panic} i64 =
+  \buf n i. if i < n && isIdentChar (arrayGet buf i) then scanIdent buf n (i + 1) else i
 
-private def span : forall 'e. (u8 ->{'e} Bool) -> List u8 ->{'e, Diverge} (List u8, List u8) =
-  \p s. case s of
-    { Nil -> (Nil, Nil)
-    | Cons(c, rest) ->
-        if p c then (let (a, b) = span p (unbox rest) in (Cons(c, box a), b)) else (Nil, Cons(c, rest)) }
+private def scanOp : Array u8 -> i64 -> i64 ->{Diverge, Panic} i64 =
+  \buf n i. if i < n && isOpChar (arrayGet buf i) then scanOp buf n (i + 1) else i
+
+private def sliceListGo : Array u8 -> i64 -> i64 -> List u8 ->{Diverge, Panic} List u8 =
+  \buf lo hi acc. if hi <= lo then acc else sliceListGo buf lo (hi - 1) (Cons(arrayGet buf (hi - 1), box acc))
+
+private def sliceList : Array u8 -> i64 -> i64 ->{Diverge, Panic} List u8 =
+  \buf lo hi. sliceListGo buf lo hi Nil
 
 private def member : List u8 -> List (List u8) ->{Diverge} Bool =
   \w ws. case ws of { Nil -> false | Cons(k, rest) -> string.equal w k || member w (unbox rest) }
-
-private def has : List u8 -> u8 ->{Diverge} Bool =
-  \s c. case s of { Nil -> false | Cons(d, rest) -> c == d || has (unbox rest) c }
 
 private def isKeyword : List u8 ->{Diverge} Bool =
   \w. member w (string.split ' ' "data linear codata effect def main forall let in var if then else case of cocase handle with box unbox true false mut Box Unit Bool Free Lin bitdata land lor lxor lsl lsr as import private cell")
@@ -222,6 +242,8 @@ private def isUpper : u8 -> Bool = \c. c >= 'A' && c <= 'Z'
 
 private def isIdentChar : u8 -> Bool = \c. string.isAlpha c || string.isDigit c
 
-private def isOpChar : u8 ->{Diverge} Bool = \c. has "-+*=<>&|:%?!" c
+private def isOpChar : u8 -> Bool =
+  \c. c == '-' || c == '+' || c == '*' || c == '=' || c == '<' || c == '>' || c == '&' || c == '|' || c == ':' || c == '%' || c == '?' || c == '!'
 
-private def isPunct : u8 ->{Diverge} Bool = \c. has "(){}[],;.\\/@" c
+private def isPunct : u8 -> Bool =
+  \c. c == '(' || c == ')' || c == '{' || c == '}' || c == '[' || c == ']' || c == ',' || c == ';' || c == '.' || c == '\\' || c == '/' || c == '@'

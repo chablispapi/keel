@@ -289,6 +289,7 @@ exampleFiles =
   , ("test/modules/qual/main.kl", (Just "48", ""))
   , ("test/modules/qual/prelude.kl", (Just "(2, 3)", ""))
   , ("examples/files.kl", (Just "0", "examples/fact.kl: 9 lines\nexamples/no-such-file.kl: can't open\n"))
+  , ("test/std/read-bytes.kl", (Just "1", ""))
   , ("examples/write.kl", (Just "(true, (true, 23))", "first line\nsecond line\n"))
   , ("examples/echo.kl", (Just "18", "hello, event loop\n"))
   , ("examples/timers.kl", (Just "(123, 21)", ""))
@@ -715,6 +716,7 @@ qemuSkips =
     , "examples/echo.kl"
     , "examples/timers.kl"
     , "examples/files.kl"
+    , "test/std/read-bytes.kl"
     , "examples/write.kl"
     , "examples/words.kl"
     , "selfhost/lex.kl"

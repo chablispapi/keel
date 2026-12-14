@@ -1560,7 +1560,7 @@ emitRuntime used = do
   -- The machine, through the C library: out (0) and putc (1) print, getc (2) reads stdin,
   -- files; MMIO and Hart need a freestanding target.
   line ".L_perform_machine:"
-  forM_ [("putc", "putc"), ("getc", "getc"), ("openFile", "open"), ("createFile", "create"), ("appendFile", "append"), ("readByte", "read"), ("closeFile", "close"), ("writeBytes", "write")] $ \(op, l) ->
+  forM_ [("putc", "putc"), ("getc", "getc"), ("openFile", "open"), ("createFile", "create"), ("appendFile", "append"), ("readByte", "read"), ("readAllBytes", "readAll"), ("closeFile", "close"), ("writeBytes", "write")] $ \(op, l) ->
     when (performs op) $ ins ("cmp rax, " ++ show (opNumber op)) >> ins ("je .L_perform_" ++ l)
   when (any performs netOpNames) $ do
     ins ("cmp rax, " ++ show (opNumber "tcpListen")) -- the Net operations, the last ones
@@ -1628,6 +1628,41 @@ emitRuntime used = do
     line ".L_perform_read:"
     ins "call getc_unlocked" -- a byte, or EOF (-1)
     ins "cdqe"
+    ins "jmp .L_perform_ret"
+  when (performs "readAllBytes") $ do
+    line ".L_perform_readAll:"
+    ins "mov rbx, rdi" -- fp
+    ins "call ftell"
+    ins "mov r12, rax" -- cur pos
+    ins "mov rdi, rbx"
+    ins "xor esi, esi"
+    ins "mov edx, 2" -- SEEK_END
+    ins "call fseek"
+    ins "mov rdi, rbx"
+    ins "call ftell"
+    ins "sub rax, r12"
+    ins "jge .L_readAll_pos"
+    ins "xor eax, eax"
+    line ".L_readAll_pos:"
+    ins "mov r13, rax" -- remaining
+    ins "mov rdi, rbx"
+    ins "mov rsi, r12"
+    ins "xor edx, edx" -- SEEK_SET
+    ins "call fseek"
+    ins "mov rax, r13"
+    ins "mov rdi, 3" -- elemKind EByte
+    ins "call _keel_array_alloc"
+    ins "mov r12, rax" -- arr
+    ins "test r13, r13"
+    ins "jz .L_readAll_done"
+    ins "lea rdi, [r12 + 16]"
+    ins "mov esi, 1"
+    ins "mov rdx, r13"
+    ins "mov rcx, rbx"
+    ins "call fread"
+    ins "mov qword ptr [r12], rax"
+    line ".L_readAll_done:"
+    ins "mov rax, r12"
     ins "jmp .L_perform_ret"
   when (performs "closeFile") $ do
     line ".L_perform_close:"

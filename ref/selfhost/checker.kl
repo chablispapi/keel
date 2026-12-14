@@ -288,7 +288,8 @@ def builtinEffects : Unit -> List (List u8, List Ctor) = \u.
   Cons(("Shared", Cons(Ctor("%cellLoad", ty2 (tInt "usize") (tInt "usize")), box Cons(Ctor("%cellStore", ty2 (tPair (tInt "usize") (tInt "usize")) (TUnit)), box Nil))), box
   Cons(("Files", Cons(Ctor("openFile", ty2 (tBytes ()) (tInt "i64")), box Cons(Ctor("readByte", ty2 (tInt "i64") (tInt "i64")), box
                  Cons(Ctor("closeFile", ty2 (tInt "i64") (TUnit)), box Cons(Ctor("createFile", ty2 (tBytes ()) (tInt "i64")), box
-                 Cons(Ctor("appendFile", ty2 (tBytes ()) (tInt "i64")), box Cons(Ctor("writeBytes", ty2 (tPair (tInt "i64") (tBytes ())) (tInt "i64")), box Nil))))))), box
+                 Cons(Ctor("appendFile", ty2 (tBytes ()) (tInt "i64")), box Cons(Ctor("writeBytes", ty2 (tPair (tInt "i64") (tBytes ())) (tInt "i64")), box
+                 Cons(Ctor("readAllBytes", ty2 (tInt "i64") (tBytes ())), box Nil)))))))), box
   Cons(("Net", Cons(Ctor("tcpListen", ty2 (tPair (tInt "u32") (tInt "u16")) (tInt "i64")), box Cons(Ctor("sockPort", ty2 (tInt "i64") (tInt "i64")), box
                Cons(Ctor("tcpAccept", ty2 (tInt "i64") (tInt "i64")), box Cons(Ctor("tcpConnect", ty2 (tPair (tInt "u32") (tInt "u16")) (tInt "i64")), box
                Cons(Ctor("sockSend", ty2 (tPair (tInt "i64") (tPair (tBytes ()) (tInt "i64"))) (tInt "i64")), box Cons(Ctor("sockRecv", ty2 (tInt "i64") (tBytes ())), box

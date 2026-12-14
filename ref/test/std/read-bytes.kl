@@ -1,0 +1,13 @@
+-- Bulk file reading with std.file.readBytes (readAllBytes built-in).
+import std.file
+import std.bytes
+import std.string
+
+main =
+  let same = case (file.read "examples/fact.kl", file.readBytes "examples/fact.kl") of
+    { (Some(ls), Some(bs)) -> string.equal ls (bytes.toList bs) && bytes.length bs == prelude.length ls
+    | _ -> false } in
+  let missing = case file.readBytes "examples/no-such-file.kl" of
+    { None -> true
+    | Some(_) -> false } in
+  if same && missing then 1 else 0
