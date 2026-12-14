@@ -1,19 +1,54 @@
 -- Load a Keel program as keelc does (Keel.Modules): the entry file, the modules it imports,
--- transitively, and the prelude, with every name made program-wide. check.kl and core.kl
--- start here.
+-- transitively, and the prelude, with every name made program-wide and interned into u32
+-- symbols (selfhost/sym.kl, selfhost/ast.kl).
 
 import std.string
 import std.map
 import std.file
 import lexer
-import parser
-import checker
+import parser as ps
+import ast as ir
+import sym
 import name
 
 data Result a e = Ok(a) | Err(e)
 
+private def isNilL : forall (a : Free). List a -> Bool =
+  \xs. case xs of { Nil -> true | Cons(x, rest) -> false }
+
 def any : forall (a : Free) 'e. (a ->{'e} Bool) -> List a ->{'e} Bool =
   \f xs. case xs of { Nil -> false | Cons(x, rest) -> if f x then true else any f (unbox rest) }
+
+private def concatMapL : forall (a : Free) (b : Free) 'e. (a ->{'e} List b) -> List a ->{'e} List b =
+  \f xs. case xs of { Nil -> Nil | Cons(x, rest) -> append (f x) (concatMapL f (unbox rest)) }
+
+private def elemName : Array u8 -> List (Array u8) -> Bool =
+  \x xs. case xs of { Nil -> false | Cons(y, rest) -> if nEq x y then true else elemName x (unbox rest) }
+
+private def sInsertU32 : u32 -> List u32 -> List u32 =
+  \x xs. case xs of
+    { Nil -> Cons(x, box Nil)
+    | Cons(y, rest) ->
+        if x < y then Cons(x, box Cons(y, rest))
+        else if x == y then Cons(y, rest)
+        else Cons(y, box (sInsertU32 x (unbox rest))) }
+
+private def sFromU32 : List u32 -> List u32 =
+  \xs. foldl (\acc x. sInsertU32 x acc) Nil xs
+
+private def dedupNames : List (Array u8) -> List (Array u8) =
+  \xs. map (\kv. let (k, v) = kv in k) (map.toList (foldl (\acc x. map.insert nCmp x true acc) map.Tip xs))
+
+private def declaredP : ps.Decl -> List (Array u8) =
+  \d. case d of
+    { ps.DData(lin, n, ps0, cs) -> Cons(n, box (map (\c. case c of { ps.Ctor(cn, ts) -> cn }) cs))
+    | ps.DCodata(n, ps0, os) -> Cons(n, box Nil)
+    | ps.DEffect(l, ops) -> Cons(l, box (map (\c. case c of { ps.Ctor(on, ts) -> on }) ops))
+    | ps.DDef(f, t, e) -> Cons(f, box Nil)
+    | ps.DBitdata(n, it, fs) -> Cons(n, box Nil)
+    | ps.DCell(n, it, isArr, len, v) -> Cons(n, box Nil)
+    | ps.DQueue(n, dn, len) -> Cons(n, box Nil)
+    | ps.DRange(n, it, loNeg, lo, hiNeg, hi) -> Cons(n, box Nil) }
 
 -- The path before the first newline.
 def firstLine : List u8 -> List u8 =
@@ -40,27 +75,27 @@ def file : List u8 ->{Diverge} List u8 =
   \m. append (map (\c. if c == '.' then '/' else c) m) ".kl"
 
 -- Parse a file: its module, or an error line.
-def load : List u8 ->{Files, Diverge, Panic} Result Module (List u8) =
+def load : List u8 ->{Files, Diverge, Panic} Result ps.Module (List u8) =
   \path. case file.readBytes path of
     { None -> Err(append "missing " path)
     | Some(buf) ->
-        let (m, ts) = parser.parse (lexer.lexBytes buf 1 1) in
-        case parser.tok ts of { Error(msg) -> Err(append path (append ": " msg)) | _ -> Ok(m) } }
+        let (m, ts) = ps.parse (lexer.lexBytes buf 1 1) in
+        case ps.tok ts of { Error(msg) -> Err(append path (append ": " msg)) | _ -> Ok(m) } }
 
 -- Every module the entry imports, transitively, then the entry, each loaded once and after
--- the modules it imports (Keel.Modules.visit): (module name, module).
-def visit : List u8 -> List (Array u8) -> Array u8 -> List u8 -> List (Array u8, (Array u8, Module)) ->{Files, Diverge, Panic} Result (List (Array u8, (Array u8, Module))) (List u8) =
+-- the modules it imports (Keel.Modules.visit): (module name, (path, module)).
+def visit : List u8 -> List (Array u8) -> Array u8 -> List u8 -> List (Array u8, (Array u8, ps.Module)) ->{Files, Diverge, Panic} Result (List (Array u8, (Array u8, ps.Module))) (List u8) =
   \root stack name path done.
-    if checker.elem name stack then Err(append "import cycle at " (nToList name))
+    if elemName name stack then Err(append "import cycle at " (nToList name))
     else if any (\d. let (n, pm) = d in nEq n name) done then Ok(done)
     else case load path of
       { Err(e) -> Err(e)
       | Ok(m) -> case m of
-          { Module(imps, ds, entry) -> case visitAll root (Cons(name, box stack)) imps done of
+          { ps.Module(imps, ds, entry) -> case visitAll root (Cons(name, box stack)) imps done of
               { Err(e) -> Err(e)
-              | Ok(done) -> Ok(append done (Cons((name, (nb path, Module(imps, ds, entry))), box Nil))) } } }
+              | Ok(done) -> Ok(append done (Cons((name, (nb path, ps.Module(imps, ds, entry))), box Nil))) } } }
 
-def visitAll : List u8 -> List (Array u8) -> List (Array u8, Array u8) -> List (Array u8, (Array u8, Module)) ->{Files, Diverge, Panic} Result (List (Array u8, (Array u8, Module))) (List u8) =
+def visitAll : List u8 -> List (Array u8) -> List (Array u8, Array u8) -> List (Array u8, (Array u8, ps.Module)) ->{Files, Diverge, Panic} Result (List (Array u8, (Array u8, ps.Module))) (List u8) =
   \root stack imps done. case imps of
     { Nil -> Ok(done)
     | Cons(iq, rest) -> let (imp, q) = iq in
@@ -68,31 +103,25 @@ def visitAll : List u8 -> List (Array u8) -> List (Array u8, Array u8) -> List (
           { Err(e) -> Err(e)
           | Ok(done) -> visitAll root stack (unbox rest) done } }
 
--- Program-wide names, as Keel.Modules: a module sees its own declarations, its imports' public
--- ones (plain or qualified) and the prelude. A private name, a name several modules declare,
--- and another module's name the prelude also has become name@module.
--- ponytail: the errors (ambiguous, private, unknown names) aren't ported: keelc reports them
--- while loading, and the test skips files that don't load. Such a name stays as written.
---
 -- Scope(public names by module, duplicated public names, the prelude's names, entry module).
 data Scope = Scope(map.Map (Array u8) (List (Array u8)), map.Map (Array u8) Bool, map.Map (Array u8) Bool, Array u8)
 
--- A module's resolver: Res(scope, plain name → internal, qualifier → module, its file).
-data Res = Res(Scope, map.Map (Array u8) (Array u8), map.Map (Array u8) (Array u8), Array u8)
+-- A module's resolver: Res(scope, plain name -> interned u32, qualifier -> module, file u32).
+data Res = Res(Scope, map.Map (Array u8) u32, map.Map (Array u8) (Array u8), u32)
 
-def mapGet : forall (v : Free). Array u8 -> map.Map (Array u8) v ->{Diverge} Option v =
+def mapGet : forall (v : Free). Array u8 -> map.Map (Array u8) v -> Option v =
   \k m. map.lookup nCmp k m
 
-def mapPut : forall (v : Free). Array u8 -> v -> map.Map (Array u8) v ->{Diverge} map.Map (Array u8) v =
+def mapPut : forall (v : Free). Array u8 -> v -> map.Map (Array u8) v -> map.Map (Array u8) v =
   \k v m. map.insert nCmp k v m
 
-def mapHas : forall (v : Free). Array u8 -> map.Map (Array u8) v ->{Diverge} Bool =
-  \k m. case mapGet k m of { Some(v) -> true | None -> false }
+def mapHas : forall (v : Free). Array u8 -> map.Map (Array u8) v -> Bool =
+  \k m. map.member nCmp k m
 
-def namesOf : Array u8 -> map.Map (Array u8) (List (Array u8)) ->{Diverge} List (Array u8) =
+def namesOf : Array u8 -> map.Map (Array u8) (List (Array u8)) -> List (Array u8) =
   \m pubs. case mapGet m pubs of { Some(xs) -> xs | None -> Nil }
 
-def dupPubsOf : List (Array u8, List (Array u8)) ->{Diverge} map.Map (Array u8) Bool =
+def dupPubsOf : List (Array u8, List (Array u8)) -> map.Map (Array u8) Bool =
   \ms.
     let counts = foldl (\acc mn. let (m, xs) = mn in
       foldl (\a n. mapPut n (case mapGet n a of { Some(k) -> k +% 1 | None -> 1 }) a) acc xs) map.Tip ms in
@@ -103,119 +132,326 @@ def internal : Scope -> Array u8 -> Bool -> Array u8 ->{Diverge, Panic} Array u8
     { Scope(pubs, dupPubs, pre, entry) ->
         if priv || mapHas n dupPubs || (not (nEq m entry) && mapHas n pre) then nApp n (nCons '@' m) else n }
 
-def plain : Res -> Array u8 ->{Diverge} Array u8 =
-  \r n. case r of
-    { Res(sc, plainMap, quals, file) -> case mapGet n plainMap of { Some(i) -> i | None -> n } }
+private def plainSym : SymTab -> Res -> Array u8 ->{Panic} (u32, SymTab) =
+  \tab r n. case r of
+    { Res(sc, plainMap, quals, file) -> case mapGet n plainMap of
+        { Some(id) -> (id, tab)
+        | None -> intern tab n } }
 
 -- A name as written, maybe qualified: q.f, q.Type, q.Con, prelude.f.
-def name : Res -> Array u8 ->{Diverge, Panic} Array u8 =
-  \r n. case r of
+private def nameSym : SymTab -> Res -> Array u8 ->{Diverge, Panic} (u32, SymTab) =
+  \tab r n. case r of
     { Res(sc, plainMap, quals, file) ->
         let i = nFindByte '.' n in
-        if i < 0 then plain r n
+        if i < 0 then plainSym tab r n
         else
           let q = nSlice n 0 i in
           let f = nSlice n (i +% 1) (nLen n) in
           case mapGet q quals of
-            { Some(m) -> internal sc m false f
-            | None -> if nEqL q "prelude" then f else plain r n } }
+            { Some(m) -> intern tab (internal sc m false f)
+            | None -> if nEqL q "prelude" then intern tab f else plainSym tab r n } }
 
 def takeTo : u8 -> List u8 -> List u8 =
   \c s. case s of { Nil -> Nil | Cons(x, rest) -> if x == c then Nil else Cons(x, box (takeTo c (unbox rest))) }
 
-def dropTo : u8 -> List u8 -> List u8 =
-  \c s. case s of { Nil -> Nil | Cons(x, rest) -> if x == c then unbox rest else dropTo c (unbox rest) }
+private def mapTab : forall (a : Free) (b : Free) 'e. (SymTab -> a ->{'e} (b, SymTab)) -> SymTab -> List a ->{'e} (List b, SymTab) =
+  \f tab xs. case xs of
+    { Nil -> (Nil, tab)
+    | Cons(x, rest) ->
+        let (y, tab1) = f tab x in
+        let (ys, tab2) = mapTab f tab1 (unbox rest) in
+        (Cons(y, box ys), tab2) }
 
-def ty : Res -> Ty ->{Diverge, Panic} Ty =
-  \r t. case t of
-    { TData(n, args) -> TData(name r n, box (map (\a. ty r a) (unbox args)))
-    | TFun(a, e, b) -> TFun(box (ty r (unbox a)), effs r e, box (ty r (unbox b)))
-    | TLFun(a, e, b) -> TLFun(box (ty r (unbox a)), effs r e, box (ty r (unbox b)))
-    | TBox(a) -> TBox(box (ty r (unbox a)))
-    | TPair(a, b) -> TPair(box (ty r (unbox a)), box (ty r (unbox b)))
-    | TRef(a) -> TRef(box (ty r (unbox a)))
-    | TMut(a) -> TMut(box (ty r (unbox a)))
-    | TForall(vs, es, b) -> TForall(vs, es, box (ty r (unbox b)))
-    | _ -> t }
+private def ty : SymTab -> Res -> ps.Ty ->{Diverge, Panic} (ir.Ty, SymTab) =
+  \tab r t. case t of
+    { ps.TUnit -> (ir.TUnit, tab)
+    | ps.TBool -> (ir.TBool, tab)
+    | ps.THole -> (ir.THole, tab)
+    | ps.TInt(n) -> let (id, tab1) = intern tab n in (ir.TInt(id), tab1)
+    | ps.TVar(v) -> let (id, tab1) = intern tab v in (ir.TVar(id), tab1)
+    | ps.TData(n, args) ->
+        let (id, tab1) = nameSym tab r n in
+        let (as2, tab2) = mapTab (\tb a. ty tb r a) tab1 (unbox args) in
+        (ir.TData(id, box as2), tab2)
+    | ps.TFun(a, e, b) ->
+        let (a2, tab1) = ty tab r (unbox a) in
+        let (e2, tab2) = effs tab1 r e in
+        let (b2, tab3) = ty tab2 r (unbox b) in
+        (ir.TFun(box a2, e2, box b2), tab3)
+    | ps.TLFun(a, e, b) ->
+        let (a2, tab1) = ty tab r (unbox a) in
+        let (e2, tab2) = effs tab1 r e in
+        let (b2, tab3) = ty tab2 r (unbox b) in
+        (ir.TLFun(box a2, e2, box b2), tab3)
+    | ps.TBox(a) -> let (a2, tab1) = ty tab r (unbox a) in (ir.TBox(box a2), tab1)
+    | ps.TPair(a, b) ->
+        let (a2, tab1) = ty tab r (unbox a) in
+        let (b2, tab2) = ty tab1 r (unbox b) in
+        (ir.TPair(box a2, box b2), tab2)
+    | ps.TRef(a) -> let (a2, tab1) = ty tab r (unbox a) in (ir.TRef(box a2), tab1)
+    | ps.TMut(a) -> let (a2, tab1) = ty tab r (unbox a) in (ir.TMut(box a2), tab1)
+    | ps.TForall(vs, es, b) ->
+        let (vs2, tab1) = mapTab (\tb vk. let (v, k) = vk in let (vid, tb1) = intern tb v in let (kid, tb2) = intern tb1 k in ((vid, kid), tb2)) tab vs in
+        let (es2, tab2) = internList tab1 es in
+        let (b2, tab3) = ty tab2 r (unbox b) in
+        (ir.TForall(vs2, es2, box b2), tab3) }
 
-def effs : Res -> List (Array u8) ->{Diverge, Panic} List (Array u8) =
-  \r e. checker.sFrom (map (\l. if nStartsWith '\'' l then l else name r l) e)
+private def effs : SymTab -> Res -> List (Array u8) ->{Diverge, Panic} (List u32, SymTab) =
+  \tab r e.
+    let (ids, tab1) = mapTab (\tb l. if nStartsWith '\'' l then intern tb l else nameSym tb r l) tab e in
+    (sFromU32 ids, tab1)
+
+private def bindVar : SymTab -> map.Map (Array u8) u32 -> Array u8 ->{Panic} (u32, (map.Map (Array u8) u32, SymTab)) =
+  \tab bound x.
+    let (id, tab1) = intern tab x in
+    (id, (mapPut x id bound, tab1))
+
+private def bindVars : SymTab -> map.Map (Array u8) u32 -> List (Array u8) ->{Panic} (List u32, (map.Map (Array u8) u32, SymTab)) =
+  \tab bound xs. case xs of
+    { Nil -> (Nil, (bound, tab))
+    | Cons(x, rest) ->
+        let (id, bt1) = bindVar tab bound x in let (b1, tab1) = bt1 in
+        let (ids, bt2) = bindVars tab1 b1 (unbox rest) in let (b2, tab2) = bt2 in
+        (Cons(id, box ids), (b2, tab2)) }
 
 -- Global names in a term; local variables (bound) may shadow them.
-def term : Res -> List (Array u8) -> Term ->{Diverge, Panic} Term =
-  \r bound tm. case tm of
-    { EVar(x) -> if checker.elem x bound then EVar(x) else EVar(plain r x)
-    | EProj(e, o) -> (case unbox e of
-        { EVar(q) -> (case r of
+private def term : SymTab -> Res -> map.Map (Array u8) u32 -> ps.Term ->{Diverge, Panic} (ir.Term, SymTab) =
+  \tab r bound tm. case tm of
+    { ps.EVar(x) -> case mapGet x bound of
+        { Some(id) -> (ir.EVar(id), tab)
+        | None -> let (id, tab1) = plainSym tab r x in (ir.EVar(id), tab1) }
+    | ps.EUnit -> (ir.EUnit, tab)
+    | ps.EBool(b) -> (ir.EBool(b), tab)
+    | ps.ENum(neg, mag, suf) ->
+        if nIsEmpty suf then (ir.ENum(neg, mag, sEmpty ()), tab)
+        else let (id, tab1) = intern tab suf in (ir.ENum(neg, mag, id), tab1)
+    | ps.EFloat(neg, m, e) -> (ir.EFloat(neg, m, e), tab)
+    | ps.EProj(e, o) -> (case unbox e of
+        { ps.EVar(q) -> (case r of
             { Res(sc, plainMap, quals, file) ->
-                if not (checker.elem q bound) && (mapHas q quals || nEqL q "prelude") then EVar(name r (nApp q (nCons '.' o)))
-                else EProj(box (EVar(q)), o) })
-        | e2 -> EProj(box (term r bound e2), o) })
-    | EAt(f, l, c, b) -> (case r of { Res(sc, plainMap, quals, file) -> EAt(file, l, c, box (term r bound (unbox b))) })
-    | ELam(x, t, b) -> ELam(x, ty r t, box (term r (Cons(x, box bound)) (unbox b)))
-    | EApp(f, a) -> EApp(box (term r bound (unbox f)), box (term r bound (unbox a)))
-    | ELet(x, e, b) -> ELet(x, box (term r bound (unbox e)), box (term r (Cons(x, box bound)) (unbox b)))
-    | ELetPair(x, y, e, b) -> ELetPair(x, y, box (term r bound (unbox e)), box (term r (Cons(x, box (Cons(y, box bound)))) (unbox b)))
-    | EVarIn(x, e, b) -> EVarIn(x, box (term r bound (unbox e)), box (term r (Cons(x, box bound)) (unbox b)))
-    | EAssign(x, e) -> EAssign(x, box (term r bound (unbox e)))
-    | ESeq(a, b) -> ESeq(box (term r bound (unbox a)), box (term r bound (unbox b)))
-    | EIf(c, a, b) -> EIf(box (term r bound (unbox c)), box (term r bound (unbox a)), box (term r bound (unbox b)))
-    | EPrim(op, a, b) -> EPrim(op, box (term r bound (unbox a)), box (term r bound (unbox b)))
-    | EConvert(to, e) -> EConvert(if isPrimConv to then to else name r to, box (term r bound (unbox e)))
-    | EBox(e) -> EBox(box (term r bound (unbox e)))
-    | EUnbox(e) -> EUnbox(box (term r bound (unbox e)))
-    | EPair(a, b) -> EPair(box (term r bound (unbox a)), box (term r bound (unbox b)))
-    | ECon(c, tys, args) -> ECon(name r c, box (map (\t. ty r t) (unbox tys)), box (map (\a. term r bound a) (unbox args)))
-    | ECase(e, alts) -> ECase(box (term r bound (unbox e)),
-        box (map (\al. case al of { Alt(c, xs, b) -> Alt(if nEqL c "_" then c else name r c, xs, term r (append xs bound) b) }) (unbox alts)))
-    | EHandle(l, e, cs) -> EHandle(name r l, box (term r bound (unbox e)),
-        box (map (\al. case al of { Alt(op, xs, b) -> Alt(plain r op, xs, term r (append xs bound) b) }) (unbox cs)))
-    | ECocase(d, tys, bs) -> ECocase(name r d, box (map (\t. ty r t) (unbox tys)),
-        box (map (\al. case al of { Alt(o, xs, b) -> Alt(o, xs, term r bound b) }) (unbox bs)))
-    | ETyApp(f, tys) -> ETyApp(name r f, box (map (\t. ty r t) (unbox tys)))
-    | EBits(b, fs) -> EBits(name r b, box (map (\al. case al of { Alt(f, xs, e) -> Alt(f, xs, term r bound e) }) (unbox fs)))
-    | _ -> tm }
+                if not (mapHas q bound) && (mapHas q quals || nEqL q "prelude")
+                then let (id, tab1) = nameSym tab r (nApp q (nCons '.' o)) in (ir.EVar(id), tab1)
+                else
+                  let (qid, tab1) = case mapGet q bound of { Some(id) -> (id, tab) | None -> plainSym tab r q } in
+                  let (oid, tab2) = intern tab1 o in
+                  (ir.EProj(box (ir.EVar(qid)), oid), tab2) })
+        | e2 ->
+            let (e3, tab1) = term tab r bound e2 in
+            let (oid, tab2) = intern tab1 o in
+            (ir.EProj(box e3, oid), tab2) })
+    | ps.EAt(f, l, c, b) -> (case r of
+        { Res(sc, plainMap, quals, file) ->
+            let (b2, tab1) = term tab r bound (unbox b) in
+            (ir.EAt(file, l, c, box b2), tab1) })
+    | ps.ELam(x, t, b) ->
+        let (t2, tab1) = ty tab r t in
+        let (xid, bt) = bindVar tab1 bound x in let (bound2, tab2) = bt in
+        let (b2, tab3) = term tab2 r bound2 (unbox b) in
+        (ir.ELam(xid, t2, box b2), tab3)
+    | ps.EApp(f, a) ->
+        let (f2, tab1) = term tab r bound (unbox f) in
+        let (a2, tab2) = term tab1 r bound (unbox a) in
+        (ir.EApp(box f2, box a2), tab2)
+    | ps.ELet(x, e, b) ->
+        let (e2, tab1) = term tab r bound (unbox e) in
+        let (xid, bt) = bindVar tab1 bound x in let (bound2, tab2) = bt in
+        let (b2, tab3) = term tab2 r bound2 (unbox b) in
+        (ir.ELet(xid, box e2, box b2), tab3)
+    | ps.ELetPair(x, y, e, b) ->
+        let (e2, tab1) = term tab r bound (unbox e) in
+        let (xid, bt1) = bindVar tab1 bound x in let (b1, tab2) = bt1 in
+        let (yid, bt2) = bindVar tab2 b1 y in let (b2, tab3) = bt2 in
+        let (body2, tab4) = term tab3 r b2 (unbox b) in
+        (ir.ELetPair(xid, yid, box e2, box body2), tab4)
+    | ps.EVarIn(x, e, b) ->
+        let (e2, tab1) = term tab r bound (unbox e) in
+        let (xid, bt) = bindVar tab1 bound x in let (bound2, tab2) = bt in
+        let (b2, tab3) = term tab2 r bound2 (unbox b) in
+        (ir.EVarIn(xid, box e2, box b2), tab3)
+    | ps.EAssign(x, e) ->
+        let (xid, tab1) = case mapGet x bound of { Some(id) -> (id, tab) | None -> intern tab x } in
+        let (e2, tab2) = term tab1 r bound (unbox e) in
+        (ir.EAssign(xid, box e2), tab2)
+    | ps.ESeq(a, b) ->
+        let (a2, tab1) = term tab r bound (unbox a) in
+        let (b2, tab2) = term tab1 r bound (unbox b) in
+        (ir.ESeq(box a2, box b2), tab2)
+    | ps.EIf(c, a, b) ->
+        let (c2, tab1) = term tab r bound (unbox c) in
+        let (a2, tab2) = term tab1 r bound (unbox a) in
+        let (b2, tab3) = term tab2 r bound (unbox b) in
+        (ir.EIf(box c2, box a2, box b2), tab3)
+    | ps.EPrim(op, a, b) ->
+        let (oid, tab1) = intern tab op in
+        let (a2, tab2) = term tab1 r bound (unbox a) in
+        let (b2, tab3) = term tab2 r bound (unbox b) in
+        (ir.EPrim(oid, box a2, box b2), tab3)
+    | ps.EConvert(to, e) ->
+        let (tid, tab1) = if isPrimConv to then intern tab to else nameSym tab r to in
+        let (e2, tab2) = term tab1 r bound (unbox e) in
+        (ir.EConvert(tid, box e2), tab2)
+    | ps.EBox(e) -> let (e2, tab1) = term tab r bound (unbox e) in (ir.EBox(box e2), tab1)
+    | ps.EUnbox(e) -> let (e2, tab1) = term tab r bound (unbox e) in (ir.EUnbox(box e2), tab1)
+    | ps.EPair(a, b) ->
+        let (a2, tab1) = term tab r bound (unbox a) in
+        let (b2, tab2) = term tab1 r bound (unbox b) in
+        (ir.EPair(box a2, box b2), tab2)
+    | ps.ECon(c, tys, args) ->
+        let (cid, tab1) = nameSym tab r c in
+        let (tys2, tab2) = mapTab (\tb t. ty tb r t) tab1 (unbox tys) in
+        let (args2, tab3) = mapTab (\tb a. term tb r bound a) tab2 (unbox args) in
+        (ir.ECon(cid, box tys2, box args2), tab3)
+    | ps.ECase(e, alts) ->
+        let (e2, tab1) = term tab r bound (unbox e) in
+        let (alts2, tab2) = mapTab (\tb al. case al of
+          { ps.Alt(c, xs, b) ->
+              let (cid, tb1) = if nEqL c "_" then (sUnderscore (), tb) else nameSym tb r c in
+              let (xids, bt) = bindVars tb1 bound xs in let (bound2, tb2) = bt in
+              let (b2, tb3) = term tb2 r bound2 b in
+              (ir.Alt(cid, xids, b2), tb3) }) tab1 (unbox alts) in
+        (ir.ECase(box e2, box alts2), tab2)
+    | ps.EHandle(l, e, cs) ->
+        let (lid, tab1) = nameSym tab r l in
+        let (e2, tab2) = term tab1 r bound (unbox e) in
+        let (cs2, tab3) = mapTab (\tb al. case al of
+          { ps.Alt(op, xs, b) ->
+              let (oid, tb1) = plainSym tb r op in
+              let (xids, bt) = bindVars tb1 bound xs in let (bound2, tb2) = bt in
+              let (b2, tb3) = term tb2 r bound2 b in
+              (ir.Alt(oid, xids, b2), tb3) }) tab2 (unbox cs) in
+        (ir.EHandle(lid, box e2, box cs2), tab3)
+    | ps.ECocase(d, tys, bs) ->
+        let (did, tab1) = nameSym tab r d in
+        let (tys2, tab2) = mapTab (\tb t. ty tb r t) tab1 (unbox tys) in
+        let (bs2, tab3) = mapTab (\tb al. case al of
+          { ps.Alt(o, xs, b) ->
+              let (oid, tb1) = intern tb o in
+              let (xids, tb2) = internList tb1 xs in
+              let (b2, tb3) = term tb2 r bound b in
+              (ir.Alt(oid, xids, b2), tb3) }) tab2 (unbox bs) in
+        (ir.ECocase(did, box tys2, box bs2), tab3)
+    | ps.ETyApp(f, tys) ->
+        let (fid, tab1) = nameSym tab r f in
+        let (tys2, tab2) = mapTab (\tb t. ty tb r t) tab1 (unbox tys) in
+        (ir.ETyApp(fid, box tys2), tab2)
+    | ps.EBorrow(x) ->
+        let (xid, tab1) = case mapGet x bound of { Some(id) -> (id, tab) | None -> intern tab x } in
+        (ir.EBorrow(xid), tab1)
+    | ps.EBorrowMut(x) ->
+        let (xid, tab1) = case mapGet x bound of { Some(id) -> (id, tab) | None -> intern tab x } in
+        (ir.EBorrowMut(xid), tab1)
+    | ps.EBits(b, fs) ->
+        let (bid, tab1) = nameSym tab r b in
+        let (fs2, tab2) = mapTab (\tb al. case al of
+          { ps.Alt(f, xs, e) ->
+              let (fid, tb1) = intern tb f in
+              let (xids, tb2) = internList tb1 xs in
+              let (e2, tb3) = term tb2 r bound e in
+              (ir.Alt(fid, xids, e2), tb3) }) tab1 (unbox fs) in
+        (ir.EBits(bid, box fs2), tab2) }
 
-def ctors : Res -> Bool -> List Ctor ->{Diverge, Panic} List Ctor =
-  \r rename cs. map (\c. case c of { Ctor(n, ts) -> Ctor(if rename then plain r n else n, map (\t. ty r t) ts) }) cs
+private def ctors : SymTab -> Res -> Bool -> List ps.Ctor ->{Diverge, Panic} (List ir.Ctor, SymTab) =
+  \tab r rename cs. mapTab (\tb c. case c of
+    { ps.Ctor(n, ts) ->
+        let (nid, tb1) = if rename then plainSym tb r n else intern tb n in
+        let (ts2, tb2) = mapTab (\tb2 t. ty tb2 r t) tb1 ts in
+        (ir.Ctor(nid, ts2), tb2) }) tab cs
 
-def decl : Res -> Decl ->{Diverge, Panic} Decl =
-  \r d. case d of
-    { DData(lin, n, ps, cs) -> DData(lin, plain r n, ps, ctors r true cs)
-    | DCodata(n, ps, os) -> DCodata(plain r n, ps, ctors r false os)
-    | DEffect(l, ops) -> DEffect(plain r l, ctors r true ops)
-    | DDef(f, t, e) -> DDef(plain r f, ty r t, term r Nil e)
-    | DBitdata(n, it, fs) -> DBitdata(plain r n, it, fs)
-    | DCell(n, it, isArr, len, v) -> DCell(plain r n, it, isArr, len, v)
-    | DQueue(n, dn, len) -> DQueue(plain r n, name r dn, len)
-    | DRange(n, it, loNeg, lo, hiNeg, hi) -> DRange(plain r n, it, loNeg, lo, hiNeg, hi) }
+private def fields : SymTab -> List ps.Field ->{Panic} (List ir.Field, SymTab) =
+  \tab fs. mapTab (\tb f. case f of
+    { ps.Field(n, off, w) -> let (nid, tb1) = intern tb n in (ir.Field(nid, off, w), tb1) }) tab fs
+
+private def decl : SymTab -> Res -> ps.Decl ->{Diverge, Panic} (ir.Decl, SymTab) =
+  \tab r d. case d of
+    { ps.DData(lin, n, ps0, cs) ->
+        let (nid, tab1) = plainSym tab r n in
+        let (ps2, tab2) = internList tab1 ps0 in
+        let (cs2, tab3) = ctors tab2 r true cs in
+        (ir.DData(lin, nid, ps2, cs2), tab3)
+    | ps.DCodata(n, ps0, os) ->
+        let (nid, tab1) = plainSym tab r n in
+        let (ps2, tab2) = internList tab1 ps0 in
+        let (os2, tab3) = ctors tab2 r false os in
+        (ir.DCodata(nid, ps2, os2), tab3)
+    | ps.DEffect(l, ops) ->
+        let (lid, tab1) = plainSym tab r l in
+        let (ops2, tab2) = ctors tab1 r true ops in
+        (ir.DEffect(lid, ops2), tab2)
+    | ps.DDef(f, t, e) ->
+        let (fid, tab1) = plainSym tab r f in
+        let (t2, tab2) = ty tab1 r t in
+        let (e2, tab3) = term tab2 r map.Tip e in
+        (ir.DDef(fid, t2, e2), tab3)
+    | ps.DBitdata(n, it, fs) ->
+        let (nid, tab1) = plainSym tab r n in
+        let (itid, tab2) = intern tab1 it in
+        let (fs2, tab3) = fields tab2 fs in
+        (ir.DBitdata(nid, itid, fs2), tab3)
+    | ps.DCell(n, it, isArr, len, v) ->
+        let (nid, tab1) = plainSym tab r n in
+        let (itid, tab2) = intern tab1 it in
+        (ir.DCell(nid, itid, isArr, len, v), tab2)
+    | ps.DQueue(n, dn, len) ->
+        let (nid, tab1) = plainSym tab r n in
+        let (did, tab2) = nameSym tab1 r dn in
+        (ir.DQueue(nid, did, len), tab2)
+    | ps.DRange(n, it, loNeg, lo, hiNeg, hi) ->
+        let (nid, tab1) = plainSym tab r n in
+        let (itid, tab2) = intern tab1 it in
+        (ir.DRange(nid, itid, loNeg, lo, hiNeg, hi), tab2) }
 
 def isPrimConv : Array u8 ->{Diverge} Bool =
-  \t. checker.elem t (nSplit "i8 i16 i32 i64 u8 u16 u32 u64 usize f64")
+  \t. elemName t (nSplit "i8 i16 i32 i64 u8 u16 u32 u64 usize f64")
 
--- A module's declarations and main, under program-wide names.
-def resolve : Scope -> (Array u8, (Array u8, Module)) ->{Diverge, Panic} (List Decl, Option Term) =
-  \sc nm. let (self, pm) = nm in let (path, m) = pm in case m of
-    { Module(imps, ds, entry) ->
+private def addPlainNames : SymTab -> Scope -> Array u8 -> Bool -> List (Array u8) -> map.Map (Array u8) u32 ->{Diverge, Panic} (map.Map (Array u8) u32, SymTab) =
+  \tab sc modName priv ns acc. case ns of
+    { Nil -> (acc, tab)
+    | Cons(n, rest) ->
+        let (id, tab1) = intern tab (internal sc modName priv n) in
+        addPlainNames tab1 sc modName priv (unbox rest) (mapPut n id acc) }
+
+private def filterL : forall (a : Free) 'e. (a ->{'e} Bool) -> List a ->{'e} List a =
+  \f xs. case xs of { Nil -> Nil | Cons(x, rest) -> if f x then Cons(x, box (filterL f (unbox rest))) else filterL f (unbox rest) }
+
+private def addImportedNames : SymTab -> Scope -> map.Map (Array u8) Bool -> map.Map (Array u8) i64 -> map.Map (Array u8) (List (Array u8)) -> List (Array u8) -> map.Map (Array u8) u32 ->{Diverge, Panic} (map.Map (Array u8) u32, SymTab) =
+  \tab sc pre counts pubs mods acc. case mods of
+    { Nil -> (acc, tab)
+    | Cons(modName, rest) ->
+        let filtered = filterL (\n. not (mapHas n pre) && (case mapGet n counts of { Some(k) -> k == 1 | None -> false })) (namesOf modName pubs) in
+        let (acc1, tab1) = addPlainNames tab sc modName false filtered acc in
+        addImportedNames tab1 sc pre counts pubs (unbox rest) acc1 }
+
+private def addOwnDecls : SymTab -> Scope -> Array u8 -> List (Bool, ps.Decl) -> map.Map (Array u8) u32 ->{Diverge, Panic} (map.Map (Array u8) u32, SymTab) =
+  \tab sc self ds acc. case ds of
+    { Nil -> (acc, tab)
+    | Cons(pd, rest) ->
+        let (p, d) = pd in
+        let (acc1, tab1) = addPlainNames tab sc self p (declaredP d) acc in
+        addOwnDecls tab1 sc self (unbox rest) acc1 }
+
+-- A module's declarations and main, under program-wide interned u32 names.
+private def resolve : SymTab -> Scope -> (Array u8, (Array u8, ps.Module)) ->{Diverge, Panic} ((List ir.Decl, Option ir.Term), SymTab) =
+  \tab sc nm. let (self, pm) = nm in let (path, m) = pm in case m of
+    { ps.Module(imps, ds, entry) ->
         let imported = map (\iq. let (i, q) = iq in i) imps in
-        let impMap = case sc of
+        let (impMap, tab1) = case sc of
           { Scope(pubs, dupPubs, pre, entryMod) ->
               let counts = foldl (\acc modName.
                 foldl (\a n. mapPut n (case mapGet n a of { Some(k) -> k +% 1 | None -> 1 }) a) acc (namesOf modName pubs)) map.Tip imported in
-              foldl (\acc modName.
-                foldl (\a n.
-                  if not (mapHas n pre) && (case mapGet n counts of { Some(k) -> k == 1 | None -> false })
-                  then mapPut n (internal sc modName false n) a
-                  else a) acc (namesOf modName pubs)) map.Tip imported } in
-        let plainMap = foldl (\acc pd. let (p, d) = pd in
-          foldl (\a n. mapPut n (internal sc self p n) a) acc (checker.declared d)) impMap ds in
+              addImportedNames tab sc pre counts pubs imported map.Tip } in
+        let (plainMap, tab2) = addOwnDecls tab1 sc self ds impMap in
         let quals = foldl (\acc iq. let (i, q) = iq in mapPut q i acc) map.Tip imps in
-        let r = Res(sc, plainMap, quals, path) in
-        (checker.parMapList (\pd. let (p, d) = pd in decl r d) ds, case entry of { Some(e) -> Some(term r Nil e) | None -> None }) }
+        let (fileSym, tab3) = intern tab2 path in
+        let r = Res(sc, plainMap, quals, fileSym) in
+        let (ds2, tab4) = mapTab (\tb pd. let (p, d) = pd in decl tb r d) tab3 ds in
+        let (entry2, tab5) = case entry of
+          { Some(e) -> let (e2, tb) = term tab4 r map.Tip e in (Some(e2), tb)
+          | None -> (None, tab4) } in
+        ((ds2, entry2), tab5) }
 
-def namesBy : Bool -> List (Array u8, (Array u8, Module)) ->{Diverge} List (Array u8, List (Array u8)) =
+def namesBy : Bool -> List (Array u8, (Array u8, ps.Module)) ->{Diverge} List (Array u8, List (Array u8)) =
   \priv ms. map (\nm. let (n, pm) = nm in let (path, m) = pm in case m of
-    { Module(imps, ds, entry) -> (n, checker.sFrom (checker.concatMap (\pd. let (p, d) = pd in if p == priv then checker.declared d else Nil) ds)) }) ms
+    { ps.Module(imps, ds, entry) -> (n, dedupNames (concatMapL (\pd. let (p, d) = pd in if p == priv then declaredP d else Nil) ds)) }) ms
 
 -- The file name without directory and .kl: the entry module's name.
 def baseName : List u8 ->{Diverge} List u8 =
@@ -224,41 +460,44 @@ def baseName : List u8 ->{Diverge} List u8 =
 def dropN : forall (a : Free). i64 -> List a ->{Diverge} List a =
   \n xs. if n <= 0 then xs else (case xs of { Nil -> Nil | Cons(x, rest) -> dropN (n -% 1) (unbox rest) })
 
--- A program from its entry file: the prelude's declarations, every module's declarations
--- under program-wide names, and the entry's main; or why it couldn't be loaded.
-def programOf : List u8 ->{Files, Diverge, Panic} Result (List Decl, (List (Bool, Decl), Option Term)) (List u8) =
+-- A program from its entry file: (symtab, (prelude decls, (module decls, entry main))).
+def programOf : List u8 ->{Files, Diverge, Panic} Result (SymTab, (List ir.Decl, (List (Bool, ir.Decl), Option ir.Term))) (List u8) =
   \path. programWith path Nil None
 
 -- The same with declarations added to the entry module and, when given, another main (the
 -- REPL's input). With no path the entry is an empty module, repl.
-def programWith : List u8 -> List (Bool, Decl) -> Option Term ->{Files, Diverge, Panic} Result (List Decl, (List (Bool, Decl), Option Term)) (List u8) =
+def programWith : List u8 -> List (Bool, ps.Decl) -> Option ps.Term ->{Files, Diverge, Panic} Result (SymTab, (List ir.Decl, (List (Bool, ir.Decl), Option ir.Term))) (List u8) =
   \path extra main2. case load "selfhost/prelude.kl" of
     { Err(e) -> Err(e)
     | Ok(pre) -> case pre of
-        { Module(pimps, pds, pentry) ->
-            let entry = nb (if checker.isNil path then "repl" else baseName path) in
-            let found = if checker.isNil path then Ok(Cons((nb "repl", (nb "repl.kl", Module(Nil, Nil, None))), box Nil)) else visit (dirOf path) Nil entry path Nil in
+        { ps.Module(pimps, pds, pentry) ->
+            let entry = nb (if isNilL path then "repl" else baseName path) in
+            let found = if isNilL path then Ok(Cons((nb "repl", (nb "repl.kl", ps.Module(Nil, Nil, None))), box Nil)) else visit (dirOf path) Nil entry path Nil in
             case found of
             { Err(e) -> Err(e)
             | Ok(ms0) ->
                 let ms = map (\nm. let (n, pm) = nm in let (fp, m) = pm in
-                  if nEq n entry then (case m of { Module(imps, ds, own) -> (n, (fp, Module(imps, append ds extra, case main2 of { Some(e) -> Some(e) | None -> own }))) })
+                  if nEq n entry then (case m of { ps.Module(imps, ds, own) -> (n, (fp, ps.Module(imps, append ds extra, case main2 of { Some(e) -> Some(e) | None -> own }))) })
                   else nm) ms0 in
-                let lib = map (\pd. let (priv, d) = pd in d) pds in
+                let libP = map (\pd. let (priv, d) = pd in d) pds in
                 let pubList = namesBy false ms in
                 let pubsMap = foldl (\acc mn. let (m, xs) = mn in mapPut m xs acc) map.Tip pubList in
-                let preMap = foldl (\acc n. mapPut n true acc) map.Tip (checker.concatMap checker.declared lib) in
+                let preMap = foldl (\acc n. mapPut n true acc) map.Tip (concatMapL declaredP libP) in
                 let sc = Scope(pubsMap, dupPubsOf pubList, preMap, entry) in
-                let resolved = map (\nm. resolve sc nm) ms in
-                let decls = checker.concatMap (\dm. let (ds, m) = dm in map (\d. (false, d)) ds) resolved in
-                let mains = checker.concatMap (\dm. let (ds, m) = dm in case m of { Some(e) -> Cons(e, box Nil) | None -> Nil }) resolved in
-                Ok((lib, (decls, case mains of { Cons(e, rest) -> Some(e) | Nil -> None }))) } } }
+                let tab0 = emptySymTab () in
+                let (preFile, tab1) = intern tab0 (nb "selfhost/prelude.kl") in
+                let preRes = Res(sc, map.Tip, map.Tip, preFile) in
+                let (lib, tab2) = mapTab (\tb d. decl tb preRes d) tab1 libP in
+                let (resolved, tab3) = mapTab (\tb nm. resolve tb sc nm) tab2 ms in
+                let decls = concatMapL (\dm. let (ds, m) = dm in map (\d. (false, d)) ds) resolved in
+                let mains = concatMapL (\dm. let (ds, m) = dm in case m of { Some(e) -> Cons(e, box Nil) | None -> Nil }) resolved in
+                Ok((freezeSymTab tab3, (lib, (decls, case mains of { Cons(e, rest) -> Some(e) | Nil -> None })))) } } }
 
 -- Source text typed at a prompt, parsed as a module, or the parse error.
-def parseText : List u8 ->{Diverge, Panic} Result Module (List u8) = \text. parseTextAt text 1
+def parseText : List u8 ->{Diverge, Panic} Result ps.Module (List u8) = \text. parseTextAt text 1
 
 -- The same, with the first character at this column (a prefix the user didn't type can
 -- start left of column 1).
-def parseTextAt : List u8 -> i64 ->{Diverge, Panic} Result Module (List u8) =
-  \text col. let (m, ts) = parser.parse (lexer.lex text 1 col) in
-    case parser.tok ts of { Error(msg) -> Err(msg) | _ -> Ok(m) }
+def parseTextAt : List u8 -> i64 ->{Diverge, Panic} Result ps.Module (List u8) =
+  \text col. let (m, ts) = ps.parse (lexer.lex text 1 col) in
+    case ps.tok ts of { Error(msg) -> Err(msg) | _ -> Ok(m) }

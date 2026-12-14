@@ -1,0 +1,33 @@
+-- Interned-symbol AST (u32 names) shared by the self-hosted checker, evaluator, and backend.
+-- Uses the same constructor names as parser.kl so checker.kl / eval.kl pattern matches stay clean.
+
+data Ty =
+    TUnit | TBool | TInt(u32) | TVar(u32) | THole
+  | TFun(Box Ty, List u32, Box Ty) | TLFun(Box Ty, List u32, Box Ty)
+  | TData(u32, Box (List Ty)) | TBox(Box Ty) | TPair(Box Ty, Box Ty)
+  | TForall(List (u32, u32), List u32, Box Ty) | TRef(Box Ty) | TMut(Box Ty)
+
+data Term =
+    EVar(u32) | EUnit | EBool(Bool) | ENum(Bool, u64, u32) | EFloat(Bool, u64, i64)
+  | EConvert(u32, Box Term) | EPrim(u32, Box Term, Box Term)
+  | EIf(Box Term, Box Term, Box Term) | ELam(u32, Ty, Box Term) | EApp(Box Term, Box Term)
+  | ELet(u32, Box Term, Box Term) | ELetPair(u32, u32, Box Term, Box Term)
+  | EVarIn(u32, Box Term, Box Term) | EAssign(u32, Box Term) | ESeq(Box Term, Box Term)
+  | ECon(u32, Box (List Ty), Box (List Term)) | ECase(Box Term, Box (List Alt))
+  | EBox(Box Term) | EUnbox(Box Term) | EPair(Box Term, Box Term)
+  | EHandle(u32, Box Term, Box (List Alt)) | ECocase(u32, Box (List Ty), Box (List Alt))
+  | ETyApp(u32, Box (List Ty)) | EProj(Box Term, u32)
+  | EBorrow(u32) | EBorrowMut(u32) | EBits(u32, Box (List Alt))
+  | EAt(u32, i64, i64, Box Term)
+
+data Alt = Alt(u32, List u32, Term)
+
+data Ctor = Ctor(u32, List Ty)
+
+data Field = Field(u32, u64, u64)
+
+data Decl =
+    DData(Bool, u32, List u32, List Ctor) | DCodata(u32, List u32, List Ctor)
+  | DEffect(u32, List Ctor) | DDef(u32, Ty, Term) | DBitdata(u32, u32, List Field)
+  | DCell(u32, u32, Bool, u64, u64) | DQueue(u32, u32, u64)
+  | DRange(u32, u32, Bool, u64, Bool, u64)

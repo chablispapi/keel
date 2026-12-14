@@ -1,0 +1,299 @@
+-- Interned u32 symbols for the self-hosted front end, evaluator, and native backend.
+--
+-- Tag partition in the top 3 bits of a u32:
+--   0x00000000 .. 0x1FFFFFFF : regular interned symbols (0..126 are fixed well-known built-ins)
+--   0x20000000 .. 0x2FFFFFFF : interned effect variables ('e, 'a, ...; index in low 29 bits)
+--   0x30000000 .. 0x3FFFFFFF : synthetic queue cell symbols ((q & 0x3fffff) << 6 | slot)
+--   0x40000000 .. 0x7FFFFFFF : meta / unification variables (?n)
+--   0x80000000 .. 0xBFFFFFFF : fresh / renamed local binders (infer)
+--   0xC0000000 .. 0xFFFFFFFF : elaborated temporaries (elaborate)
+
+import std.string
+import std.map
+import name
+import ints
+
+data SymTab = SymTab(Array (Array u8), map.Map (Array u8) u32)
+
+-- Comparison & equality -----------------------------------------------------------------------
+
+def symEq : u32 -> u32 -> Bool = \a b. a == b
+
+def symCmp : u32 -> u32 -> Ordering =
+  \a b. if a < b then Less else if a == b then Equal else Greater
+
+-- Tag predicates & constructors ---------------------------------------------------------------
+
+def isEffVar : u32 -> Bool = \s. (s land 0xE0000000u32) == 0x20000000u32
+
+def isQueueCell : u32 -> Bool = \s. (s land 0xF0000000u32) == 0x30000000u32
+
+def isMeta : u32 -> Bool = \s. (s land 0xC0000000u32) == 0x40000000u32
+
+def isFresh : u32 -> Bool = \s. (s land 0xC0000000u32) == 0x80000000u32
+
+def isElab : u32 -> Bool = \s. (s land 0xC0000000u32) == 0xC0000000u32
+
+def mkMeta : i64 -> u32 = \n. 0x40000000u32 lor (n as u32)
+
+def mkFresh : i64 -> u32 = \n. 0x80000000u32 lor (n as u32)
+
+def mkElab : i64 -> u32 = \n. 0xC0000000u32 lor (n as u32)
+
+-- Queue synthetic cell slots: 0=head, 1=tail, 2=lost, 3=seen, 4=tag, 5+i=f_i.
+def queueCellSym : u32 -> i64 -> u32 =
+  \q slot. 0x30000000u32 lor (((q land 0x003fffffu32) lsl 6u32) lor ((slot as u32) land 63u32))
+
+-- Fixed well-known symbol IDs (0..126) --------------------------------------------------------
+
+def sEmpty : Unit -> u32 = \u. 0u32
+
+-- 1..10: integer widths and f64
+def sI8 : Unit -> u32 = \u. 1u32
+def sI16 : Unit -> u32 = \u. 2u32
+def sI32 : Unit -> u32 = \u. 3u32
+def sI64 : Unit -> u32 = \u. 4u32
+def sU8 : Unit -> u32 = \u. 5u32
+def sU16 : Unit -> u32 = \u. 6u32
+def sU32 : Unit -> u32 = \u. 7u32
+def sU64 : Unit -> u32 = \u. 8u32
+def sUsize : Unit -> u32 = \u. 9u32
+def sF64 : Unit -> u32 = \u. 10u32
+
+-- 11..34: primitive operators
+def sEq : Unit -> u32 = \u. 11u32
+def sLt : Unit -> u32 = \u. 12u32
+def sGe : Unit -> u32 = \u. 13u32
+def sFGe : Unit -> u32 = \u. 14u32
+def sAdd : Unit -> u32 = \u. 15u32
+def sSub : Unit -> u32 = \u. 16u32
+def sMul : Unit -> u32 = \u. 17u32
+def sDiv : Unit -> u32 = \u. 18u32
+def sRem : Unit -> u32 = \u. 19u32
+def sAddW : Unit -> u32 = \u. 20u32
+def sSubW : Unit -> u32 = \u. 21u32
+def sMulW : Unit -> u32 = \u. 22u32
+def sAddS : Unit -> u32 = \u. 23u32
+def sSubS : Unit -> u32 = \u. 24u32
+def sMulS : Unit -> u32 = \u. 25u32
+def sAddO : Unit -> u32 = \u. 26u32
+def sSubO : Unit -> u32 = \u. 27u32
+def sMulO : Unit -> u32 = \u. 28u32
+def sLand : Unit -> u32 = \u. 29u32
+def sLor : Unit -> u32 = \u. 30u32
+def sLxor : Unit -> u32 = \u. 31u32
+def sLsl : Unit -> u32 = \u. 32u32
+def sLsr : Unit -> u32 = \u. 33u32
+def sAsr : Unit -> u32 = \u. 34u32
+
+-- 35..46: built-in effects
+def sAlloc : Unit -> u32 = \u. 35u32
+def sNoAlloc : Unit -> u32 = \u. 36u32
+def sPanic : Unit -> u32 = \u. 37u32
+def sDiverge : Unit -> u32 = \u. 38u32
+def sIO : Unit -> u32 = \u. 39u32
+def sInput : Unit -> u32 = \u. 40u32
+def sFiles : Unit -> u32 = \u. 41u32
+def sNet : Unit -> u32 = \u. 42u32
+def sShared : Unit -> u32 = \u. 43u32
+def sThread : Unit -> u32 = \u. 44u32
+def sMMIO : Unit -> u32 = \u. 45u32
+def sHart : Unit -> u32 = \u. 46u32
+
+-- 47..60: built-in types, constructors, and kinds
+def sArray : Unit -> u32 = \u. 47u32
+def sOption : Unit -> u32 = \u. 48u32
+def sNone : Unit -> u32 = \u. 49u32
+def sSome : Unit -> u32 = \u. 50u32
+def sList : Unit -> u32 = \u. 51u32
+def sNil : Unit -> u32 = \u. 52u32
+def sCons : Unit -> u32 = \u. 53u32
+def sTask : Unit -> u32 = \u. 54u32
+def sSender : Unit -> u32 = \u. 55u32
+def sReceiver : Unit -> u32 = \u. 56u32
+def sUnit : Unit -> u32 = \u. 57u32
+def sBool : Unit -> u32 = \u. 58u32
+def sFree : Unit -> u32 = \u. 59u32
+def sLin : Unit -> u32 = \u. 60u32
+
+-- 61..126: built-in operations, specials, and cell/queue names
+def sUnderscore : Unit -> u32 = \u. 61u32
+def sMain : Unit -> u32 = \u. 62u32
+def sInterrupt : Unit -> u32 = \u. 63u32
+def sA : Unit -> u32 = \u. 64u32
+def sOut : Unit -> u32 = \u. 65u32
+def sPutc : Unit -> u32 = \u. 66u32
+def sGetc : Unit -> u32 = \u. 67u32
+def sRead8 : Unit -> u32 = \u. 68u32
+def sRead32 : Unit -> u32 = \u. 69u32
+def sWrite8 : Unit -> u32 = \u. 70u32
+def sWrite32 : Unit -> u32 = \u. 71u32
+def sCsrRead : Unit -> u32 = \u. 72u32
+def sCsrSet : Unit -> u32 = \u. 73u32
+def sWfi : Unit -> u32 = \u. 74u32
+def sCellLoad : Unit -> u32 = \u. 75u32
+def sCellStore : Unit -> u32 = \u. 76u32
+def sOpenFile : Unit -> u32 = \u. 77u32
+def sReadByte : Unit -> u32 = \u. 78u32
+def sCloseFile : Unit -> u32 = \u. 79u32
+def sCreateFile : Unit -> u32 = \u. 80u32
+def sAppendFile : Unit -> u32 = \u. 81u32
+def sWriteBytes : Unit -> u32 = \u. 82u32
+def sReadAllBytes : Unit -> u32 = \u. 83u32
+def sTcpListen : Unit -> u32 = \u. 84u32
+def sSockPort : Unit -> u32 = \u. 85u32
+def sTcpAccept : Unit -> u32 = \u. 86u32
+def sTcpConnect : Unit -> u32 = \u. 87u32
+def sSockSend : Unit -> u32 = \u. 88u32
+def sSockRecv : Unit -> u32 = \u. 89u32
+def sSockClose : Unit -> u32 = \u. 90u32
+def sPollWait : Unit -> u32 = \u. 91u32
+def sClockMs : Unit -> u32 = \u. 92u32
+def sArena : Unit -> u32 = \u. 93u32
+def sPar : Unit -> u32 = \u. 94u32
+def sParMap : Unit -> u32 = \u. 95u32
+def sThreadSpawn : Unit -> u32 = \u. 96u32
+def sThreadJoin : Unit -> u32 = \u. 97u32
+def sChanNew : Unit -> u32 = \u. 98u32
+def sChanSend : Unit -> u32 = \u. 99u32
+def sChanClose : Unit -> u32 = \u. 100u32
+def sChanRecv : Unit -> u32 = \u. 101u32
+def sArrayEmpty : Unit -> u32 = \u. 102u32
+def sArrayNew : Unit -> u32 = \u. 103u32
+def sArrayLength : Unit -> u32 = \u. 104u32
+def sArrayGet : Unit -> u32 = \u. 105u32
+def sArraySet : Unit -> u32 = \u. 106u32
+def sArrayPush : Unit -> u32 = \u. 107u32
+def sArrayPop : Unit -> u32 = \u. 108u32
+def sArrayCompare : Unit -> u32 = \u. 109u32
+def sFloatSqrt : Unit -> u32 = \u. 110u32
+def sFloatToBits : Unit -> u32 = \u. 111u32
+def sFloatFromBits : Unit -> u32 = \u. 112u32
+def sFloatExp : Unit -> u32 = \u. 113u32
+def sFloatLog : Unit -> u32 = \u. 114u32
+def sFloatPow : Unit -> u32 = \u. 115u32
+def sFloatSin : Unit -> u32 = \u. 116u32
+def sFloatCos : Unit -> u32 = \u. 117u32
+def sFloatFloor : Unit -> u32 = \u. 118u32
+def sGet : Unit -> u32 = \u. 119u32
+def sSet : Unit -> u32 = \u. 120u32
+def sGetAt : Unit -> u32 = \u. 121u32
+def sSetAt : Unit -> u32 = \u. 122u32
+def sPost : Unit -> u32 = \u. 123u32
+def sReceive : Unit -> u32 = \u. 124u32
+def sLost : Unit -> u32 = \u. 125u32
+def sEmptyCtor : Unit -> u32 = \u. 126u32
+def sRaw : Unit -> u32 = \u. 127u32
+
+def symTemp : i64 -> u32 = \k. 0xF0000000u32 lor (k as u32)
+
+-- Fast O(1) classifiers on well-known IDs -----------------------------------------------------
+
+def isIntSym : u32 -> Bool = \s. s >= 1u32 && s <= 9u32
+
+def isPrimConvSym : u32 -> Bool = \s. s >= 1u32 && s <= 10u32
+
+def symIsSigned : u32 -> Bool = \s. s >= 1u32 && s <= 4u32
+
+def symIntBits : u32 -> i64 =
+  \s. if s == 1u32 || s == 5u32 then 8
+      else if s == 2u32 || s == 6u32 then 16
+      else if s == 3u32 || s == 7u32 then 32
+      else 64
+
+def symWidthOf : u32 -> W = \s. W(symIsSigned s, symIntBits s)
+
+def isCheckedArithSym : u32 -> Bool = \s. s >= 15u32 && s <= 19u32
+
+def isOptArithSym : u32 -> Bool = \s. s >= 26u32 && s <= 28u32
+
+def isArithOrBitSym : u32 -> Bool =
+  \s. (s >= 15u32 && s <= 25u32) || (s >= 29u32 && s <= 33u32)
+
+def isSpecialSym : u32 -> Bool = \s. s >= 93u32 && s <= 118u32
+
+def toWrapOpSym : u32 -> u32 =
+  \op. if op == 15u32 then 20u32
+       else if op == 16u32 then 21u32
+       else if op == 17u32 then 22u32
+       else op
+
+-- Return (base op char: '+' '-' '*' '/' '%', mode char: 0 '%' '|' '?') for arithmetic ops.
+def symArithInfo : u32 -> Option (u8, u8) =
+  \op.
+    if op == 15u32 then Some(('+', 0u8))
+    else if op == 16u32 then Some(('-', 0u8))
+    else if op == 17u32 then Some(('*', 0u8))
+    else if op == 18u32 then Some(('/', 0u8))
+    else if op == 19u32 then Some(('%', 0u8))
+    else if op == 20u32 then Some(('+', '%'))
+    else if op == 21u32 then Some(('-', '%'))
+    else if op == 22u32 then Some(('*', '%'))
+    else if op == 23u32 then Some(('+', '|'))
+    else if op == 24u32 then Some(('-', '|'))
+    else if op == 25u32 then Some(('*', '|'))
+    else if op == 26u32 then Some(('+', '?'))
+    else if op == 27u32 then Some(('-', '?'))
+    else if op == 28u32 then Some(('*', '?'))
+    else None
+
+-- Table initialization, interning, and display ------------------------------------------------
+
+private def initBuiltinList : Unit ->{Diverge} List (Array u8) =
+  \u. Cons(nEmpty (), box (nSplit
+    "i8 i16 i32 i64 u8 u16 u32 u64 usize f64 == < %ge >= + - * / % +% -% *% +| -| *| +? -? *? land lor lxor lsl lsr asr Alloc !Alloc Panic Diverge IO Input Files Net Shared Thread MMIO Hart Array Option None Some List Nil Cons Task Sender Receiver Unit Bool Free Lin _ main interrupt a out putc getc read8 read32 write8 write32 csrRead csrSet wfi %cellLoad %cellStore openFile readByte closeFile createFile appendFile writeBytes readAllBytes tcpListen sockPort tcpAccept tcpConnect sockSend sockRecv sockClose pollWait clockMs arena par parMap threadSpawn threadJoin chanNew chanSend chanClose chanRecv arrayEmpty arrayNew arrayLength arrayGet arraySet arrayPush arrayPop arrayCompare floatSqrt floatToBits floatFromBits floatExp floatLog floatPow floatSin floatCos floatFloor get set getAt setAt post receive Lost Empty raw"))
+
+private def internRaw : SymTab -> Array u8 ->{Panic} (u32, SymTab) =
+  \tab s. case tab of
+    { SymTab(arr, m) -> case map.lookup nCmp s m of
+        { Some(id) -> (id, SymTab(arr, m))
+        | None ->
+            let idx = (arrayLength arr) as u32 in
+            let id = if nStartsWith '\'' s then idx lor 0x20000000u32 else idx in
+            (id, SymTab(arrayPush arr s, map.insert nCmp s id m)) } }
+
+def intern : SymTab -> Array u8 ->{Panic} (u32, SymTab) = \tab s. internRaw tab s
+
+-- Drop the reverse-lookup map once interning is finished (before parallel checking).
+def freezeSymTab : SymTab -> SymTab =
+  \tab. case tab of { SymTab(arr, m) -> SymTab(arr, map.Tip) }
+
+def internList : SymTab -> List (Array u8) ->{Panic} (List u32, SymTab) =
+  \tab xs. case xs of
+    { Nil -> (Nil, tab)
+    | Cons(x, rest) ->
+        let (id, tab1) = internRaw tab x in
+        let (ids, tab2) = internList tab1 (unbox rest) in
+        (Cons(id, box ids), tab2) }
+
+private def seedTab : SymTab -> List (Array u8) ->{Panic} SymTab =
+  \tab xs. case xs of
+    { Nil -> tab
+    | Cons(x, rest) -> let (id, tab1) = internRaw tab x in seedTab tab1 (unbox rest) }
+
+def emptySymTab : Unit ->{Diverge, Panic} SymTab =
+  \u. seedTab (SymTab(arrayEmpty, map.Tip)) (initBuiltinList ())
+
+def symBytes : SymTab -> u32 ->{Diverge, Panic} Array u8 =
+  \tab s.
+    if isMeta s then nCons '?' (nb (string.fromInt ((s land 0x3fffffffu32) as i64)))
+    else if isFresh s then nApp (nb "_v") (nb (string.fromInt ((s land 0x3fffffffu32) as i64)))
+    else if isElab s then nApp (nb "_e") (nb (string.fromInt ((s land 0x3fffffffu32) as i64)))
+    else if isQueueCell s then
+      let q = (s lsr 6u32) land 0x003fffffu32 in
+      let slot = (s land 63u32) as i64 in
+      let qName = case tab of { SymTab(arr, m) -> arrayGet arr (q as i64) } in
+      let suf =
+        if slot == 0 then nb "head"
+        else if slot == 1 then nb "tail"
+        else if slot == 2 then nb "lost"
+        else if slot == 3 then nb "seen"
+        else if slot == 4 then nb "tag"
+        else nCons 'f' (nb (string.fromInt (slot -% 5))) in
+      nApp qName (nCons '%' suf)
+    else
+      let idx = (s land 0x1fffffffu32) as i64 in
+      case tab of { SymTab(arr, m) -> arrayGet arr idx }
+
+def symStr : SymTab -> u32 ->{Diverge, Panic} List u8 =
+  \tab s. nToList (symBytes tab s)

@@ -32,11 +32,11 @@ def printFiles : List (List u8, List u8) ->{IO, Diverge, Panic} Unit =
 main =
   case programOf (readLine Nil) of
     { Err(e) -> println e; -1
-    | Ok(p) -> let (lib, rest) = p in let (decls, entry) = rest in
+    | Ok(p) -> let (tab, rest0) = p in let (lib, rest) = rest0 in let (decls, entry) = rest in
         case entry of
           { None -> println "unsupported: no main"; 0
-          | Some(prog) -> case checker.program lib decls prog of
+          | Some(prog) -> case checker.program tab lib decls prog of
               { Rejected(msg) -> println msg; -1
-              | Core(ds, m, t, eff) -> case runMain (disk ()) ds m of
-                  { Val(v, w) -> print "result: "; println (show v); printFiles (writtenFiles w); 0
+              | Core(ds, m, t, eff) -> case runMain tab (disk ()) ds m of
+                  { Val(v, w) -> print "result: "; println (show tab v); printFiles (writtenFiles w); 0
                   | Bad(msg, w) -> print "panic: "; println msg; printFiles (writtenFiles w); 0 } } } }

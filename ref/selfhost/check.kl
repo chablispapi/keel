@@ -13,4 +13,4 @@ import checker
 main =
   case programOf (firstLine (readAll ())) of
     { Err(e) -> println e; -1
-    | Ok(p) -> let (lib, rest) = p in let (decls, entry) = rest in println (checker.verdict lib decls entry); 0 }
+    | Ok(p) -> let (tab, rest0) = p in let (lib, rest) = rest0 in let (decls, entry) = rest in println (checker.verdict tab lib decls entry); 0 }

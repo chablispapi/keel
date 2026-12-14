@@ -8,17 +8,88 @@
 
 import load
 import checker
+import parser as ps
+import ast as ir
+import sym
 import sexp
+
+private def tyToP : SymTab -> ir.Ty ->{Diverge, Panic} ps.Ty =
+  \tab t. case t of
+    { ir.TUnit -> ps.TUnit
+    | ir.TBool -> ps.TBool
+    | ir.THole -> ps.THole
+    | ir.TInt(n) -> ps.TInt(symBytes tab n)
+    | ir.TVar(v) -> ps.TVar(symBytes tab v)
+    | ir.TFun(a, e, b) -> ps.TFun(box (tyToP tab (unbox a)), map (\s. symBytes tab s) e, box (tyToP tab (unbox b)))
+    | ir.TLFun(a, e, b) -> ps.TLFun(box (tyToP tab (unbox a)), map (\s. symBytes tab s) e, box (tyToP tab (unbox b)))
+    | ir.TData(d, ts) -> ps.TData(symBytes tab d, box (map (\a. tyToP tab a) (unbox ts)))
+    | ir.TBox(a) -> ps.TBox(box (tyToP tab (unbox a)))
+    | ir.TPair(a, b) -> ps.TPair(box (tyToP tab (unbox a)), box (tyToP tab (unbox b)))
+    | ir.TForall(vs, es, b) ->
+        ps.TForall(map (\vk. let (v, k) = vk in (symBytes tab v, symBytes tab k)) vs, map (\s. symBytes tab s) es, box (tyToP tab (unbox b)))
+    | ir.TRef(a) -> ps.TRef(box (tyToP tab (unbox a)))
+    | ir.TMut(a) -> ps.TMut(box (tyToP tab (unbox a))) }
+
+private def altToP : SymTab -> ir.Alt ->{Diverge, Panic} ps.Alt =
+  \tab al. case al of { ir.Alt(c, xs, b) -> ps.Alt(symBytes tab c, map (\s. symBytes tab s) xs, termToP tab b) }
+
+private def termToP : SymTab -> ir.Term ->{Diverge, Panic} ps.Term =
+  \tab tm. case tm of
+    { ir.EVar(x) -> ps.EVar(symBytes tab x)
+    | ir.EUnit -> ps.EUnit
+    | ir.EBool(b) -> ps.EBool(b)
+    | ir.ENum(neg, mag, suf) -> ps.ENum(neg, mag, symBytes tab suf)
+    | ir.EFloat(neg, m, e) -> ps.EFloat(neg, m, e)
+    | ir.EConvert(to, e) -> ps.EConvert(symBytes tab to, box (termToP tab (unbox e)))
+    | ir.EPrim(op, a, b) -> ps.EPrim(symBytes tab op, box (termToP tab (unbox a)), box (termToP tab (unbox b)))
+    | ir.EIf(c, a, b) -> ps.EIf(box (termToP tab (unbox c)), box (termToP tab (unbox a)), box (termToP tab (unbox b)))
+    | ir.ELam(x, t, b) -> ps.ELam(symBytes tab x, tyToP tab t, box (termToP tab (unbox b)))
+    | ir.EApp(f, a) -> ps.EApp(box (termToP tab (unbox f)), box (termToP tab (unbox a)))
+    | ir.ELet(x, e, b) -> ps.ELet(symBytes tab x, box (termToP tab (unbox e)), box (termToP tab (unbox b)))
+    | ir.ELetPair(x, y, e, b) -> ps.ELetPair(symBytes tab x, symBytes tab y, box (termToP tab (unbox e)), box (termToP tab (unbox b)))
+    | ir.EVarIn(x, e, b) -> ps.EVarIn(symBytes tab x, box (termToP tab (unbox e)), box (termToP tab (unbox b)))
+    | ir.EAssign(x, e) -> ps.EAssign(symBytes tab x, box (termToP tab (unbox e)))
+    | ir.ESeq(a, b) -> ps.ESeq(box (termToP tab (unbox a)), box (termToP tab (unbox b)))
+    | ir.ECon(c, tys, args) -> ps.ECon(symBytes tab c, box (map (\t. tyToP tab t) (unbox tys)), box (map (\a. termToP tab a) (unbox args)))
+    | ir.ECase(e, alts) -> ps.ECase(box (termToP tab (unbox e)), box (map (\a. altToP tab a) (unbox alts)))
+    | ir.EBox(e) -> ps.EBox(box (termToP tab (unbox e)))
+    | ir.EUnbox(e) -> ps.EUnbox(box (termToP tab (unbox e)))
+    | ir.EPair(a, b) -> ps.EPair(box (termToP tab (unbox a)), box (termToP tab (unbox b)))
+    | ir.EHandle(l, e, cs) -> ps.EHandle(symBytes tab l, box (termToP tab (unbox e)), box (map (\a. altToP tab a) (unbox cs)))
+    | ir.ECocase(d, tys, bs) -> ps.ECocase(symBytes tab d, box (map (\t. tyToP tab t) (unbox tys)), box (map (\a. altToP tab a) (unbox bs)))
+    | ir.ETyApp(f, tys) -> ps.ETyApp(symBytes tab f, box (map (\t. tyToP tab t) (unbox tys)))
+    | ir.EProj(e, o) -> ps.EProj(box (termToP tab (unbox e)), symBytes tab o)
+    | ir.EBorrow(x) -> ps.EBorrow(symBytes tab x)
+    | ir.EBorrowMut(x) -> ps.EBorrowMut(symBytes tab x)
+    | ir.EBits(b, fs) -> ps.EBits(symBytes tab b, box (map (\a. altToP tab a) (unbox fs)))
+    | ir.EAt(f, l, c, b) -> ps.EAt(symBytes tab f, l, c, box (termToP tab (unbox b))) }
+
+private def ctorToP : SymTab -> ir.Ctor ->{Diverge, Panic} ps.Ctor =
+  \tab c. case c of { ir.Ctor(n, ts) -> ps.Ctor(symBytes tab n, map (\t. tyToP tab t) ts) }
+
+private def fieldToP : SymTab -> ir.Field ->{Diverge, Panic} ps.Field =
+  \tab f. case f of { ir.Field(n, o, w) -> ps.Field(symBytes tab n, o, w) }
+
+private def declToP : SymTab -> ir.Decl ->{Diverge, Panic} ps.Decl =
+  \tab d. case d of
+    { ir.DData(lin, n, ps0, cs) -> ps.DData(lin, symBytes tab n, map (\s. symBytes tab s) ps0, map (\c. ctorToP tab c) cs)
+    | ir.DCodata(n, ps0, os) -> ps.DCodata(symBytes tab n, map (\s. symBytes tab s) ps0, map (\c. ctorToP tab c) os)
+    | ir.DEffect(l, os) -> ps.DEffect(symBytes tab l, map (\c. ctorToP tab c) os)
+    | ir.DDef(f, t, e) -> ps.DDef(symBytes tab f, tyToP tab t, termToP tab e)
+    | ir.DBitdata(n, it, fs) -> ps.DBitdata(symBytes tab n, symBytes tab it, map (\f. fieldToP tab f) fs)
+    | ir.DCell(n, it, arr, len, v) -> ps.DCell(symBytes tab n, symBytes tab it, arr, len, v)
+    | ir.DQueue(n, dn, len) -> ps.DQueue(symBytes tab n, symBytes tab dn, len)
+    | ir.DRange(n, it, ln, lv, hn, hv) -> ps.DRange(symBytes tab n, symBytes tab it, ln, lv, hn, hv) }
 
 main =
   case programOf (firstLine (readAll ())) of
     { Err(e) -> println e; -1
-    | Ok(p) -> let (lib, rest) = p in let (decls, entry) = rest in
+    | Ok(p) -> let (tab, rest0) = p in let (lib, rest) = rest0 in let (decls, entry) = rest in
         case entry of
           { None -> println "unsupported: no main"; -1
-          | Some(prog) -> case checker.program lib decls prog of
+          | Some(prog) -> case checker.program tab lib decls prog of
               { Rejected(m) -> println m; -1
               | Core(ds, m, t, eff) ->
-                  each (\d. pDecl d; putc('\n')) ds;
-                  print "(main "; pTerm m; println ")";
-                  print "-- main : "; print (checker.showTy t); print " ! "; println (checker.showSet eff); 0 } } }
+                  each (\d. pDecl (declToP tab d); putc('\n')) ds;
+                  print "(main "; pTerm (termToP tab m); println ")";
+                  print "-- main : "; print (checker.showTy tab t); print " ! "; println (checker.showSet tab eff); 0 } } }
