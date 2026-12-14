@@ -3,6 +3,7 @@
 -- start here.
 
 import std.string
+import std.map
 import std.file
 import lexer
 import parser
@@ -70,47 +71,46 @@ def visitAll : List u8 -> List (List u8) -> List (List u8, List u8) -> List (Lis
 -- ponytail: the errors (ambiguous, private, unknown names) aren't ported: keelc reports them
 -- while loading, and the test skips files that don't load. Such a name stays as written.
 --
--- Scope(public names by module, private names by module, the prelude's names, entry module).
-data Scope = Scope(List (List u8, List (List u8)), List (List u8, List (List u8)), List (List u8), List u8)
+-- Scope(public names by module, duplicated public names, the prelude's names, entry module).
+data Scope = Scope(map.Map (List u8) (List (List u8)), map.Map (List u8) Bool, map.Map (List u8) Bool, List u8)
 
--- A module's resolver: Res(scope, module, its own names → internal, qualifier → module, imports,
--- its file, for the positions in its terms).
-data Res = Res(Scope, List u8, List (List u8, List u8), List (List u8, List u8), List (List u8), List u8)
+-- A module's resolver: Res(scope, plain name → internal, qualifier → module, its file).
+data Res = Res(Scope, map.Map (List u8) (List u8), map.Map (List u8) (List u8), List u8)
 
-def lookupS : List u8 -> List (List u8, List u8) ->{Diverge} Option (List u8) =
-  \k kvs. case kvs of
-    { Nil -> None
-    | Cons(kv, rest) -> let (k2, v) = kv in if string.equal k k2 then Some(v) else lookupS k (unbox rest) }
+def mapGet : forall (v : Free). List u8 -> map.Map (List u8) v ->{Diverge} Option v =
+  \k m. map.lookup string.compare k m
 
-def namesOf : List u8 -> List (List u8, List (List u8)) ->{Diverge} List (List u8) =
-  \m ns. checker.concatMap (\mn. let (n, xs) = mn in if string.equal n m then xs else Nil) ns
+def mapPut : forall (v : Free). List u8 -> v -> map.Map (List u8) v ->{Diverge} map.Map (List u8) v =
+  \k v m. map.insert string.compare k v m
 
-def several : List (List u8) -> Bool =
-  \xs. case xs of { Cons(x, rest) -> not (checker.isNil (unbox rest)) | Nil -> false }
+def mapHas : forall (v : Free). List u8 -> map.Map (List u8) v ->{Diverge} Bool =
+  \k m. case mapGet k m of { Some(v) -> true | None -> false }
+
+def namesOf : List u8 -> map.Map (List u8) (List (List u8)) ->{Diverge} List (List u8) =
+  \m pubs. case mapGet m pubs of { Some(xs) -> xs | None -> Nil }
+
+def dupPubsOf : List (List u8, List (List u8)) ->{Diverge} map.Map (List u8) Bool =
+  \ms.
+    let counts = foldl (\acc mn. let (m, xs) = mn in
+      foldl (\a n. mapPut n (case mapGet n a of { Some(k) -> k +% 1 | None -> 1 }) a) acc xs) map.Tip ms in
+    foldl (\acc kv. let (n, k) = kv in if k > 1 then mapPut n true acc else acc) map.Tip (map.toList counts)
 
 def internal : Scope -> List u8 -> Bool -> List u8 ->{Diverge} List u8 =
   \sc m priv n. case sc of
-    { Scope(pubs, privs, pre, entry) ->
-        let owners = checker.concatMap (\mn. let (k, xs) = mn in if checker.elem n xs then Cons(k, box Nil) else Nil) pubs in
-        if priv || several owners || (not (string.equal m entry) && checker.elem n pre) then append n (Cons('@', box m)) else n }
+    { Scope(pubs, dupPubs, pre, entry) ->
+        if priv || mapHas n dupPubs || (not (string.equal m entry) && mapHas n pre) then append n (Cons('@', box m)) else n }
 
 def plain : Res -> List u8 ->{Diverge} List u8 =
   \r n. case r of
-    { Res(sc, self, own, quals, imported, file) -> case lookupS n own of
-        { Some(i) -> i
-        | None -> case sc of
-            { Scope(pubs, privs, pre, entry) ->
-                case checker.filterL (\m. checker.elem n (namesOf m pubs)) imported of
-                  { Cons(m, more) -> if checker.isNil (unbox more) && not (checker.elem n pre) then internal sc m false n else n
-                  | Nil -> n } } } }
+    { Res(sc, plainMap, quals, file) -> case mapGet n plainMap of { Some(i) -> i | None -> n } }
 
 -- A name as written, maybe qualified: q.f, q.Type, q.Con, prelude.f.
 def name : Res -> List u8 ->{Diverge} List u8 =
   \r n. case r of
-    { Res(sc, self, own, quals, imported, file) ->
+    { Res(sc, plainMap, quals, file) ->
         let q = takeTo '.' n in let f = dropTo '.' n in
         if checker.isNil f then plain r n
-        else case lookupS q quals of
+        else case mapGet q quals of
           { Some(m) -> internal sc m false f
           | None -> if string.equal q "prelude" then f else plain r n } }
 
@@ -135,20 +135,17 @@ def ty : Res -> Ty ->{Diverge} Ty =
 def effs : Res -> List (List u8) ->{Diverge} List (List u8) =
   \r e. checker.sFrom (map (\l. case l of { Cons(c, rest) -> if c == '\'' then Cons(c, rest) else name r (Cons(c, rest)) | Nil -> Nil }) e)
 
-def has : List u8 -> List (List u8, List u8) ->{Diverge} Bool =
-  \k kvs. case lookupS k kvs of { Some(v) -> true | None -> false }
-
 -- Global names in a term; local variables (bound) may shadow them.
 def term : Res -> List (List u8) -> Term ->{Diverge} Term =
   \r bound tm. case tm of
     { EVar(x) -> if checker.elem x bound then EVar(x) else EVar(plain r x)
     | EProj(e, o) -> (case unbox e of
         { EVar(q) -> (case r of
-            { Res(sc, self, own, quals, imported, file) ->
-                if not (checker.elem q bound) && (has q quals || string.equal q "prelude") then EVar(name r (append q (Cons('.', box o))))
+            { Res(sc, plainMap, quals, file) ->
+                if not (checker.elem q bound) && (mapHas q quals || string.equal q "prelude") then EVar(name r (append q (Cons('.', box o))))
                 else EProj(box (EVar(q)), o) })
         | e2 -> EProj(box (term r bound e2), o) })
-    | EAt(f, l, c, b) -> (case r of { Res(sc, self, own, quals, imported, file) -> EAt(file, l, c, box (term r bound (unbox b))) })
+    | EAt(f, l, c, b) -> (case r of { Res(sc, plainMap, quals, file) -> EAt(file, l, c, box (term r bound (unbox b))) })
     | ELam(x, t, b) -> ELam(x, ty r t, box (term r (Cons(x, box bound)) (unbox b)))
     | EApp(f, a) -> EApp(box (term r bound (unbox f)), box (term r bound (unbox a)))
     | ELet(x, e, b) -> ELet(x, box (term r bound (unbox e)), box (term r (Cons(x, box bound)) (unbox b)))
@@ -191,12 +188,24 @@ def isPrimConv : List u8 ->{Diverge} Bool =
   \t. checker.elem t (string.split ' ' "i8 i16 i32 i64 u8 u16 u32 u64 usize f64")
 
 -- A module's declarations and main, under program-wide names.
-def resolve : Scope -> (List u8, (List u8, Module)) ->{Diverge} (List Decl, Option Term) =
+def resolve : Scope -> (List u8, (List u8, Module)) ->{Diverge, Panic} (List Decl, Option Term) =
   \sc nm. let (self, pm) = nm in let (path, m) = pm in case m of
     { Module(imps, ds, entry) ->
-        let own = checker.concatMap (\pd. let (p, d) = pd in map (\n. (n, internal sc self p n)) (checker.declared d)) ds in
-        let r = Res(sc, self, own, map (\iq. let (i, q) = iq in (q, i)) imps, map (\iq. let (i, q) = iq in i) imps, path) in
-        (map (\pd. let (p, d) = pd in decl r d) ds, case entry of { Some(e) -> Some(term r Nil e) | None -> None }) }
+        let imported = map (\iq. let (i, q) = iq in i) imps in
+        let impMap = case sc of
+          { Scope(pubs, dupPubs, pre, entryMod) ->
+              let counts = foldl (\acc modName.
+                foldl (\a n. mapPut n (case mapGet n a of { Some(k) -> k +% 1 | None -> 1 }) a) acc (namesOf modName pubs)) map.Tip imported in
+              foldl (\acc modName.
+                foldl (\a n.
+                  if not (mapHas n pre) && (case mapGet n counts of { Some(k) -> k == 1 | None -> false })
+                  then mapPut n (internal sc modName false n) a
+                  else a) acc (namesOf modName pubs)) map.Tip imported } in
+        let plainMap = foldl (\acc pd. let (p, d) = pd in
+          foldl (\a n. mapPut n (internal sc self p n) a) acc (checker.declared d)) impMap ds in
+        let quals = foldl (\acc iq. let (i, q) = iq in mapPut q i acc) map.Tip imps in
+        let r = Res(sc, plainMap, quals, path) in
+        (checker.parMapList (\pd. let (p, d) = pd in decl r d) ds, case entry of { Some(e) -> Some(term r Nil e) | None -> None }) }
 
 def namesBy : Bool -> List (List u8, (List u8, Module)) ->{Diverge} List (List u8, List (List u8)) =
   \priv ms. map (\nm. let (n, pm) = nm in let (path, m) = pm in case m of
@@ -230,7 +239,10 @@ def programWith : List u8 -> List (Bool, Decl) -> Option Term ->{Files, Diverge,
                   if string.equal n entry then (case m of { Module(imps, ds, own) -> (n, (fp, Module(imps, append ds extra, case main2 of { Some(e) -> Some(e) | None -> own }))) })
                   else nm) ms0 in
                 let lib = map (\pd. let (priv, d) = pd in d) pds in
-                let sc = Scope(namesBy false ms, namesBy true ms, checker.concatMap checker.declared lib, entry) in
+                let pubList = namesBy false ms in
+                let pubsMap = foldl (\acc mn. let (m, xs) = mn in mapPut m xs acc) map.Tip pubList in
+                let preMap = foldl (\acc n. mapPut n true acc) map.Tip (checker.concatMap checker.declared lib) in
+                let sc = Scope(pubsMap, dupPubsOf pubList, preMap, entry) in
                 let resolved = map (\nm. resolve sc nm) ms in
                 let decls = checker.concatMap (\dm. let (ds, m) = dm in map (\d. (false, d)) ds) resolved in
                 let mains = checker.concatMap (\dm. let (ds, m) = dm in case m of { Some(e) -> Cons(e, box Nil) | None -> Nil }) resolved in

@@ -394,8 +394,12 @@ def wfEff : Sig -> List (List u8) ->{Diverge} Option (List u8) =
         else Some(errLine "Unbound" (append "effect " l)) }
 
 -- Some name in the list twice?
-def dup : List (List u8) -> Bool =
-  \xs. case xs of { Nil -> false | Cons(x, rest) -> if elem x (unbox rest) then true else dup (unbox rest) }
+private def dupGo : map.Map (List u8) Bool -> List (List u8) ->{Diverge} Bool =
+  \seen xs. case xs of
+    { Nil -> false
+    | Cons(x, rest) -> if has x seen then true else dupGo (put x true seen) (unbox rest) }
+
+def dup : List (List u8) ->{Diverge} Bool = \xs. dupGo map.Tip xs
 
 def unique : List u8 -> List (List u8) ->{Diverge} Option (List u8) =
   \what ns. if dup ns then Some(errLine "BadDecl" (append "duplicate " (append what " name"))) else None
@@ -406,6 +410,21 @@ def ctorFields : Ctor -> List Ty = \c. case c of { Ctor(n, fs) -> fs }
 -- Each item, with the error of the first that has one.
 def firstErr : forall (a : Free) 'e. (a ->{'e} Option (List u8)) -> List a ->{'e, Diverge} Option (List u8) =
   \f xs. case xs of { Nil -> None | Cons(x, rest) -> case f x of { None -> firstErr f (unbox rest) | Some(m) -> Some(m) } }
+
+-- Build only the Sig tables (without declaration validation), for pass 1.
+def buildSigOnly : List Decl ->{Diverge, Panic} Sig =
+  \userDecls.
+    let decls = append (builtinData ()) userDecls in
+    let datas = concatMap (\d. case d of { DData(lin, n, ps, cs) -> Cons((n, (lin, (ps, cs))), box Nil) | _ -> Nil }) decls in
+    let cons = concatMap (\d. let (n, info) = d in let (lin, pc) = info in let (ps, cs) = pc in
+                 map (\c. (ctorName c, (ctorFields c, n))) cs) datas in
+    let defs = concatMap (\d. case d of { DDef(f, t, e) -> Cons((f, t), box Nil) | _ -> Nil }) decls in
+    let effs = append (builtinEffects ()) (concatMap (\d. case d of { DEffect(l, os) -> Cons((l, os), box Nil) | _ -> Nil }) decls) in
+    let ops = concatMap (\le. let (l, os) = le in
+                map (\o. case o of { Ctor(op, ar) -> (op, (l, (nth 0 ar, nth 1 ar))) }) os) effs in
+    let arities = concatMap (\d. case d of { DDef(f, t, e) -> if arity e > 0 then Cons((f, arity e), box Nil) else Nil | _ -> Nil }) decls in
+    let codatas = concatMap (\d. case d of { DCodata(n, ps, os) -> Cons((n, (ps, os)), box Nil) | _ -> Nil }) decls in
+    Sig(fromPairs datas, fromPairs cons, fromPairs defs, fromPairs effs, fromPairs ops, map.Tip, Nil, fromPairs arities, fromPairs codatas)
 
 -- Keel.Check.buildSig: the signature of the declarations (with Option and Array), and the
 -- first error in them.
@@ -1933,6 +1952,7 @@ def queueCells : List u8 -> u64 -> i64 ->{Diverge, Panic} List Decl =
 -- side (what main calls, without going through def interrupt) receives.
 def sidesErr : map.Map (List u8) (u64, (List u8, List (List u8, List (List u8)))) -> List Decl -> Term ->{Diverge, Panic} Option (List u8) =
   \queues user prog.
+    if isNil (map.toList queues) then None else
     let defs = defsOf user in
     let names = sFrom (map fst defs) in
     let bodies = fromPairs defs in
@@ -2652,14 +2672,41 @@ def freeVars : Term ->{Diverge} List (List u8) =
 
 def unions : List (List (List u8)) ->{Diverge} List (List u8) = \xs. foldl sUnion Nil xs
 
+-- Free variables of tm that appear in nameMap (and aren't in bound), accumulated into a Map.
+private def freeDefs : map.Map (List u8) Bool -> map.Map (List u8) Bool -> Term -> map.Map (List u8) Bool ->{Diverge} map.Map (List u8) Bool =
+  \nameMap bound tm acc. case tm of
+    { EAt(f, l, c, b) -> freeDefs nameMap bound (unbox b) acc
+    | EApp(f, a) -> freeDefs nameMap bound (unbox a) (freeDefs nameMap bound (unbox f) acc)
+    | EVar(x) -> if has x nameMap && not (has x bound) then put x true acc else acc
+    | ETyApp(f, tys) -> if has f nameMap && not (has f bound) then put f true acc else acc
+    | ELam(x, t, b) -> freeDefs nameMap (put x true bound) (unbox b) acc
+    | ELet(x, e, b) -> freeDefs nameMap (put x true bound) (unbox b) (freeDefs nameMap bound (unbox e) acc)
+    | EVarIn(x, e, b) -> freeDefs nameMap (put x true bound) (unbox b) (freeDefs nameMap bound (unbox e) acc)
+    | ELetPair(x, y, e, b) -> freeDefs nameMap (put y true (put x true bound)) (unbox b) (freeDefs nameMap bound (unbox e) acc)
+    | ECase(e, alts) ->
+        let acc1 = freeDefs nameMap bound (unbox e) acc in
+        foldl (\a al. case al of { Alt(c, xs, b) -> freeDefs nameMap (foldl (\m x. put x true m) bound xs) b a }) acc1 (unbox alts)
+    | EHandle(l, e, cs) ->
+        let acc1 = freeDefs nameMap bound (unbox e) acc in
+        foldl (\a al. case al of { Alt(c, xs, b) -> freeDefs nameMap (foldl (\m x. put x true m) bound xs) b a }) acc1 (unbox cs)
+    | EAssign(x, e) ->
+        let acc1 = if has x nameMap && not (has x bound) then put x true acc else acc in
+        freeDefs nameMap bound (unbox e) acc1
+    | EBorrow(x) -> if has x nameMap && not (has x bound) then put x true acc else acc
+    | EBorrowMut(x) -> if has x nameMap && not (has x bound) then put x true acc else acc
+    | _ -> foldl (\a c. freeDefs nameMap bound c a) acc (children tm) }
+
 -- The definitions a definition refers to, then those reachable in one or more steps.
 def recursiveGroups : List (List u8, Term) ->{Diverge, Panic} map.Map (List u8) (List (List u8)) =
   \defs.
     let names = map fst defs in
-    let nameSet = sFrom names in
-    let refs = fromPairs (map (\fe. let (f, e) = fe in (f, sInter (freeVars e) nameSet)) defs) in
-    let reach = fromPairs (map (\f. (f, reachable refs f)) names) in
-    fromPairs (map (\f. (f, filterL (\g. elem f (lookupNames g reach)) (lookupNames f reach))) names)
+    let nameMap = fromPairs (map (\f. (f, true)) names) in
+    let refs = fromPairs (parMapList (\fe. let (f, e) = fe in (f, map fst (map.toList (freeDefs nameMap map.Tip e map.Tip)))) defs) in
+    let reachMaps = fromPairs (parMapList (\f. (f, reachGo refs map.Tip (lookupNames f refs))) names) in
+    let reachHas = \g f. case get g reachMaps of { Some(m) -> has f m | None -> false } in
+    fromPairs (parMapList (\f.
+      let r = case get f reachMaps of { Some(m) -> map fst (map.toList m) | None -> Nil } in
+      (f, filterL (\g. reachHas g f) r)) names)
 
 def lookupNames : List u8 -> map.Map (List u8) (List (List u8)) ->{Diverge} List (List u8) =
   \k m. case get k m of { Some(v) -> v | None -> Nil }
@@ -2694,7 +2741,8 @@ def terminatingGroups : List (List u8, Term) -> map.Map (List u8) (List (List u8
   \defs groups.
     let gs = foldl (\acc fg. let (f, g) = fg in if isNil g || any (\h. namesEq h g) acc then acc else Cons(g, box acc)) Nil (map.toList groups) in
     let bodies = fromPairs defs in
-    let total = filterL (\g. terminates bodies g) gs in
+    let checked = parMapList (\g. (g, terminates bodies g)) gs in
+    let total = concatMap (\gb. let (g, ok) = gb in if ok then Cons(g, box Nil) else Nil) checked in
     fromPairs (map (\fg. let (f, g) = fg in (f, if any (\t. namesEq t g) total then Nil else g)) (map.toList groups))
 
 def defBody : map.Map (List u8) Term -> List u8 ->{Diverge} Term =
@@ -2859,6 +2907,25 @@ def unForall : Ty ->{Diverge} (map.Map (List u8) Bool, (List (List u8), Ty)) =
     { TForall(vs, es, b) -> (fromPairs (map (\v. let (n, k) = v in (n, eq k "Lin")) vs), (es, unbox b))
     | _ -> (map.Tip, (Nil, t)) }
 
+private def listToArr : forall (a : Free). Array a -> List a -> Array a =
+  \acc xs. case xs of { Nil -> acc | Cons(x, rest) -> listToArr (arrayPush acc x) (unbox rest) }
+
+private def mapSlice : forall (a : Free) (b : Free). (a ->{Diverge, Panic} b) -> Array a -> i64 -> i64 -> List b ->{Diverge, Panic} List b =
+  \f xs lo hi acc. if hi <= lo then acc else mapSlice f xs lo (hi - 1) (Cons(f (arrayGet xs (hi - 1)), box acc))
+
+private def parSlice : forall (a : Free) (b : Free). (a ->{Diverge, Panic} b) -> Array a -> i64 -> i64 ->{Diverge, Panic} List b =
+  \f xs lo hi.
+    if hi - lo <= 2 then mapSlice f xs lo hi Nil
+    else
+      let mid = lo + (hi - lo) / 2 in
+      let (l, r) = par (\u. parSlice f xs lo mid) (\u. parSlice f xs mid hi) in
+      append l r
+
+def parMapList : forall (a : Free) (b : Free). (a ->{Diverge, Panic} b) -> List a ->{Diverge, Panic} List b =
+  \f xs.
+    let arr = listToArr arrayEmpty xs in
+    parSlice f arr 0 (arrayLength arr)
+
 -- Pass 1 on every user definition, then main: the core program, or the first error.
 def inferAll : Sig -> List Decl -> Term ->{Diverge, Panic} (List Decl, (Term, Option (List u8))) =
   \s user prog.
@@ -2867,28 +2934,28 @@ def inferAll : Sig -> List Decl -> Term ->{Diverge, Panic} (List Decl, (Term, Op
     let xs = xsOf s user in
     let bm = bitMap user in
     let rm = rangeMap user in
-    let fresh = \st. case st of { St(n, ts, es, used, lits, e, sf) -> St(n, ts, es, defNames, lits, e, Surf(bm, rm, None, None)) } in
-    let step = \acc d. let (ds, st) = acc in case d of
+    let freshSt = \u. St(0, map.Tip, map.Tip, defNames, Nil, None, Surf(bm, rm, None, None)) in
+    let inferOne = \d. case d of
       { DDef(f, t, e) ->
           let (tv, rest) = unForall t in let (ev, body) = rest in
           let env = Env(withVars tv ev s, map.Tip, lookupNames f groups, xs) in
-          let st = fresh st in
-          (case check st env e body of { C(e2, eff, st) ->
+          (case check (freshSt ()) env e body of { C(e2, eff, st) ->
              let st = if elem "Panic" eff then withErr st (stOv st) else st in
-             let (e3, st) = finish st e2 in (append ds (Cons(DDef(f, resolveSurface bm rm t, e3), box Nil)), st) })
-      | DBitdata(n, it, fs) -> (ds, st)
-      | DRange(n, it, ln, lv, hn, hv) -> (ds, withErr st (rangeErr d))
-      | DQueue(n, dn, len) -> (append ds (cellDecls s (Cons(d, box Nil))), st)
-      | DCell(n, it, arr, len, v) -> (append ds (Cons(d, box Nil)), withErr st (cellErr n it arr len v))
-      | DData(lin, n, ps, cs) -> (append ds (Cons(DData(lin, n, ps, map (\c. resolveCtor bm rm c) cs), box Nil)), st)
-      | DCodata(n, ps, os) -> (append ds (Cons(DCodata(n, ps, map (\c. resolveCtor bm rm c) os), box Nil)), st)
-      | DEffect(l, os) -> (append ds (Cons(DEffect(l, map (\c. resolveCtor bm rm c) os), box Nil)), st) } in
-    let st0 = withErr (St(0, map.Tip, map.Tip, map.Tip, Nil, None, Surf(bm, rm, None, None))) (firstErr (\qd. let (q, dn) = qd in let (d, n) = dn in queueErr s q d n) (queueDecls user)) in
-    let st0 = case xs of { Xs(b, c, q, r, ivs) -> withErr st0 (sidesErr q user prog) } in
-    let (ds, st) = foldl step (Nil, st0) user in
-    let st = fresh st in
-    case infer st (Env(s, map.Tip, Nil, xs)) prog of
-      { R(m2, t, eff, st) -> let (m3, st) = finish st m2 in (ds, (m3, stErr st)) }
+             let (e3, st) = finish st e2 in (Cons(DDef(f, resolveSurface bm rm t, e3), box Nil), stErr st) })
+      | DBitdata(n, it, fs) -> (Nil, None)
+      | DRange(n, it, ln, lv, hn, hv) -> (Nil, rangeErr d)
+      | DQueue(n, dn, len) -> (cellDecls s (Cons(d, box Nil)), None)
+      | DCell(n, it, arr, len, v) -> (Cons(d, box Nil), cellErr n it arr len v)
+      | DData(lin, n, ps, cs) -> (Cons(DData(lin, n, ps, map (\c. resolveCtor bm rm c) cs), box Nil), None)
+      | DCodata(n, ps, os) -> (Cons(DCodata(n, ps, map (\c. resolveCtor bm rm c) os), box Nil), None)
+      | DEffect(l, os) -> (Cons(DEffect(l, map (\c. resolveCtor bm rm c) os), box Nil), None) } in
+    let err0 = firstErr (\qd. let (q, dn) = qd in let (d, n) = dn in queueErr s q d n) (queueDecls user) in
+    let err0 = case xs of { Xs(b, c, q, r, ivs) -> orErr err0 (sidesErr q user prog) } in
+    let res = parMapList inferOne user in
+    let ds = concatMap (\p. let (d, e) = p in d) res in
+    let err1 = orErr err0 (firstErr (\p. let (d, e) = p in e) res) in
+    case infer (freshSt ()) (Env(s, map.Tip, Nil, xs)) prog of
+      { R(m2, t, eff, st) -> let (m3, st) = finish st m2 in (ds, (m3, orErr err1 (stErr st))) }
 
 def resolveCtor : map.Map (List u8) (List u8, List Field) -> map.Map (List u8) RangeInfo -> Ctor ->{Diverge} Ctor =
   \bm rm c. case c of { Ctor(n, fs) -> Ctor(n, map (\t. resolveSurface bm rm t) fs) }
@@ -2904,8 +2971,10 @@ def checkCore : List Decl -> Term ->{Diverge, Panic} Core =
     case sigErr of
       { Some(m) -> Rejected(m)
       | None ->
-          let groups = terminatingGroups (defsOf user) (recursiveGroups (defsOf user)) in
-          let defErr = firstErr (\d. case d of
+          let ds = defsOf user in
+          let rawGroups = recursiveGroups ds in
+          let groups = terminatingGroups ds rawGroups in
+          let defErrs = parMapList (\d. case d of
             { DDef(f, t, e) ->
                 let (tv, rest) = unForall t in let (ev, body) = rest in
                 let s2 = withVars tv ev s in
@@ -2920,6 +2989,7 @@ def checkCore : List Decl -> Term ->{Diverge, Panic} Core =
                               else if sub t2 body then None
                               else Some(mismatch body t2)) } } })
             | _ -> None }) user in
+          let defErr = firstErr (\m. m) defErrs in
           case defErr of
             { Some(m) -> Rejected(m)
             | None -> case cinfer s Nil map.Tip prog of
@@ -2928,7 +2998,7 @@ def checkCore : List Decl -> Term ->{Diverge, Panic} Core =
                     | None ->
                         let extra = sDiff eff (topLevelEffects ()) in
                         if not (isNil extra) then Rejected(errLine "Unhandled" (append "main performs " (showSet extra)))
-                        else case interruptErr user eff of { Some(m) -> Rejected(m) | None -> case polyRecursion user of
+                        else case interruptErr user eff of { Some(m) -> Rejected(m) | None -> case polyRecursionWith rawGroups user of
                           { Some(m) -> Rejected(m)
                           | None -> Core(user, prog, t, eff) } } } } } }
 
@@ -2951,10 +3021,12 @@ def interruptErr : List Decl -> List (List u8) ->{Diverge, Panic} Option (List u
 -- ponytail: Mono's noAccidentalHandling isn't ported (it needs every instance); no corpus file
 -- trips it.
 def polyRecursion : List Decl ->{Diverge, Panic} Option (List u8) =
-  \user.
-    let groups = recursiveGroups (defsOf user) in
+  \user. polyRecursionWith (recursiveGroups (defsOf user)) user
+
+def polyRecursionWith : map.Map (List u8) (List (List u8)) -> List Decl ->{Diverge, Panic} Option (List u8) =
+  \groups user.
     let nvars = fromPairs (concatMap (\d. case d of { DDef(f, t, e) -> (case t of { TForall(vs, es, b) -> Cons((f, length vs), box Nil) | _ -> Nil }) | _ -> Nil }) user) in
-    firstErr (\d. case d of
+    firstErr (\m. m) (parMapList (\d. case d of
       { DDef(f, t, e) -> (case t of
           { TForall(vs, es, b) ->
               let own = map fst vs in
@@ -2964,7 +3036,7 @@ def polyRecursion : List Decl ->{Diverge, Panic} Option (List u8) =
                   then Some(errLine "PolyRecursion" (append f (append " calls " (append g " at other types: recursion must keep the same type variables"))))
                   else None) (tyApps e)
           | _ -> None })
-      | _ -> None }) user
+      | _ -> None }) user)
 
 def tyApps : Term ->{Diverge} List (List u8, List Ty) =
   \tm. append (case tm of { ETyApp(f, tys) -> Cons((f, unbox tys), box Nil) | _ -> Nil }) (concatMap (\c. tyApps c) (children tm))
@@ -3073,7 +3145,7 @@ def declRefs : Decl ->{Diverge, Panic} Option (List u8) =
 
 -- Keel.Elab.checkRefs: the place rules (§3.2) on the declarations, then main.
 def checkRefs : List Decl -> Term ->{Diverge, Panic} Option (List u8) =
-  \ds prog. orErr (firstErr declRefs ds) (places map.Tip prog)
+  \ds prog. orErr (firstErr (\m. m) (parMapList declRefs ds)) (places map.Tip prog)
 
 -- Elaboration (§3.3): &τ →ε σ and &mut τ →ε σ both become τ →ε σ ⊗ τ; a call f(&mut x)
 -- returns its result with the new x, which is rebound; x := e binds a fresh x#n.
@@ -3274,13 +3346,13 @@ def program : List Decl -> List (Bool, Decl) -> Term ->{Diverge, Panic} Core =
   \prelude decls prog.
     let user = map (\pd. let (p, d) = pd in d) decls in
     let all = map allocDecl (append (withPrelude prelude user) user) in
-    let (s, sigErr) = buildSig all in
+    let s = buildSigOnly all in
     let (core, rest) = inferAll s all prog in let (main2, err) = rest in
     case err of
       { Some(m) -> Rejected(m)
       | None -> case checkRefs core main2 of
           { Some(m) -> Rejected(m)
-          | None -> checkCore (map elabDecl core) (elabMain main2) } }
+          | None -> checkCore (parMapList elabDecl core) (elabMain main2) } }
 
 -- The verdict line: `ok: main : T ! {E…}`, or the error.
 def verdict : List Decl -> List (Bool, Decl) -> Option Term ->{Diverge, Panic} List u8 =

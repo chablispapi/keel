@@ -75,7 +75,7 @@ mergeStats a = do
 poolInit :: Monad m => Asm m -> ParAsm m -> m ()
 poolInit a p = do
   fn a "_keel_pool_init"
-  frame a 3 -- slot 0: nworkers, slot 1: i, slot 2: ctx ptr
+  frame a 11 -- slot 0: nworkers, slot 1: i, slot 2: ctx ptr, slots 3..10: pthread_attr_t (64 bytes)
   -- Initialize mutex and condition variables.
   addr a (T 0) "_keel_pool_mu"
   cCall p "pthread_mutex_init" [R (T 0), I 0]
@@ -105,6 +105,11 @@ poolInit a p = do
   store a Word (T 2) Sp (slot a 1)
   addr a (T 3) "_keel_worker_ctxs"
   store a Word (T 3) Sp (slot a 2)
+  -- Configure an 8 MiB stack for worker pthreads (macOS defaults secondary pthreads to 512 KiB).
+  op a Add (T 0) Sp (I (toInteger (slot a 3)))
+  cCall p "pthread_attr_init" [R (T 0)]
+  op a Add (T 0) Sp (I (toInteger (slot a 3)))
+  cCall p "pthread_attr_setstacksize" [R (T 0), I (8 * 1024 * 1024)]
   label a loop
   load a Word (T 0) Sp (slot a 1) -- i
   load a Word (T 1) Sp (slot a 0) -- nworkers
@@ -115,11 +120,12 @@ poolInit a p = do
   store a Word (T 3) (T 2) 16 -- arena_base = -1
   op a Add (T 3) (T 2) (I 80)
   store a Word (T 3) (T 2) 32 -- fl = &freelists[0]
-  -- pthread_create(&_keel_pool_tids[i], NULL, _keel_worker_entry, ctx)
+  -- pthread_create(&_keel_pool_tids[i], &attr, _keel_worker_entry, ctx)
   addr a (T 3) "_keel_pool_tids"
   addScaled a (T 5) (T 3) (T 0) 3
+  op a Add (T 1) Sp (I (toInteger (slot a 3)))
   addr a (T 4) "_keel_worker_entry"
-  cCall p "pthread_create" [R (T 5), I 0, R (T 4), R (T 2)]
+  cCall p "pthread_create" [R (T 5), R (T 1), R (T 4), R (T 2)]
   -- Advance i and ctx += ctxSize
   load a Word (T 0) Sp (slot a 1)
   op a Add (T 0) (T 0) (I 1)
@@ -129,7 +135,9 @@ poolInit a p = do
   store a Word (T 2) Sp (slot a 2)
   jump a loop
   label a done
-  unframe a 3
+  op a Add (T 0) Sp (I (toInteger (slot a 3)))
+  cCall p "pthread_attr_destroy" [R (T 0)]
+  unframe a 11
   ret a
   where
     haveN = local a "pinit_n"
@@ -670,7 +678,7 @@ parMapSlice a = do
 spawnFn :: Monad m => Asm m -> ParAsm m -> m ()
 spawnFn a p = do
   fn a "_keel_spawn"
-  frame a 2 -- slot 0: closure, slot 1: handle
+  frame a 10 -- slot 0: closure, slot 1: handle, slots 2..9: pthread_attr_t (64 bytes)
   store a Word (A 0) Sp (slot a 0)
   call a "_keel_mark_mt"
   cCall p "calloc" [I 1, I 640]
@@ -682,11 +690,20 @@ spawnFn a p = do
   store a Word (T 0) (A 0) 32 -- ctx.fl = &ctx.freelists[0]
   load a Word (T 1) Sp (slot a 0) -- closure
   store a Word (T 1) (A 0) 616 -- h->clo
+  -- Configure an 8 MiB stack for spawned OS threads.
+  op a Add (T 0) Sp (I (toInteger (slot a 2)))
+  cCall p "pthread_attr_init" [R (T 0)]
+  op a Add (T 0) Sp (I (toInteger (slot a 2)))
+  cCall p "pthread_attr_setstacksize" [R (T 0), I (8 * 1024 * 1024)]
+  load a Word (A 0) Sp (slot a 1) -- handle
   op a Add (T 2) (A 0) (I 608) -- &h->tid
+  op a Add (T 1) Sp (I (toInteger (slot a 2))) -- &attr
   addr a (T 3) "_keel_spawn_entry"
-  cCall p "pthread_create" [R (T 2), I 0, R (T 3), R (A 0)]
+  cCall p "pthread_create" [R (T 2), R (T 1), R (T 3), R (A 0)]
+  op a Add (T 0) Sp (I (toInteger (slot a 2)))
+  cCall p "pthread_attr_destroy" [R (T 0)]
   load a Word (A 0) Sp (slot a 1)
-  unframe a 2
+  unframe a 10
   ret a
 
 -- | _keel_spawn_body: run by _keel_spawn_entry with ctxReg = Handle*.
