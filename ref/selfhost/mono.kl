@@ -1,0 +1,224 @@
+-- Monomorphization (Keel.Mono) + 64-bit usize resolution on interned u32 AST (ast.kl).
+-- Specializes every polymorphic DDef(f, TForall(vs, es, b), e) at every closed ETyApp(f, tys),
+-- strips EAt wrappers, and replaces usize with u64.
+
+import std.map
+import ast
+import sym
+import checker
+
+-- Structural comparison on closed types (for the specialization map key) ----------------------
+
+private def cmpList : forall (a : Free) 'e. (a -> a ->{'e} Ordering) -> List a -> List a ->{'e} Ordering =
+  \c xs ys. case xs of
+    { Nil -> (case ys of { Nil -> Equal | Cons(_, _) -> Less })
+    | Cons(x, xr) -> case ys of
+        { Nil -> Greater
+        | Cons(y, yr) -> case c x y of { Equal -> cmpList c (unbox xr) (unbox yr) | other -> other } } }
+
+private def tyTag : Ty -> i64 =
+  \t. case t of
+    { TUnit -> 0 | TBool -> 1 | TInt(_) -> 2 | TVar(_) -> 3 | THole -> 4
+    | TFun(_, _, _) -> 5 | TLFun(_, _, _) -> 6 | TData(_, _) -> 7
+    | TBox(_) -> 8 | TPair(_, _) -> 9 | TForall(_, _, _) -> 10
+    | TRef(_) -> 11 | TMut(_) -> 12 }
+
+private def cmpI64 : i64 -> i64 -> Ordering =
+  \a b. if a < b then Less else if a == b then Equal else Greater
+
+def cmpTy : Ty -> Ty ->{Diverge} Ordering =
+  \a b. case cmpI64 (tyTag a) (tyTag b) of
+    { Equal -> case (a, b) of
+        { (TInt(x), TInt(y)) -> symCmp x y
+        | (TVar(x), TVar(y)) -> symCmp x y
+        | (TFun(p1, e1, r1), TFun(p2, e2, r2)) ->
+            (case cmpTy (unbox p1) (unbox p2) of
+              { Equal -> (case cmpList symCmp e1 e2 of { Equal -> cmpTy (unbox r1) (unbox r2) | o -> o })
+              | o -> o })
+        | (TLFun(p1, e1, r1), TLFun(p2, e2, r2)) ->
+            (case cmpTy (unbox p1) (unbox p2) of
+              { Equal -> (case cmpList symCmp e1 e2 of { Equal -> cmpTy (unbox r1) (unbox r2) | o -> o })
+              | o -> o })
+        | (TData(d1, ts1), TData(d2, ts2)) ->
+            (case symCmp d1 d2 of { Equal -> cmpList cmpTy (unbox ts1) (unbox ts2) | o -> o })
+        | (TBox(x), TBox(y)) -> cmpTy (unbox x) (unbox y)
+        | (TPair(a1, b1), TPair(a2, b2)) ->
+            (case cmpTy (unbox a1) (unbox a2) of { Equal -> cmpTy (unbox b1) (unbox b2) | o -> o })
+        | _ -> Equal }
+    | o -> o }
+
+private def cmpInst : (u32, List Ty) -> (u32, List Ty) ->{Diverge} Ordering =
+  \a b. let (f1, ts1) = a in let (f2, ts2) = b in
+    case symCmp f1 f2 of { Equal -> cmpList cmpTy ts1 ts2 | o -> o }
+
+-- Term substitution for type & effect arguments -----------------------------------------------
+
+private def substAlt : map.Map u32 Ty -> map.Map u32 (List u32) -> Alt ->{Diverge} Alt =
+  \tv ev al. case al of { Alt(c, xs, b) -> Alt(c, xs, substTerm tv ev b) }
+
+private def substTerm : map.Map u32 Ty -> map.Map u32 (List u32) -> Term ->{Diverge} Term =
+  \tv ev tm. case tm of
+    { EAt(f, l, c, b) -> substTerm tv ev (unbox b)
+    | ELam(x, t, b) -> ELam(x, substTy tv ev t, box (substTerm tv ev (unbox b)))
+    | EApp(f, a) -> EApp(box (substTerm tv ev (unbox f)), box (substTerm tv ev (unbox a)))
+    | ELet(x, e, b) -> ELet(x, box (substTerm tv ev (unbox e)), box (substTerm tv ev (unbox b)))
+    | ELetPair(x, y, e, b) -> ELetPair(x, y, box (substTerm tv ev (unbox e)), box (substTerm tv ev (unbox b)))
+    | ESeq(a, b) -> ESeq(box (substTerm tv ev (unbox a)), box (substTerm tv ev (unbox b)))
+    | EIf(c, a, b) -> EIf(box (substTerm tv ev (unbox c)), box (substTerm tv ev (unbox a)), box (substTerm tv ev (unbox b)))
+    | EPrim(op, a, b) -> EPrim(op, box (substTerm tv ev (unbox a)), box (substTerm tv ev (unbox b)))
+    | EConvert(to, e) -> EConvert(to, box (substTerm tv ev (unbox e)))
+    | EBox(e) -> EBox(box (substTerm tv ev (unbox e)))
+    | EUnbox(e) -> EUnbox(box (substTerm tv ev (unbox e)))
+    | EPair(a, b) -> EPair(box (substTerm tv ev (unbox a)), box (substTerm tv ev (unbox b)))
+    | ECon(c, tys, args) -> ECon(c, box (map (\t. substTy tv ev t) (unbox tys)), box (map (\a. substTerm tv ev a) (unbox args)))
+    | ECase(e, alts) -> ECase(box (substTerm tv ev (unbox e)), box (map (\al. substAlt tv ev al) (unbox alts)))
+    | EHandle(l, e, cs) -> EHandle(l, box (substTerm tv ev (unbox e)), box (map (\al. substAlt tv ev al) (unbox cs)))
+    | ECocase(d, tys, bs) -> ECocase(d, box (map (\t. substTy tv ev t) (unbox tys)), box (map (\al. substAlt tv ev al) (unbox bs)))
+    | ETyApp(f, tys) -> ETyApp(f, box (map (\t. substTy tv ev t) (unbox tys)))
+    | EProj(e, o) -> EProj(box (substTerm tv ev (unbox e)), o)
+    | _ -> tm }
+
+-- Collect all ETyApp(f, tys) where f is a polymorphic definition ------------------------------
+
+private def instsIn : map.Map u32 (List u32, (List u32, (Ty, Term))) -> Term -> List (u32, List Ty) ->{Diverge} List (u32, List Ty) =
+  \poly tm acc. case tm of
+    { EAt(f, l, c, b) -> instsIn poly (unbox b) acc
+    | ETyApp(f, tys) -> if map.member symCmp f poly then Cons((f, unbox tys), box acc) else acc
+    | ELam(x, t, b) -> instsIn poly (unbox b) acc
+    | EApp(f, a) -> instsIn poly (unbox f) (instsIn poly (unbox a) acc)
+    | ELet(x, e, b) -> instsIn poly (unbox e) (instsIn poly (unbox b) acc)
+    | ELetPair(x, y, e, b) -> instsIn poly (unbox e) (instsIn poly (unbox b) acc)
+    | ESeq(a, b) -> instsIn poly (unbox a) (instsIn poly (unbox b) acc)
+    | EIf(c, a, b) -> instsIn poly (unbox c) (instsIn poly (unbox a) (instsIn poly (unbox b) acc))
+    | EPrim(op, a, b) -> instsIn poly (unbox a) (instsIn poly (unbox b) acc)
+    | EConvert(to, e) -> instsIn poly (unbox e) acc
+    | EBox(e) -> instsIn poly (unbox e) acc
+    | EUnbox(e) -> instsIn poly (unbox e) acc
+    | EPair(a, b) -> instsIn poly (unbox a) (instsIn poly (unbox b) acc)
+    | ECon(c, tys, args) -> foldl (\a e. instsIn poly e a) acc (unbox args)
+    | ECase(e, alts) -> instsIn poly (unbox e) (foldl (\a al. case al of { Alt(c, xs, b) -> instsIn poly b a }) acc (unbox alts))
+    | EHandle(l, e, cs) -> instsIn poly (unbox e) (foldl (\a al. case al of { Alt(op, xs, b) -> instsIn poly b a }) acc (unbox cs))
+    | ECocase(d, tys, bs) -> foldl (\a al. case al of { Alt(o, xs, b) -> instsIn poly b a }) acc (unbox bs)
+    | EProj(e, o) -> instsIn poly (unbox e) acc
+    | _ -> acc }
+
+private def effOfTy : Ty -> List u32 =
+  \t. case t of { TFun(p, e, r) -> e | _ -> Nil }
+
+private def dropL : forall (a : Free). i64 -> List a ->{Diverge} List a =
+  \n xs. if n <= 0 then xs else (case xs of { Nil -> Nil | Cons(x, r) -> dropL (n -% 1) (unbox r) })
+
+private def zipMap : forall (v : Free). List u32 -> List v -> map.Map u32 v -> map.Map u32 v =
+  \ks vs acc. case ks of
+    { Nil -> acc
+    | Cons(k, kr) -> case vs of
+        { Nil -> acc
+        | Cons(v, vr) -> zipMap (unbox kr) (unbox vr) (map.insert symCmp k v acc) } }
+
+-- Worklist specialization: (f, tys) -> (instSym, (instTy, instBody))
+private def specialize :
+  map.Map u32 (List u32, (List u32, (Ty, Term))) ->
+  i64 ->
+  map.Map (u32, List Ty) (u32, (Ty, Term)) ->
+  List (u32, List Ty) ->{Diverge, Panic}
+  map.Map (u32, List Ty) (u32, (Ty, Term)) =
+  \poly nextId done todo. case todo of
+    { Nil -> done
+    | Cons(key, rest) ->
+        if map.member cmpInst key done then specialize poly nextId done (unbox rest)
+        else
+          let (f, allTys) = key in
+          case map.lookup symCmp f poly of
+            { None -> specialize poly nextId done (unbox rest)
+            | Some(info) ->
+                let (vs, rest1) = info in
+                let (es, bt) = rest1 in
+                let (bodyTy, bodyTm) = bt in
+                let nv = length vs in
+                let tvArgs = checker.takeL nv allTys in
+                let evArgs = map effOfTy (dropL nv allTys) in
+                let tv = zipMap vs tvArgs map.Tip in
+                let ev = zipMap es evArgs map.Tip in
+                let instTy = substTy tv ev bodyTy in
+                let instTm = substTerm tv ev bodyTm in
+                let id = mkMono nextId in
+                let done2 = map.insert cmpInst key (id, (instTy, instTm)) done in
+                let more = instsIn poly instTm (unbox rest) in
+                specialize poly (nextId +% 1) done2 more } }
+
+-- Rewrite ETyApp(f, tys) -> EVar(instSym) and resolve usize -> u64 ----------------------------
+
+private def resSym : u32 -> u32 = \s. if s == sUsize () then sU64 () else s
+
+def resolveTy64 : Ty ->{Diverge} Ty =
+  \t. case t of
+    { TInt(n) -> TInt(resSym n)
+    | TFun(a, e, b) -> TFun(box (resolveTy64 (unbox a)), e, box (resolveTy64 (unbox b)))
+    | TLFun(a, e, b) -> TLFun(box (resolveTy64 (unbox a)), e, box (resolveTy64 (unbox b)))
+    | TData(d, ts) -> TData(d, box (map resolveTy64 (unbox ts)))
+    | TBox(a) -> TBox(box (resolveTy64 (unbox a)))
+    | TPair(a, b) -> TPair(box (resolveTy64 (unbox a)), box (resolveTy64 (unbox b)))
+    | TForall(vs, es, b) -> TForall(vs, es, box (resolveTy64 (unbox b)))
+    | TRef(a) -> TRef(box (resolveTy64 (unbox a)))
+    | TMut(a) -> TMut(box (resolveTy64 (unbox a)))
+    | _ -> t }
+
+private def rewriteAlt : map.Map (u32, List Ty) (u32, (Ty, Term)) -> Alt ->{Diverge} Alt =
+  \insts al. case al of { Alt(c, xs, b) -> Alt(c, xs, rewriteTerm insts b) }
+
+private def rewriteTerm : map.Map (u32, List Ty) (u32, (Ty, Term)) -> Term ->{Diverge} Term =
+  \insts tm. case tm of
+    { EAt(f, l, c, b) -> rewriteTerm insts (unbox b)
+    | ETyApp(f, tys) ->
+        (case map.lookup cmpInst (f, unbox tys) insts of
+          { Some(info) -> let (id, _) = info in EVar(id)
+          | None -> ETyApp(f, box (map resolveTy64 (unbox tys))) })
+    | ENum(neg, mag, it) -> ENum(neg, mag, resSym it)
+    | EConvert(to, e) -> EConvert(resSym to, box (rewriteTerm insts (unbox e)))
+    | ELam(x, t, b) -> ELam(x, resolveTy64 t, box (rewriteTerm insts (unbox b)))
+    | EApp(f, a) -> EApp(box (rewriteTerm insts (unbox f)), box (rewriteTerm insts (unbox a)))
+    | ELet(x, e, b) -> ELet(x, box (rewriteTerm insts (unbox e)), box (rewriteTerm insts (unbox b)))
+    | ELetPair(x, y, e, b) -> ELetPair(x, y, box (rewriteTerm insts (unbox e)), box (rewriteTerm insts (unbox b)))
+    | ESeq(a, b) -> ESeq(box (rewriteTerm insts (unbox a)), box (rewriteTerm insts (unbox b)))
+    | EIf(c, a, b) -> EIf(box (rewriteTerm insts (unbox c)), box (rewriteTerm insts (unbox a)), box (rewriteTerm insts (unbox b)))
+    | EPrim(op, a, b) -> EPrim(op, box (rewriteTerm insts (unbox a)), box (rewriteTerm insts (unbox b)))
+    | EBox(e) -> EBox(box (rewriteTerm insts (unbox e)))
+    | EUnbox(e) -> EUnbox(box (rewriteTerm insts (unbox e)))
+    | EPair(a, b) -> EPair(box (rewriteTerm insts (unbox a)), box (rewriteTerm insts (unbox b)))
+    | ECon(c, tys, args) -> ECon(c, box (map resolveTy64 (unbox tys)), box (map (\a. rewriteTerm insts a) (unbox args)))
+    | ECase(e, alts) -> ECase(box (rewriteTerm insts (unbox e)), box (map (\al. rewriteAlt insts al) (unbox alts)))
+    | EHandle(l, e, cs) -> EHandle(l, box (rewriteTerm insts (unbox e)), box (map (\al. rewriteAlt insts al) (unbox cs)))
+    | ECocase(d, tys, bs) -> ECocase(d, box (map resolveTy64 (unbox tys)), box (map (\al. rewriteAlt insts al) (unbox bs)))
+    | EProj(e, o) -> EProj(box (rewriteTerm insts (unbox e)), o)
+    | _ -> tm }
+
+private def resolveCtor64 : Ctor ->{Diverge} Ctor =
+  \c. case c of { Ctor(n, fs) -> Ctor(n, map resolveTy64 fs) }
+
+private def resolveDecl64 : Decl ->{Diverge} Decl =
+  \d. case d of
+    { DData(lin, n, ps, cs) -> DData(lin, n, ps, map resolveCtor64 cs)
+    | DCodata(n, ps, os) -> DCodata(n, ps, map resolveCtor64 os)
+    | DEffect(l, os) -> DEffect(l, map resolveCtor64 os)
+    | DCell(n, it, arr, len, v) -> DCell(n, resSym it, arr, len, v)
+    | other -> other }
+
+-- Monomorphize a checked Core program and resolve usize -> u64.
+def monomorphize : List Decl -> Term -> Ty ->{Diverge, Panic} (List Decl, (Term, Ty)) =
+  \decls mainTm mainTy.
+    let poly = foldl (\acc d. case d of
+      { DDef(f, t, e) -> (case t of
+          { TForall(vs, es, b) -> map.insert symCmp f (map (\vk. let (v, k) = vk in v) vs, (es, (unbox b, e))) acc
+          | _ -> acc })
+      | _ -> acc }) map.Tip decls in
+    let monoDefs = foldl (\acc d. case d of
+      { DDef(f, t, e) -> if map.member symCmp f poly then acc else Cons((f, (t, e)), box acc)
+      | _ -> acc }) Nil decls in
+    let others = reverse (foldl (\acc d. case d of
+      { DDef(_, _, _) -> acc
+      | _ -> Cons(resolveDecl64 d, box acc) }) Nil decls) in
+    let seeds = instsIn poly mainTm (foldl (\acc fd. let (f, te) = fd in let (t, e) = te in instsIn poly e acc) Nil monoDefs) in
+    let insts = specialize poly 0 map.Tip seeds in
+    let outMono = map (\fd. let (f, te) = fd in let (t, e) = te in DDef(f, resolveTy64 t, rewriteTerm insts e)) (reverse monoDefs) in
+    let outInst = map (\kv. let (k, info) = kv in let (id, te) = info in let (t, e) = te in DDef(id, resolveTy64 t, rewriteTerm insts e)) (map.toList insts) in
+    (append others (append outMono outInst), (rewriteTerm insts mainTm, resolveTy64 mainTy))

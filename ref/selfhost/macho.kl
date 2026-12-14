@@ -1,0 +1,271 @@
+-- Direct 64-bit ARM64 Mach-O relocatable object (MH_OBJECT) assembler & writer in Keel (Phase 5).
+-- Mirrors ref/src/Keel/MachO.hs, operating on integer label IDs and flat Arrays updated in place.
+
+import std.string
+import std.map
+import encode
+import name
+
+-- Byte buffer helpers (in-place arrayPush on uniquely owned Array u8) -------------------------
+
+def putU8 : Array u8 -> u8 -> Array u8 = \buf b. arrayPush buf b
+
+def putU16LE : Array u8 -> u32 -> Array u8 =
+  \buf v. arrayPush (arrayPush buf ((v land 0xffu32) as u8)) (((v lsr 8u32) land 0xffu32) as u8)
+
+def putU32LE : Array u8 -> u32 -> Array u8 =
+  \buf v.
+    let b0 = arrayPush buf ((v land 0xffu32) as u8) in
+    let b1 = arrayPush b0 (((v lsr 8u32) land 0xffu32) as u8) in
+    let b2 = arrayPush b1 (((v lsr 16u32) land 0xffu32) as u8) in
+    arrayPush b2 (((v lsr 24u32) land 0xffu32) as u8)
+
+def putU64LE : Array u8 -> u64 -> Array u8 =
+  \buf v.
+    let lo = (v land 0xffffffffu64) as u32 in
+    let hi = ((v lsr 32u64) land 0xffffffffu64) as u32 in
+    putU32LE (putU32LE buf lo) hi
+
+def putZeros : Array u8 -> i64 ->{Diverge} Array u8 =
+  \buf n. if n <= 0 then buf else putZeros (arrayPush buf 0u8) (n -% 1)
+
+def putBytesFrom : Array u8 -> Array u8 -> i64 -> i64 ->{Diverge, Panic} Array u8 =
+  \dst src i n. if i >= n then dst else putBytesFrom (arrayPush dst (arrayGet src i)) src (i +% 1) n
+
+def putBytes : Array u8 -> Array u8 ->{Diverge, Panic} Array u8 =
+  \dst src. putBytesFrom dst src 0 (arrayLength src)
+
+def putFixed16 : Array u8 -> Array u8 ->{Diverge, Panic} Array u8 =
+  \buf s.
+    let n = arrayLength s in
+    let k = if n > 16 then 16 else n in
+    putZeros (putBytesFrom buf s 0 k) (16 -% k)
+
+-- Integer comparison for Maps -----------------------------------------------------------------
+
+private def cmpI64 : i64 -> i64 -> Ordering =
+  \a b. if a < b then Less else if a == b then Equal else Greater
+
+-- Section codes: 0 = __text, 1 = __data, 2 = __bss
+private def secCode : Sec -> i64 =
+  \s. case s of { SecText -> 0 | SecData -> 1 | SecBss -> 2 }
+
+-- Pass 1 state:
+-- Pass1(curSec, textOff, dataOff, bssOff, textInsts, dataBuf, dataRels, symSec, symOff)
+-- symSec / symOff are flat Arrays indexed by symId (0..numSyms-1), -1 = undefined!
+data Pass1 = Pass1(i64, i64, i64, i64, Array AInst, Array u8, Array (i64, i64), Array i64, Array i64)
+
+private def alignUp : i64 -> i64 -> i64 =
+  \off al.
+    let m = al -% 1 in
+    (off +% m) land (0 -% al)
+
+private def pushNops : Array AInst -> i64 ->{Diverge} Array AInst =
+  \arr n. if n <= 0 then arr else pushNops (arrayPush arr (AMov(true, 31u32, 31u32))) (n -% 1)
+
+private def stepItem : Pass1 -> AsmItem ->{Diverge, Panic} Pass1 =
+  \st item. case st of
+    { Pass1(sec, tOff, dOff, bOff, tArr, dBuf, dRels, sSec, sOff) -> case item of
+        { IInst(inst) -> Pass1(sec, tOff +% 4, dOff, bOff, arrayPush tArr inst, dBuf, dRels, sSec, sOff)
+        | ILabel(sym) ->
+            let off = if sec == 0 then tOff else if sec == 1 then dOff else bOff in
+            Pass1(sec, tOff, dOff, bOff, tArr, dBuf, dRels, arraySet sSec sym sec, arraySet sOff sym off)
+        | ISec(s) -> Pass1(secCode s, tOff, dOff, bOff, tArr, dBuf, dRels, sSec, sOff)
+        | IAlign(p) ->
+            let al = 1 lsl p in
+            if sec == 0 then
+              let tOff2 = alignUp tOff al in
+              let pad = (tOff2 -% tOff) lsr 2 in
+              Pass1(sec, tOff2, dOff, bOff, pushNops tArr pad, dBuf, dRels, sSec, sOff)
+            else if sec == 1 then
+              let dOff2 = alignUp dOff al in
+              Pass1(sec, tOff, dOff2, bOff, tArr, putZeros dBuf (dOff2 -% dOff), dRels, sSec, sOff)
+            else
+              Pass1(sec, tOff, dOff, alignUp bOff al, tArr, dBuf, dRels, sSec, sOff)
+        | IQuad(w) ->
+            Pass1(sec, tOff, dOff +% 8, bOff, tArr, putU64LE dBuf w, dRels, sSec, sOff)
+        | IQuadSym(sym, addend) ->
+            Pass1(sec, tOff, dOff +% 8, bOff, tArr, putU64LE dBuf (addend as u64), arrayPush dRels (dOff, sym), sSec, sOff)
+        | IWord32(w) ->
+            Pass1(sec, tOff, dOff +% 4, bOff, tArr, putU32LE dBuf w, dRels, sSec, sOff)
+        | IBytes(bs) ->
+            Pass1(sec, tOff, dOff +% arrayLength bs, bOff, tArr, putBytes dBuf bs, dRels, sSec, sOff)
+        | IZero(n) ->
+            Pass1(sec, tOff, dOff +% n, bOff, tArr, putZeros dBuf n, dRels, sSec, sOff)
+        | IZerofill(sym, sz, alPow) ->
+            let al = 1 lsl alPow in
+            let off = alignUp bOff al in
+            Pass1(sec, tOff, dOff, off +% sz, tArr, dBuf, dRels, arraySet sSec sym 2, arraySet sOff sym off) } }
+
+private def runPass1 : Pass1 -> Array AsmItem -> i64 -> i64 ->{Diverge, Panic} Pass1 =
+  \st items i n. if i >= n then st else runPass1 (stepItem st (arrayGet items i)) items (i +% 1) n
+
+-- Pass 2: encode __text instructions into bytes + collect text relocations --------------------
+
+data TextOut = TextOut(Array u8, Array (i64, (RelKind, i64)))
+
+private def encodeTextLoop : Array i64 -> Array i64 -> Array AInst -> i64 -> i64 -> Array u8 -> Array (i64, (RelKind, i64)) ->{Diverge, Panic} TextOut =
+  \sSec sOff tArr i n buf rels.
+    if i >= n then TextOut(buf, rels)
+    else
+      let pc = i lsl 2 in
+      let resolve = \sym. if arrayGet sSec sym == 0 then arrayGet sOff sym else -1 in
+      case encodeAInst resolve pc (arrayGet tArr i) of
+        { Enc(w, mRel) ->
+            let buf2 = putU32LE buf w in
+            let rels2 = case mRel of { None -> rels | Some(kr) -> arrayPush rels (pc, kr) } in
+            encodeTextLoop sSec sOff tArr (i +% 1) n buf2 rels2 }
+
+-- Symbol table & relocation table emission ----------------------------------------------------
+
+private def markRefText : Array (i64, (RelKind, i64)) -> i64 -> i64 -> map.Map i64 Bool ->{Diverge, Panic} map.Map i64 Bool =
+  \rels i n acc. if i >= n then acc
+    else let (pc, kr) = arrayGet rels i in let (k, sym) = kr in
+      markRefText rels (i +% 1) n (map.insert cmpI64 sym true acc)
+
+private def markRefData : Array (i64, i64) -> i64 -> i64 -> map.Map i64 Bool ->{Diverge, Panic} map.Map i64 Bool =
+  \rels i n acc. if i >= n then acc
+    else let (off, sym) = arrayGet rels i in
+      markRefData rels (i +% 1) n (map.insert cmpI64 sym true acc)
+
+private def symNameFor : Array (Array u8) -> i64 ->{Diverge, Panic} Array u8 =
+  \names sym.
+    if sym >= 0 && sym < arrayLength names then
+      let s = arrayGet names sym in
+      if arrayLength s > 0 then s else nApp (nb "lL_") (nb (string.fromInt sym))
+    else nApp (nb "lL_") (nb (string.fromInt sym))
+
+private def putSection64 : Array u8 -> Array u8 -> Array u8 -> u64 -> u64 -> u32 -> u32 -> u32 -> u32 -> u32 ->{Diverge, Panic} Array u8 =
+  \buf sect seg addr sz off al reloff nreloc flags.
+    let b0 = putFixed16 (putFixed16 buf sect) seg in
+    let b1 = putU64LE (putU64LE b0 addr) sz in
+    let b2 = putU32LE (putU32LE (putU32LE (putU32LE (putU32LE b1 off) al) reloff) nreloc) flags in
+    putU32LE (putU32LE (putU32LE b2 0u32) 0u32) 0u32
+
+private def relKindBits : RelKind -> (u32, (u32, u32)) =
+  \k. case k of
+    { RelBranch26 -> (1u32, (2u32, 2u32))
+    | RelPage21 -> (1u32, (2u32, 3u32))
+    | RelPageOff12 -> (0u32, (2u32, 4u32)) }
+
+private def emitTextRels : Array u8 -> Array (i64, (RelKind, i64)) -> map.Map i64 u32 -> i64 ->{Diverge, Panic} Array u8 =
+  \buf rels symIdx i.
+    if i < 0 then buf
+    else
+      let (off, kr) = arrayGet rels i in
+      let (k, sym) = kr in
+      let idx = case map.lookup cmpI64 sym symIdx of { Some(v) -> v | None -> 0u32 } in
+      let (pcrel, lt) = relKindBits k in let (rlen, rtype) = lt in
+      let info = (idx land 0x00ffffffu32) lor (pcrel lsl 24u32) lor (rlen lsl 25u32) lor (1u32 lsl 27u32) lor (rtype lsl 28u32) in
+      emitTextRels (putU32LE (putU32LE buf (off as u32)) info) rels symIdx (i -% 1)
+
+private def emitDataRels : Array u8 -> Array (i64, i64) -> map.Map i64 u32 -> i64 ->{Diverge, Panic} Array u8 =
+  \buf rels symIdx i.
+    if i < 0 then buf
+    else
+      let (off, sym) = arrayGet rels i in
+      let idx = case map.lookup cmpI64 sym symIdx of { Some(v) -> v | None -> 0u32 } in
+      let info = (idx land 0x00ffffffu32) lor (3u32 lsl 25u32) lor (1u32 lsl 27u32) in
+      emitDataRels (putU32LE (putU32LE buf (off as u32)) info) rels symIdx (i -% 1)
+
+-- Build string table and return (offsets array matching allSyms, strTab bytes).
+private def buildStrTab : Array (Array u8) -> List i64 -> Array u8 -> Array u32 ->{Diverge, Panic} (Array u32, Array u8) =
+  \names syms buf offs. case syms of
+    { Nil -> (offs, buf)
+    | Cons(sym, rest) ->
+        let off = (arrayLength buf) as u32 in
+        let nm = symNameFor names sym in
+        let buf2 = arrayPush (putBytes buf nm) 0u8 in
+        buildStrTab names (unbox rest) buf2 (arrayPush offs off) }
+
+private def emitNlists : Array u8 -> List i64 -> i64 -> Array u32 -> Array i64 -> Array i64 -> i64 -> u64 -> u64 ->{Diverge, Panic} Array u8 =
+  \buf syms i strOffs sSec sOff mainSym dataVm bssVm. case syms of
+    { Nil -> buf
+    | Cons(sym, rest) ->
+        let stOff = arrayGet strOffs i in
+        let sec = arrayGet sSec sym in
+        let off = arrayGet sOff sym in
+        let nType = if sec < 0 then 0x01u8 else if sym == mainSym then 0x0fu8 else 0x0eu8 in
+        let nSect = if sec < 0 then 0u8 else (sec +% 1) as u8 in
+        let baseVm = if sec == 0 then 0u64 else if sec == 1 then dataVm else if sec == 2 then bssVm else 0u64 in
+        let nVal = if sec < 0 then 0u64 else baseVm +% (off as u64) in
+        let b1 = putU32LE buf stOff in
+        let b2 = arrayPush (arrayPush b1 nType) nSect in
+        let b3 = putU64LE (putU16LE b2 0u32) nVal in
+        emitNlists b3 (unbox rest) (i +% 1) strOffs sSec sOff mainSym dataVm bssVm }
+
+private def indexSyms : List i64 -> u32 -> map.Map i64 u32 -> map.Map i64 u32 =
+  \syms idx acc. case syms of
+    { Nil -> acc
+    | Cons(s, rest) -> indexSyms (unbox rest) (idx +% 1u32) (map.insert cmpI64 s idx acc) }
+
+-- Assemble items into a complete 64-bit ARM64 Mach-O MH_OBJECT (.o) byte array.
+--   numSyms: total number of symbol/label IDs (0..numSyms-1)
+--   symNames: Array (Array u8) of names for named symbols (empty Array u8 for anonymous local labels)
+--   mainSym: the global symbol ID to export (typically _main)
+--   items: Array AsmItem
+def assembleMachO : i64 -> Array (Array u8) -> i64 -> Array AsmItem ->{Diverge, Panic} Array u8 =
+  \numSyms symNames mainSym items.
+    let sSec0 = arrayNew numSyms (0 -% 1) in
+    let sOff0 = arrayNew numSyms 0 in
+    let p1 = runPass1 (Pass1(0, 0, 0, 0, arrayEmpty, arrayEmpty, arrayEmpty, sSec0, sOff0)) items 0 (arrayLength items) in
+    case p1 of
+      { Pass1(_, textLen, dataLen, bssLen, tArr, dataBuf, dataRels, sSec, sOff) ->
+          case encodeTextLoop sSec sOff tArr 0 (arrayLength tArr) arrayEmpty arrayEmpty of
+            { TextOut(textBuf, textRels) ->
+                let refs0 = markRefText textRels 0 (arrayLength textRels) map.Tip in
+                let refs = markRefData dataRels 0 (arrayLength dataRels) refs0 in
+                let refKeys = map (\kv. let (k, v) = kv in k) (map.toList refs) in
+                let localDefs = reverse (foldl (\acc s. if arrayGet sSec s >= 0 && s != mainSym then Cons(s, box acc) else acc) Nil refKeys) in
+                let extDefs = if mainSym >= 0 && arrayGet sSec mainSym >= 0 then Cons(mainSym, box Nil) else Nil in
+                let undefs = reverse (foldl (\acc s. if arrayGet sSec s < 0 then Cons(s, box acc) else acc) Nil refKeys) in
+                let allSyms = append localDefs (append extDefs undefs) in
+                let symIdx = indexSyms allSyms 0u32 map.Tip in
+                let textVm = 0u64 in
+                let dataVm = (alignUp textLen 8) as u64 in
+                let bssVm = (alignUp ((dataVm as i64) +% dataLen) 16) as u64 in
+                let (strOffs, strBuf0) = buildStrTab symNames allSyms (arrayPush arrayEmpty 0u8) arrayEmpty in
+                let strRawLen = arrayLength strBuf0 in
+                let strPad = (4 -% (strRawLen land 3)) land 3 in
+                let strTabSize = strRawLen +% strPad in
+                -- File layout
+                let sizeofCmds = 440 in -- 312 + 24 + 24 + 80
+                let textFileOff = 472 in -- 32 + 440 (8-byte aligned)
+                let textPad = alignUp textLen 8 -% textLen in
+                let dataFileOff = textFileOff +% textLen +% textPad in
+                let dataPad = alignUp dataLen 4 -% dataLen in
+                let textRelOff = dataFileOff +% dataLen +% dataPad in
+                let nTextRel = arrayLength textRels in
+                let dataRelOff = textRelOff +% (8 *% nTextRel) in
+                let nDataRel = arrayLength dataRels in
+                let symOff = dataRelOff +% (8 *% nDataRel) in
+                let nLocal = length localDefs in
+                let nExtDef = length extDefs in
+                let nUndef = length undefs in
+                let nSyms = nLocal +% nExtDef +% nUndef in
+                let strOff = symOff +% (16 *% nSyms) in
+                let segFileSize = (dataFileOff -% textFileOff) +% dataLen in
+                let segVmSize = bssVm +% (bssLen as u64) in
+                -- Emit Mach-O header
+                let b0 = putU32LE (putU32LE (putU32LE (putU32LE (putU32LE (putU32LE (putU32LE (putU32LE arrayEmpty
+                  0xfeedfacfu32) 0x0100000cu32) 0u32) 1u32) 4u32) (sizeofCmds as u32)) 0u32) 0u32 in
+                -- LC_SEGMENT_64
+                let b1 = putU32LE (putU32LE (putU32LE (putU32LE (putU64LE (putU64LE (putU64LE (putU64LE (putFixed16 (putU32LE (putU32LE b0 0x19u32) 312u32) (nEmpty ()))
+                  0u64) segVmSize) (textFileOff as u64)) (segFileSize as u64)) 7u32) 7u32) 3u32) 0u32 in
+                let b2 = putSection64 b1 (nb "__text") (nb "__TEXT") textVm (textLen as u64) (textFileOff as u32) 2u32 (if nTextRel == 0 then 0u32 else textRelOff as u32) (nTextRel as u32) 0x80000400u32 in
+                let b3 = putSection64 b2 (nb "__data") (nb "__DATA") dataVm (dataLen as u64) (dataFileOff as u32) 3u32 (if nDataRel == 0 then 0u32 else dataRelOff as u32) (nDataRel as u32) 0x00000000u32 in
+                let b4 = putSection64 b3 (nb "__bss") (nb "__DATA") bssVm (bssLen as u64) 0u32 4u32 0u32 0u32 0x00000001u32 in
+                -- LC_BUILD_VERSION
+                let b5 = putU32LE (putU32LE (putU32LE (putU32LE (putU32LE (putU32LE b4 0x32u32) 24u32) 1u32) 0x000e0000u32) 0x000e0000u32) 0u32 in
+                -- LC_SYMTAB
+                let b6 = putU32LE (putU32LE (putU32LE (putU32LE (putU32LE (putU32LE b5 0x02u32) 24u32) (symOff as u32)) (nSyms as u32)) (strOff as u32)) (strTabSize as u32) in
+                -- LC_DYSYMTAB
+                let b7 = putZeros (putU32LE (putU32LE (putU32LE (putU32LE (putU32LE (putU32LE (putU32LE (putU32LE b6
+                  0x0bu32) 80u32) 0u32) (nLocal as u32)) (nLocal as u32)) (nExtDef as u32)) ((nLocal +% nExtDef) as u32)) (nUndef as u32)) 48 in
+                -- Sections + relocs + symtab + strtab
+                let b8 = putZeros (putBytes b7 textBuf) textPad in
+                let b9 = putZeros (putBytes b8 dataBuf) dataPad in
+                let b10 = emitTextRels b9 textRels symIdx (nTextRel -% 1) in
+                let b11 = emitDataRels b10 dataRels symIdx (nDataRel -% 1) in
+                let b12 = emitNlists b11 allSyms 0 strOffs sSec sOff mainSym dataVm bssVm in
+                putZeros (putBytes b12 strBuf0) strPad } }

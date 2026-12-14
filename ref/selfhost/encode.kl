@@ -1,0 +1,319 @@
+-- Direct AArch64 (ARMv8) 32-bit instruction IR and binary encoder in Keel (Phase 5).
+-- Mirrors ref/src/Keel/AArch64/Encode.hs; labels and external symbols are integer IDs (i64)
+-- so branch resolution is O(1) array indexing with zero string formatting or parsing.
+
+-- Relocation kinds for Mach-O ARM64 object files.
+data RelKind = RelBranch26 | RelPage21 | RelPageOff12
+
+-- Encoded 32-bit instruction word + optional relocation (kind, symId).
+data Enc = Enc(u32, Option (RelKind, i64))
+
+-- Condition codes (4-bit ARM64 encodings).
+def cEQ : Unit -> u32 = \u. 0u32
+def cNE : Unit -> u32 = \u. 1u32
+def cCS : Unit -> u32 = \u. 2u32
+def cHS : Unit -> u32 = \u. 2u32
+def cCC : Unit -> u32 = \u. 3u32
+def cLO : Unit -> u32 = \u. 3u32
+def cMI : Unit -> u32 = \u. 4u32
+def cPL : Unit -> u32 = \u. 5u32
+def cVS : Unit -> u32 = \u. 6u32
+def cVC : Unit -> u32 = \u. 7u32
+def cHI : Unit -> u32 = \u. 8u32
+def cLS : Unit -> u32 = \u. 9u32
+def cGE : Unit -> u32 = \u. 10u32
+def cLT : Unit -> u32 = \u. 11u32
+def cGT : Unit -> u32 = \u. 12u32
+def cLE : Unit -> u32 = \u. 13u32
+def cAL : Unit -> u32 = \u. 14u32
+
+-- Typed AArch64 instructions (registers are u32 in 0..31; labels/symbols are i64 IDs).
+data AInst =
+    ARet
+  | ABr(Bool, u32)                                  -- (isLink, rn): br / blr
+  | AB(i64)                                         -- b sym
+  | ABl(i64)                                        -- bl sym
+  | ABCond(u32, i64)                                -- b.<cc> sym
+  | ACbz(Bool, Bool, u32, i64)                      -- (is64, isNz, rt, sym)
+  | ATbz(Bool, u32, u32, i64)                       -- (isNz, rt, bit, sym)
+  | AAdrp(u32, i64)                                 -- adrp xD, sym@PAGE
+  | AAddPageOff(u32, u32, i64)                      -- add xD, xN, sym@PAGEOFF
+  | AMov(Bool, u32, u32)                            -- (is64, rd, rm); 31 = xzr/wzr
+  | AMovSp(u32, u32)                                -- mov rd, rn involving SP
+  | AMovImm(Bool, u32, i64)                         -- mov rd, #imm
+  | AMovZ(u32, u32, u32)                            -- movz xD, #imm16, lsl #(16*hw)
+  | AMovN(u32, u32, u32)                            -- movn xD, #imm16, lsl #(16*hw)
+  | AMovK(u32, u32, u32)                            -- movk xD, #imm16, lsl #(16*hw)
+  | AAddSubImm(Bool, Bool, Bool, u32, u32, i64)     -- (is64, isSub, isS, rd, rn, imm12)
+  | AAddSubImm12(Bool, Bool, u32, u32, i64)         -- (is64, isSub, rd, rn, imm12 << 12)
+  | AAddSubReg(Bool, Bool, Bool, u32, u32, u32, u32, u32) -- (is64, isSub, isS, rd, rn, rm, shType, shAmt)
+  | ASubSpReg(u32)                                  -- sub sp, sp, xM
+  | ACmpImm(Bool, Bool, u32, i64)                   -- (is64, isCmn, rn, imm12)
+  | ACmpReg(Bool, u32, u32, u32, u32)               -- (is64, rn, rm, shType, shAmt)
+  | ALogicReg(Bool, u32, u32, u32, u32)             -- (is64, opc 0=and 1=orr 2=eor, rd, rn, rm)
+  | ALogicImm(Bool, u32, u32, u32, u64)             -- (is64, opc, rd, rn, mask)
+  | ATstImm(Bool, u32, u64)                         -- (is64, rn, mask)
+  | AShiftImm(Bool, u32, u32, u32, u32)             -- (is64, kind 0=lsl 1=lsr 2=asr, rd, rn, k)
+  | AShiftReg(Bool, u32, u32, u32, u32)             -- (is64, kind, rd, rn, rm)
+  | ASxt(u32, u32, u32)                             -- (imms 7=b 15=h 31=w, rd, rn)
+  | AMul(u32, u32, u32)
+  | AMsub(u32, u32, u32, u32)
+  | AMulH(Bool, u32, u32, u32)                      -- (isSigned, rd, rn, rm)
+  | ADiv(Bool, u32, u32, u32)                       -- (isSigned, rd, rn, rm)
+  | ACset(u32, u32)
+  | ACsel(u32, u32, u32, u32)
+  | ACsinv(u32, u32, u32, u32)
+  | ALdrImm(u32, u32, u32, i64)                     -- (kind: 0=x 1=w 2=sw 3=b 4=sb 5=h, rt, rn, off)
+  | AStrImm(u32, u32, u32, i64)                     -- (kind: 0=x 1=w 3=b 5=h, rt, rn, off)
+  | ALdStReg(Bool, u32, u32, u32, Bool)             -- (isLoad, rt, rn, rm, scaled)
+  | ALdStByteReg(Bool, u32, u32, u32)               -- (isLoad, rt, rn, rm) ldrb/strb [rn, rm]
+  | ALdpStp(Bool, u32, u32, u32, u32, i64)          -- (isLoad, mode 0=off 1=pre 2=post, rt1, rt2, rn, off)
+  | ALdaxr(Bool, u32, u32)                          -- (is64, rt, rn)
+  | AStlxr(Bool, u32, u32, u32)                     -- (is64, rs, rt, rn)
+  | AFmovToD(u32, u32)
+  | AFmovFromD(u32, u32)
+  | AFpBin(u32, u32, u32, u32)                      -- (0=fadd 1=fsub 2=fmul 3=fdiv, dD, dN, dM)
+  | AFsqrt(u32, u32)
+  | AFcmp(u32, u32)
+  | ACvtToFp(Bool, u32, u32)
+  | ACvtFromFp(Bool, u32, u32)
+  | ARbit(u32, u32)                                 -- rbit xD, xN
+  | AClz(u32, u32)                                  -- clz xD, xN
+  | ARev(Bool, u32, u32)                            -- (is32Rev, wd, wn): false=rev16, true=rev
+  | ATstReg(Bool, u32, u32)                         -- (is64, rn, rm): tst rn, rm
+
+-- Section identifiers for AsmItem.
+data Sec = SecText | SecData | SecBss
+
+-- Assembly stream items consumed directly by macho.kl.
+data AsmItem =
+    IInst(AInst)
+  | ILabel(i64)
+  | ISec(Sec)
+  | IAlign(i64)                   -- .p2align p
+  | IQuad(u64)                    -- 8-byte literal in __data
+  | IQuadSym(i64, i64)            -- 8-byte symbol + addend in __data
+  | IWord32(u32)                  -- 4-byte literal in __data
+  | IBytes(Array u8)              -- raw bytes (e.g. null-terminated cstring) in __data
+  | IZero(i64)                    -- n zero bytes in __data
+  | IZerofill(i64, i64, i64)      -- (symId, size, alignPow) in __bss
+
+-- Helpers -------------------------------------------------------------------------------------
+
+private def sfBit : Bool -> u32 = \sf. if sf then 0x80000000u32 else 0u32
+private def opBit : Bool -> u32 = \isSub. if isSub then 0x40000000u32 else 0u32
+private def sBit : Bool -> u32 = \isS. if isS then 0x20000000u32 else 0u32
+
+private def plain : u32 -> Enc = \w. Enc(w, None)
+private def withRel : u32 -> RelKind -> i64 -> Enc = \w k sym. Enc(w, Some((k, sym)))
+
+-- Count set bits in a u64.
+private def popCount64 : u64 -> i64 ->{Diverge} i64 =
+  \x acc. if x == 0u64 then acc else popCount64 (x land (x -% 1u64)) (acc +% 1)
+
+private def elemMask : i64 -> u64 =
+  \e. if e == 64 then 0xffffffffffffffffu64 else (1u64 lsl (e as u64)) -% 1u64
+
+private def repeatsAt : i64 -> i64 -> u64 -> u64 -> i64 ->{Diverge} Bool =
+  \width e val chunk sh.
+    if sh >= width then true
+    else if ((val lsr (sh as u64)) land elemMask e) == chunk then repeatsAt width e val chunk (sh +% e)
+    else false
+
+private def rotR64 : i64 -> u64 -> i64 -> u64 =
+  \e x r.
+    if r == 0 then x
+    else ((x lsr (r as u64)) lor (x lsl ((e -% r) as u64))) land elemMask e
+
+private def findRot : i64 -> u64 -> u64 -> i64 -> i64 ->{Diverge} Option (u32, (u32, u32)) =
+  \e v base ones r.
+    if r >= e then None
+    else if rotR64 e base r == v then
+      let nBit = if e == 64 then 1u32 else 0u32 in
+      let immr = r as u32 in
+      let imms = (((0 -% (2 *% e)) as u32) land 0x3fu32) lor ((ones -% 1) as u32) in
+      Some((nBit, (immr, imms)))
+    else findRot e v base ones (r +% 1)
+
+private def tryLogElem : i64 -> u64 -> i64 ->{Diverge} Option (u32, (u32, u32)) =
+  \width val e.
+    if e > width then None
+    else
+      let m = elemMask e in
+      let chunk = val land m in
+      if e == width || repeatsAt width e val chunk e then
+        let ones = popCount64 chunk 0 in
+        let base = (1u64 lsl (ones as u64)) -% 1u64 in
+        (case findRot e chunk base ones 0 of
+          { Some(res) -> Some(res)
+          | None -> tryLogElem width val (e *% 2) })
+      else tryLogElem width val (e *% 2)
+
+-- ARMv8 logical immediate encoder: returns Some((N, (immr, imms))) if encodable.
+def encodeLogicalImm : Bool -> u64 ->{Diverge} Option (u32, (u32, u32)) =
+  \sf val0.
+    let width = if sf then 64 else 32 in
+    let fullMask = if sf then 0xffffffffffffffffu64 else 0xffffffffu64 in
+    let val = val0 land fullMask in
+    if val == 0u64 || val == fullMask then None
+    else tryLogElem width val 2
+
+private def tryMovShift : Bool -> u32 -> u64 -> u64 -> i64 ->{Diverge} Option u32 =
+  \sf rd w wNot sh.
+    let limit = if sf then 64 else 32 in
+    if sh >= limit then None
+    else
+      let mask = 0xffffu64 lsl (sh as u64) in
+      let invMask = mask lxor 0xffffffffffffffffu64 in
+      let hw = (sh lsr 4) as u32 in
+      if (w land invMask) == 0u64 then
+        let imm16 = ((w lsr (sh as u64)) land 0xffffu64) as u32 in
+        Some(sfBit sf lor 0x52800000u32 lor (hw lsl 21u32) lor (imm16 lsl 5u32) lor rd)
+      else if (wNot land invMask) == 0u64 then
+        let imm16 = ((wNot lsr (sh as u64)) land 0xffffu64) as u32 in
+        Some(sfBit sf lor 0x12800000u32 lor (hw lsl 21u32) lor (imm16 lsl 5u32) lor rd)
+      else tryMovShift sf rd w wNot (sh +% 16)
+
+private def encodeMovImm : Bool -> u32 -> i64 ->{Diverge} Enc =
+  \sf rd v.
+    let fullMask = if sf then 0xffffffffffffffffu64 else 0xffffffffu64 in
+    let w = (v as u64) land fullMask in
+    let wNot = (w lxor 0xffffffffffffffffu64) land fullMask in
+    case tryMovShift sf rd w wNot 0 of
+      { Some(word) -> plain word
+      | None -> case encodeLogicalImm sf w of
+          { Some(res) -> let (nBit, rr) = res in let (immr, imms) = rr in
+              plain (sfBit sf lor 0x320003e0u32 lor (nBit lsl 22u32) lor (immr lsl 16u32) lor (imms lsl 10u32) lor rd)
+          | None -> plain 0xd4200000u32 } } -- brk #0 on impossible immediate
+
+private def encodeAddSubImm : Bool -> Bool -> Bool -> u32 -> u32 -> i64 -> u32 -> Enc =
+  \sf isSub isS rd rn v sh12.
+    if v >= 0 then
+      plain (sfBit sf lor opBit isSub lor sBit isS lor 0x11000000u32 lor (sh12 lsl 22u32) lor (((v as u32) land 0xfffu32) lsl 10u32) lor (rn lsl 5u32) lor rd)
+    else
+      let nv = 0 -% v in
+      plain (sfBit sf lor opBit (not isSub) lor sBit isS lor 0x11000000u32 lor (((nv as u32) land 0xfffu32) lsl 10u32) lor (rn lsl 5u32) lor rd)
+
+private def encodeMemImm : u32 -> u32 -> u32 -> u32 -> i64 -> Enc =
+  \sz opc rt rn off.
+    let scale = 1 lsl (sz as i64) in
+    let mask = scale -% 1 in
+    if off >= 0 && (off land mask) == 0 && (off lsr (sz as i64)) < 4096 then
+      let imm12 = (off lsr (sz as i64)) as u32 in
+      plain ((sz lsl 30u32) lor 0x39000000u32 lor (opc lsl 22u32) lor (imm12 lsl 10u32) lor (rn lsl 5u32) lor rt)
+    else
+      plain ((sz lsl 30u32) lor 0x38000000u32 lor (opc lsl 22u32) lor (((off as u32) land 0x1ffu32) lsl 12u32) lor (rn lsl 5u32) lor rt)
+
+-- Main instruction encoder: resolveText returns >= 0 byte offset in __text, or -1 if external.
+def encodeAInst : (i64 ->{Panic} i64) -> i64 -> AInst ->{Diverge, Panic} Enc =
+  \resolveText pc inst. case inst of
+    { ARet -> plain 0xd65f03c0u32
+    | ABr(isLink, rn) -> plain ((if isLink then 0xd63f0000u32 else 0xd61f0000u32) lor (rn lsl 5u32))
+    | AB(sym) ->
+        let target = resolveText sym in
+        if target >= 0 then
+          let disp = (target -% pc) lsr 2 in
+          plain (0x14000000u32 lor ((disp as u32) land 0x03ffffffu32))
+        else withRel 0x14000000u32 RelBranch26 sym
+    | ABl(sym) ->
+        let target = resolveText sym in
+        if target >= 0 then
+          let disp = (target -% pc) lsr 2 in
+          plain (0x94000000u32 lor ((disp as u32) land 0x03ffffffu32))
+        else withRel 0x94000000u32 RelBranch26 sym
+    | ABCond(cc, sym) ->
+        let target = resolveText sym in
+        let disp = (target -% pc) lsr 2 in
+        plain (0x54000000u32 lor (((disp as u32) land 0x7ffffu32) lsl 5u32) lor cc)
+    | ACbz(sf, isNz, rt, sym) ->
+        let target = resolveText sym in
+        let disp = (target -% pc) lsr 2 in
+        plain (sfBit sf lor (if isNz then 0x35000000u32 else 0x34000000u32) lor (((disp as u32) land 0x7ffffu32) lsl 5u32) lor rt)
+    | ATbz(isNz, rt, b, sym) ->
+        let target = resolveText sym in
+        let disp = (target -% pc) lsr 2 in
+        let b5 = (b lsr 5u32) land 1u32 in
+        let b40 = b land 0x1fu32 in
+        plain ((b5 lsl 31u32) lor (if isNz then 0x37000000u32 else 0x36000000u32) lor (b40 lsl 19u32) lor (((disp as u32) land 0x3fffu32) lsl 5u32) lor rt)
+    | AAdrp(rd, sym) -> withRel (0x90000000u32 lor rd) RelPage21 sym
+    | AAddPageOff(rd, rn, sym) -> withRel (0x91000000u32 lor (rn lsl 5u32) lor rd) RelPageOff12 sym
+    | AMov(sf, rd, rm) -> plain (sfBit sf lor 0x2a0003e0u32 lor (rm lsl 16u32) lor rd)
+    | AMovSp(rd, rn) -> plain (0x91000000u32 lor (rn lsl 5u32) lor rd)
+    | AMovImm(sf, rd, v) -> encodeMovImm sf rd v
+    | AMovZ(rd, imm16, hw) -> plain (0xd2800000u32 lor (hw lsl 21u32) lor ((imm16 land 0xffffu32) lsl 5u32) lor rd)
+    | AMovN(rd, imm16, hw) -> plain (0x92800000u32 lor (hw lsl 21u32) lor ((imm16 land 0xffffu32) lsl 5u32) lor rd)
+    | AMovK(rd, imm16, hw) -> plain (0xf2800000u32 lor (hw lsl 21u32) lor ((imm16 land 0xffffu32) lsl 5u32) lor rd)
+    | AAddSubImm(sf, isSub, isS, rd, rn, v) -> encodeAddSubImm sf isSub isS rd rn v 0u32
+    | AAddSubImm12(sf, isSub, rd, rn, v) -> encodeAddSubImm sf isSub false rd rn v 1u32
+    | AAddSubReg(sf, isSub, isS, rd, rn, rm, shType, shAmt) ->
+        plain (sfBit sf lor opBit isSub lor sBit isS lor 0x0b000000u32 lor (shType lsl 22u32) lor (rm lsl 16u32) lor (shAmt lsl 10u32) lor (rn lsl 5u32) lor rd)
+    | ASubSpReg(rm) -> plain (0xcb2063ffu32 lor (rm lsl 16u32))
+    | ACmpImm(sf, isCmn, rn, v) -> encodeAddSubImm sf (not isCmn) true 31u32 rn v 0u32
+    | ACmpReg(sf, rn, rm, shType, shAmt) ->
+        plain (sfBit sf lor 0x6b00001fu32 lor (shType lsl 22u32) lor (rm lsl 16u32) lor (shAmt lsl 10u32) lor (rn lsl 5u32))
+    | ALogicReg(sf, opc, rd, rn, rm) ->
+        plain (sfBit sf lor (opc lsl 29u32) lor 0x0a000000u32 lor (rm lsl 16u32) lor (rn lsl 5u32) lor rd)
+    | ALogicImm(sf, opc, rd, rn, mask) ->
+        (case encodeLogicalImm sf mask of
+          { Some(res) -> let (nBit, rr) = res in let (immr, imms) = rr in
+              plain (sfBit sf lor (opc lsl 29u32) lor 0x12000000u32 lor (nBit lsl 22u32) lor (immr lsl 16u32) lor (imms lsl 10u32) lor (rn lsl 5u32) lor rd)
+          | None -> plain 0xd4200000u32 })
+    | ATstImm(sf, rn, mask) ->
+        (case encodeLogicalImm sf mask of
+          { Some(res) -> let (nBit, rr) = res in let (immr, imms) = rr in
+              plain (sfBit sf lor 0x7200001fu32 lor (nBit lsl 22u32) lor (immr lsl 16u32) lor (imms lsl 10u32) lor (rn lsl 5u32))
+          | None -> plain 0xd4200000u32 })
+    | AShiftImm(sf, kind, rd, rn, k) ->
+        let w = if sf then 64u32 else 32u32 in
+        let nBit = if sf then 1u32 else 0u32 in
+        let opc = if kind == 2u32 then 0u32 else 2u32 in
+        let immr = if kind == 0u32 then (if k == 0u32 then 0u32 else w -% k) else k in
+        let imms = if kind == 0u32 then w -% 1u32 -% k else w -% 1u32 in
+        plain (sfBit sf lor (opc lsl 29u32) lor 0x13000000u32 lor (nBit lsl 22u32) lor (immr lsl 16u32) lor (imms lsl 10u32) lor (rn lsl 5u32) lor rd)
+    | AShiftReg(sf, kind, rd, rn, rm) ->
+        plain (sfBit sf lor 0x1ac02000u32 lor (rm lsl 16u32) lor (kind lsl 10u32) lor (rn lsl 5u32) lor rd)
+    | ASxt(imms, rd, rn) -> plain (0x93400000u32 lor (imms lsl 10u32) lor (rn lsl 5u32) lor rd)
+    | AMul(rd, rn, rm) -> plain (0x9b007c00u32 lor (rm lsl 16u32) lor (rn lsl 5u32) lor rd)
+    | AMsub(rd, rn, rm, ra) -> plain (0x9b008000u32 lor (rm lsl 16u32) lor (ra lsl 10u32) lor (rn lsl 5u32) lor rd)
+    | AMulH(sgn, rd, rn, rm) -> plain ((if sgn then 0x9b407c00u32 else 0x9bc07c00u32) lor (rm lsl 16u32) lor (rn lsl 5u32) lor rd)
+    | ADiv(sgn, rd, rn, rm) -> plain (0x9ac00800u32 lor (if sgn then 0x400u32 else 0u32) lor (rm lsl 16u32) lor (rn lsl 5u32) lor rd)
+    | ACset(rd, cc) -> plain (0x9a9f07e0u32 lor ((cc lxor 1u32) lsl 12u32) lor rd)
+    | ACsel(rd, rn, rm, cc) -> plain (0x9a800000u32 lor (rm lsl 16u32) lor (cc lsl 12u32) lor (rn lsl 5u32) lor rd)
+    | ACsinv(rd, rn, rm, cc) -> plain (0xda800000u32 lor (rm lsl 16u32) lor (cc lsl 12u32) lor (rn lsl 5u32) lor rd)
+    | ALdrImm(kind, rt, rn, off) ->
+        if kind == 0u32 then encodeMemImm 3u32 1u32 rt rn off
+        else if kind == 1u32 then encodeMemImm 2u32 1u32 rt rn off
+        else if kind == 2u32 then encodeMemImm 2u32 2u32 rt rn off
+        else if kind == 3u32 then encodeMemImm 0u32 1u32 rt rn off
+        else if kind == 4u32 then encodeMemImm 0u32 2u32 rt rn off
+        else encodeMemImm 1u32 1u32 rt rn off
+    | AStrImm(kind, rt, rn, off) ->
+        let sz = if kind == 0u32 then 3u32 else if kind == 1u32 then 2u32 else if kind == 3u32 then 0u32 else 1u32 in
+        encodeMemImm sz 0u32 rt rn off
+    | ALdStReg(isLoad, rt, rn, rm, scaled) ->
+        let opc = if isLoad then 1u32 else 0u32 in
+        let sFlag = if scaled then 1u32 else 0u32 in
+        plain (0xf8206800u32 lor (opc lsl 22u32) lor (rm lsl 16u32) lor (sFlag lsl 12u32) lor (rn lsl 5u32) lor rt)
+    | ALdStByteReg(isLoad, rt, rn, rm) ->
+        let opc = if isLoad then 1u32 else 0u32 in
+        plain (0x38206800u32 lor (opc lsl 22u32) lor (rm lsl 16u32) lor (rn lsl 5u32) lor rt)
+    | ALdpStp(isLoad, mode, rt1, rt2, rn, off) ->
+        let lBit = if isLoad then 0x00400000u32 else 0u32 in
+        let mBits = if mode == 0u32 then 0x01000000u32 else if mode == 1u32 then 0x01800000u32 else 0x00800000u32 in
+        let imm7 = ((off lsr 3) as u32) land 0x7fu32 in
+        plain (0xa8000000u32 lor mBits lor lBit lor (imm7 lsl 15u32) lor (rt2 lsl 10u32) lor (rn lsl 5u32) lor rt1)
+    | ALdaxr(sf, rt, rn) -> plain ((if sf then 0xc85ffc00u32 else 0x885ffc00u32) lor (rn lsl 5u32) lor rt)
+    | AStlxr(sf, rs, rt, rn) -> plain ((if sf then 0xc800fc00u32 else 0x8800fc00u32) lor (rs lsl 16u32) lor (rn lsl 5u32) lor rt)
+    | AFmovToD(rd, rn) -> plain (0x9e670000u32 lor (rn lsl 5u32) lor rd)
+    | AFmovFromD(rd, rn) -> plain (0x9e660000u32 lor (rn lsl 5u32) lor rd)
+    | AFpBin(op, rd, rn, rm) ->
+        let base = if op == 0u32 then 0x1e602800u32 else if op == 1u32 then 0x1e603800u32 else if op == 2u32 then 0x1e600800u32 else 0x1e601800u32 in
+        plain (base lor (rm lsl 16u32) lor (rn lsl 5u32) lor rd)
+    | AFsqrt(rd, rn) -> plain (0x1e61c000u32 lor (rn lsl 5u32) lor rd)
+    | AFcmp(rn, rm) -> plain (0x1e602000u32 lor (rm lsl 16u32) lor (rn lsl 5u32))
+    | ACvtToFp(sgn, rd, rn) -> plain (0x80000000u32 lor (if sgn then 0x1e620000u32 else 0x1e630000u32) lor (rn lsl 5u32) lor rd)
+    | ACvtFromFp(sgn, rd, rn) -> plain (0x80000000u32 lor (if sgn then 0x1e780000u32 else 0x1e790000u32) lor (rn lsl 5u32) lor rd)
+    | ARbit(rd, rn) -> plain (0xdac00000u32 lor (rn lsl 5u32) lor rd)
+    | AClz(rd, rn) -> plain (0xdac01000u32 lor (rn lsl 5u32) lor rd)
+    | ARev(isRev, rd, rn) -> plain ((if isRev then 0x5ac00800u32 else 0x5ac00400u32) lor (rn lsl 5u32) lor rd)
+    | ATstReg(sf, rn, rm) -> plain (sfBit sf lor 0x6a00001fu32 lor (rm lsl 16u32) lor (rn lsl 5u32)) }

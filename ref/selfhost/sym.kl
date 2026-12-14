@@ -40,6 +40,10 @@ def mkFresh : i64 -> u32 = \n. 0x80000000u32 lor (n as u32)
 
 def mkElab : i64 -> u32 = \n. 0xC0000000u32 lor (n as u32)
 
+def mkMono : i64 -> u32 = \n. 0x18000000u32 lor (n as u32)
+
+def isMono : u32 -> Bool = \s. (s land 0xF8000000u32) == 0x18000000u32
+
 -- Queue synthetic cell slots: 0=head, 1=tail, 2=lost, 3=seen, 4=tag, 5+i=f_i.
 def queueCellSym : u32 -> i64 -> u32 =
   \q slot. 0x30000000u32 lor (((q land 0x003fffffu32) lsl 6u32) lor ((slot as u32) land 63u32))
@@ -279,6 +283,7 @@ def symBytes : SymTab -> u32 ->{Diverge, Panic} Array u8 =
     if isMeta s then nCons '?' (nb (string.fromInt ((s land 0x3fffffffu32) as i64)))
     else if isFresh s then nApp (nb "_v") (nb (string.fromInt ((s land 0x3fffffffu32) as i64)))
     else if isElab s then nApp (nb "_e") (nb (string.fromInt ((s land 0x3fffffffu32) as i64)))
+    else if isMono s then nApp (nb "_m") (nb (string.fromInt ((s land 0x07ffffffu32) as i64)))
     else if isQueueCell s then
       let q = (s lsr 6u32) land 0x003fffffu32 in
       let slot = (s land 63u32) as i64 in

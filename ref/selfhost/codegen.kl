@@ -1,0 +1,1532 @@
+-- Native ARM64 Mach-O code generator for keelc2 (Phase 5).
+-- Mirrors ref/src/Keel/AArch64.hs, emitting typed AsmItems directly into runtime.EmitSt
+-- with O(1) integer symbol IDs and graph-coloring callee-saved register allocation.
+
+import std.string
+import std.map
+import ast
+import sym
+import name
+import ints
+import checker
+import mono
+import encode
+import lower
+import runtime
+
+-- Symbol layout for a lowered program ---------------------------------------------------------
+
+-- SymMap(funBase, staticBase, nullaryBase, constBase, layouts)
+data SymMap = SymMap(i64, i64, i64, i64, Array (i64, (i64, u64)))
+
+private def funSym : SymMap -> i64 -> i64 =
+  \sm i. case sm of { SymMap(fb, _, _, _, _) -> fb +% i }
+
+private def staticSym : SymMap -> i64 -> i64 =
+  \sm i. case sm of { SymMap(_, sb, _, _, _) -> sb +% i }
+
+private def nullarySym : SymMap -> i64 -> i64 =
+  \sm lid. case sm of { SymMap(_, _, nb0, _, _) -> nb0 +% lid }
+
+private def constSym : SymMap -> i64 -> i64 =
+  \sm i. case sm of { SymMap(_, _, _, cb, _) -> cb +% i }
+
+private def layoutTemplate : SymMap -> i64 ->{Panic} u64 =
+  \sm lid. case sm of
+    { SymMap(_, _, _, _, layouts) ->
+        if lid >= 0 && lid < arrayLength layouts then
+          let (_, wb) = arrayGet layouts lid in
+          let (w, bm) = wb in
+          (lid as u64) lor ((w as u64) lsl 32u64) lor (bm lsl 40u64)
+        else lid as u64 }
+
+private def layoutPtrMap : SymMap -> i64 ->{Panic} u64 =
+  \sm lid. case sm of
+    { SymMap(_, _, _, _, layouts) ->
+        if lid >= 0 && lid < arrayLength layouts then
+          let (_, wb) = arrayGet layouts lid in
+          let (_, bm) = wb in bm land 0xffffu64
+        else 0u64 }
+
+-- Small integer set & map helpers -------------------------------------------------------------
+
+private def cmpI64 : i64 -> i64 -> Ordering =
+  \a b. if a < b then Less else if a == b then Equal else Greater
+
+private def iMem : i64 -> List i64 -> Bool =
+  \x xs. case xs of { Nil -> false | Cons(y, r) -> if x < y then false else if x == y then true else iMem x (unbox r) }
+
+private def iIns : i64 -> List i64 -> List i64 =
+  \x xs. case xs of
+    { Nil -> Cons(x, box Nil)
+    | Cons(y, r) -> if x < y then Cons(x, box Cons(y, r)) else if x == y then Cons(y, r) else Cons(y, box (iIns x (unbox r))) }
+
+private def iDel : i64 -> List i64 -> List i64 =
+  \x xs. case xs of
+    { Nil -> Nil
+    | Cons(y, r) -> if x < y then Cons(y, r) else if x == y then unbox r else Cons(y, box (iDel x (unbox r))) }
+
+private def iUnion : List i64 -> List i64 ->{Diverge} List i64 =
+  \a b. case a of
+    { Nil -> b
+    | Cons(x, xr) -> case b of
+        { Nil -> Cons(x, xr)
+        | Cons(y, yr) ->
+            if x < y then Cons(x, box (iUnion (unbox xr) (Cons(y, yr))))
+            else if x == y then Cons(x, box (iUnion (unbox xr) (unbox yr)))
+            else Cons(y, box (iUnion (Cons(x, xr)) (unbox yr))) } }
+
+private def dedupI64 : List i64 -> List i64 =
+  \xs.
+    let (_, rev) = foldl (\st x. let (seen, acc) = st in
+      if map.member cmpI64 x seen then (seen, acc)
+      else (map.insert cmpI64 x () seen, Cons(x, box acc))) (map.Tip, Nil) xs in
+    reverse rev
+
+-- Variable uses, bindings, and liveness interference ------------------------------------------
+
+private def atomV : Atom -> List i64 = \a. case a of { AVar(v) -> Cons(v, box Nil) | _ -> Nil }
+
+private def atomsV : List Atom -> List i64 =
+  \ats. foldl (\acc a. case a of { AVar(v) -> Cons(v, box acc) | _ -> acc }) Nil ats
+
+private def rhsV : Rhs -> List i64 =
+  \r. case r of
+    { RAtom(a) -> atomV a
+    | RPrim(_, _, a, b) -> append (atomV a) (atomV b)
+    | RPrimOpt(_, _, _, _, a, b) -> append (atomV a) (atomV b)
+    | RCall(f, a) -> append (atomV f) (atomV a)
+    | RCallKnown(_, ats) -> atomsV ats
+    | RClosure(_, fvs, _) -> fvs
+    | RCodata(_, fvs, _) -> fvs
+    | RProj(a, _) -> atomV a
+    | RAlloc(_, ats) -> atomsV ats
+    | RAllocAt(tok, _, ats) -> Cons(tok, box (atomsV ats))
+    | RField(a, _) -> atomV a
+    | RPushHandler(cs, _) -> atomsV (map (\kv. let (_, a) = kv in a) cs)
+    | RPopHandler(a) -> atomV a
+    | RPerform(_, a) -> atomV a
+    | RPerform2(_, _, a, b) -> append (atomV a) (atomV b)
+    | RCell(k, mv) -> append (atomV k) (case mv of { Some(v) -> atomV v | None -> Nil })
+    | RConv(_, a) -> atomV a
+    | RFPrim(_, a, b) -> append (atomV a) (atomV b)
+    | RFOfInt(_, a) -> atomV a
+    | RFToInt(_, a) -> atomV a
+    | RFloatOp(_, ats) -> atomsV ats
+    | RArray(_, _, ats) -> atomsV ats
+    | RPar(f, g, _) -> append (atomV f) (atomV g)
+    | RParMap(f, xs, _, _) -> append (atomV f) (atomV xs)
+    | RThreadSpawn(f, _) -> atomV f
+    | RThreadJoin(h) -> atomV h
+    | RChanSend(tx, v, _) -> append (atomV tx) (atomV v)
+    | RChanClose(tx) -> atomV tx
+    | RChanRecv(rx, _, _, _) -> atomV rx
+    | _ -> Nil }
+
+private def boundIn : Expr -> List i64 ->{Diverge} List i64 =
+  \e acc. case e of
+    { Ret(_) -> acc
+    | Bind(x, _, rest) -> boundIn (unbox rest) (Cons(x, box acc))
+    | BindIf(x, _, a, b, rest) -> boundIn (unbox rest) (boundIn (unbox b) (boundIn (unbox a) (Cons(x, box acc))))
+    | BindCase(x, _, brs, rest) ->
+        let acc1 = foldl (\ac br. let (_, wb) = br in let (_, b) = wb in boundIn b ac) (Cons(x, box acc)) (unbox brs) in
+        boundIn (unbox rest) acc1
+    | Dup(_, rest) -> boundIn (unbox rest) acc
+    | Drop(_, _, rest) -> boundIn (unbox rest) acc
+    | DropReuse(_, _, tok, rest) -> boundIn (unbox rest) (Cons(tok, box acc)) }
+
+private def incUse : i64 -> map.Map i64 i64 -> map.Map i64 i64 =
+  \v m. case map.lookup cmpI64 v m of { Some(n) -> map.insert cmpI64 v (n +% 1) m | None -> map.insert cmpI64 v 1 m }
+
+private def addUses : List i64 -> map.Map i64 i64 -> map.Map i64 i64 =
+  \vs m. foldl (\acc v. incUse v acc) m vs
+
+private def countUses : Expr -> map.Map i64 i64 ->{Diverge} map.Map i64 i64 =
+  \e m. case e of
+    { Ret(a) -> addUses (atomV a) m
+    | Bind(x, rhs, rest) -> countUses (unbox rest) (addUses (rhsV rhs) (incUse x m))
+    | BindIf(x, c, a, b, rest) -> countUses (unbox rest) (countUses (unbox b) (countUses (unbox a) (addUses (atomV c) (incUse x m))))
+    | BindCase(x, s, brs, rest) ->
+        let m1 = foldl (\ac br. let (_, wb) = br in let (_, b) = wb in countUses b ac) (addUses (atomV s) (incUse x m)) (unbox brs) in
+        countUses (unbox rest) m1
+    | Dup(v, rest) -> countUses (unbox rest) (incUse v m)
+    | Drop(v, _, rest) -> countUses (unbox rest) (incUse v m)
+    | DropReuse(v, _, tok, rest) -> countUses (unbox rest) (incUse tok (incUse v m)) }
+
+-- Register allocation -------------------------------------------------------------------------
+
+data ALoc = AReg(u32) | ASlot(i64)
+
+private def locEq : ALoc -> ALoc -> Bool =
+  \a b. case (a, b) of { (AReg(x), AReg(y)) -> x == y | (ASlot(x), ASlot(y)) -> x == y | _ -> false }
+
+private def mergeByCount : Array i64 -> List i64 -> List i64 ->{Diverge, Panic} List i64 =
+  \cnts xs ys. case xs of
+    { Nil -> ys
+    | Cons(x, xr) -> case ys of
+        { Nil -> Cons(x, xr)
+        | Cons(y, yr) ->
+            if arrayGet cnts x >= arrayGet cnts y then Cons(x, box (mergeByCount cnts (unbox xr) (Cons(y, yr))))
+            else Cons(y, box (mergeByCount cnts (Cons(x, xr)) (unbox yr))) } }
+
+private def halvesI64 : List i64 -> (List i64, List i64) =
+  \xs. case xs of
+    { Nil -> (Nil, Nil)
+    | Cons(x, r) -> let (a, b) = halvesI64 (unbox r) in (Cons(x, box b), a) }
+
+private def sortByCountArr : Array i64 -> List i64 ->{Diverge, Panic} List i64 =
+  \cnts xs. case xs of
+    { Nil -> Nil
+    | Cons(x, r) -> case unbox r of
+        { Nil -> Cons(x, box Nil)
+        | _ -> let (a, b) = halvesI64 xs in mergeByCount cnts (sortByCountArr cnts a) (sortByCountArr cnts b) } }
+
+private def idxOfVar : map.Map i64 i64 -> i64 -> i64 =
+  \v2l v. case map.lookup cmpI64 v v2l of { Some(i) -> i | None -> -1 }
+
+private def incCntArr : map.Map i64 i64 -> Array i64 -> i64 ->{Panic} Array i64 =
+  \v2l arr v.
+    let i = idxOfVar v2l v in
+    if i >= 0 then arraySet arr i (arrayGet arr i +% 1) else arr
+
+private def addCntsArr : map.Map i64 i64 -> Array i64 -> List i64 ->{Panic} Array i64 =
+  \v2l arr vs. foldl (\a v. incCntArr v2l a v) arr vs
+
+private def countUsesArr : map.Map i64 i64 -> Expr -> Array i64 ->{Diverge, Panic} Array i64 =
+  \v2l e arr. case e of
+    { Ret(a) -> addCntsArr v2l arr (atomV a)
+    | Bind(x, rhs, rest) -> countUsesArr v2l (unbox rest) (addCntsArr v2l (incCntArr v2l arr x) (rhsV rhs))
+    | BindIf(x, c, a, b, rest) ->
+        countUsesArr v2l (unbox rest) (countUsesArr v2l (unbox b) (countUsesArr v2l (unbox a) (addCntsArr v2l (incCntArr v2l arr x) (atomV c))))
+    | BindCase(x, s, brs, rest) ->
+        let a1 = foldl (\ac br. let (_, wb) = br in let (_, b) = wb in countUsesArr v2l b ac) (addCntsArr v2l (incCntArr v2l arr x) (atomV s)) (unbox brs) in
+        countUsesArr v2l (unbox rest) a1
+    | Dup(v, rest) -> countUsesArr v2l (unbox rest) (incCntArr v2l arr v)
+    | Drop(v, _, rest) -> countUsesArr v2l (unbox rest) (incCntArr v2l arr v)
+    | DropReuse(v, _, tok, rest) -> countUsesArr v2l (unbox rest) (incCntArr v2l (incCntArr v2l arr v) tok) }
+
+private def addAdjEdges : Array (List i64) -> i64 -> List i64 ->{Panic} Array (List i64) =
+  \adj xi yis.
+    let adj1 = arraySet adj xi (append yis (arrayGet adj xi)) in
+    foldl (\a yi. arraySet a yi (Cons(xi, box (arrayGet a yi)))) adj1 yis
+
+private def buildConflictsArr : map.Map i64 i64 -> i64 -> List i64 -> Expr ->{Diverge, Panic} Array (List i64) =
+  \v2l nVars entry body.
+    let entryIdx = foldl (\acc v. let i = idxOfVar v2l v in if i >= 0 then iIns i acc else acc) Nil entry in
+    let initEdges = map (\pi. (pi, iDel pi entryIdx)) entryIdx in
+    let (_, allEdges) = livePassLocal v2l None body initEdges in
+    foldl (\adj xy. let (xi, yis) = xy in if xi >= 0 then addAdjEdges adj xi yis else adj) (arrayNew nVars Nil) allEdges
+
+private def livePassLocal : map.Map i64 i64 -> Option (i64, List i64) -> Expr -> List (i64, List i64) ->{Diverge} (List i64, List (i64, List i64)) =
+  \v2l join e edges. case e of
+    { Ret(a) ->
+        let av = case a of { AVar(v) -> let i = idxOfVar v2l v in if i >= 0 then Cons(i, box Nil) else Nil | _ -> Nil } in
+        (case join of
+          { None -> (av, edges)
+          | Some(xa) ->
+              let (xi, after) = xa in
+              let s = iDel xi after in
+              (iUnion s av, Cons((xi, s), box edges)) })
+    | Bind(x, rhs, rest) ->
+        let xi = idxOfVar v2l x in
+        let (after, ed1) = livePassLocal v2l join (unbox rest) edges in
+        let s = iDel xi after in
+        let rv = foldl (\acc v. let i = idxOfVar v2l v in if i >= 0 then iIns i acc else acc) Nil (rhsV rhs) in
+        (iUnion s rv, Cons((xi, s), box ed1))
+    | BindIf(x, c, a, b, rest) ->
+        let xi = idxOfVar v2l x in
+        let (after, ed1) = livePassLocal v2l join (unbox rest) edges in
+        let j = Some((xi, after)) in
+        let (la, ed2) = livePassLocal v2l j (unbox a) ed1 in
+        let (lb, ed3) = livePassLocal v2l j (unbox b) ed2 in
+        let s = iDel xi after in
+        let cv = case c of { AVar(v) -> let i = idxOfVar v2l v in if i >= 0 then Cons(i, box Nil) else Nil | _ -> Nil } in
+        (iUnion cv (iUnion la lb), Cons((xi, s), box ed3))
+    | BindCase(x, sc, brs, rest) ->
+        let xi = idxOfVar v2l x in
+        let (after, ed1) = livePassLocal v2l join (unbox rest) edges in
+        let j = Some((xi, after)) in
+        let (ls, ed2) = foldl (\acc br.
+          let (lv, ed) = acc in
+          let (_, wb) = br in let (_, b) = wb in
+          let (lb, edN) = livePassLocal v2l j b ed in
+          (iUnion lv lb, edN)) (Nil, ed1) (unbox brs) in
+        let s = iDel xi after in
+        let sv = case sc of { AVar(v) -> let i = idxOfVar v2l v in if i >= 0 then Cons(i, box Nil) else Nil | _ -> Nil } in
+        (iUnion sv ls, Cons((xi, s), box ed2))
+    | Dup(v, rest) ->
+        let vi = idxOfVar v2l v in
+        let (after, ed1) = livePassLocal v2l join (unbox rest) edges in
+        (if vi >= 0 then iIns vi after else after, ed1)
+    | Drop(v, _, rest) ->
+        let vi = idxOfVar v2l v in
+        let (after, ed1) = livePassLocal v2l join (unbox rest) edges in
+        (if vi >= 0 then iIns vi after else after, ed1)
+    | DropReuse(v, _, tok, rest) ->
+        let vi = idxOfVar v2l v in
+        let ti = idxOfVar v2l tok in
+        let (after, ed1) = livePassLocal v2l join (unbox rest) edges in
+        let a1 = if vi >= 0 then iIns vi after else after in
+        let s = iDel ti a1 in
+        (if vi >= 0 then iIns vi s else s, Cons((ti, s), box ed1)) }
+
+private def addPrefArr : map.Map i64 i64 -> List i64 -> List Atom -> Array (List i64) ->{Panic} Array (List i64) =
+  \v2l ps ats arr. case ps of
+    { Nil -> arr
+    | Cons(p, pr) -> case ats of
+        { Nil -> arr
+        | Cons(a, ar) ->
+            let arr1 = case a of
+              { AVar(v) ->
+                  let pi = idxOfVar v2l p in
+                  let vi = idxOfVar v2l v in
+                  if pi >= 0 && vi >= 0 && pi != vi then
+                    let a1 = arraySet arr pi (Cons(vi, box (arrayGet arr pi))) in
+                    arraySet a1 vi (Cons(pi, box (arrayGet a1 vi)))
+                  else arr
+              | _ -> arr } in
+            addPrefArr v2l (unbox pr) (unbox ar) arr1 } }
+
+private def collectPrefsArr : map.Map i64 i64 -> i64 -> List i64 -> Expr -> Array (List i64) ->{Diverge, Panic} Array (List i64) =
+  \v2l fid params e arr. case e of
+    { Bind(x, RCallKnown(j, ats), rest) ->
+        let arr1 = case unbox rest of
+          { Ret(AVar(y)) ->
+              if x == y && j == fid && length ats == length params then addPrefArr v2l params ats arr else arr
+          | _ -> arr } in
+        collectPrefsArr v2l fid params (unbox rest) arr1
+    | Bind(_, _, rest) -> collectPrefsArr v2l fid params (unbox rest) arr
+    | BindIf(_, _, a, b, rest) -> collectPrefsArr v2l fid params (unbox rest) (collectPrefsArr v2l fid params (unbox b) (collectPrefsArr v2l fid params (unbox a) arr))
+    | BindCase(_, _, brs, rest) ->
+        let arr1 = foldl (\a br. let (_, wb) = br in let (_, b) = wb in collectPrefsArr v2l fid params b a) arr (unbox brs) in
+        collectPrefsArr v2l fid params (unbox rest) arr1
+    | Dup(_, rest) -> collectPrefsArr v2l fid params (unbox rest) arr
+    | Drop(_, _, rest) -> collectPrefsArr v2l fid params (unbox rest) arr
+    | DropReuse(_, _, _, rest) -> collectPrefsArr v2l fid params (unbox rest) arr
+    | Ret(_) -> arr }
+
+private def pickPrefReg : Array i64 -> u32 -> List i64 ->{Panic} i64 =
+  \cols takenMask ps. case ps of
+    { Nil -> -1
+    | Cons(p, r) ->
+        let c = arrayGet cols p in
+        if c >= 0 && (takenMask land (1u32 lsl (c as u32))) == 0u32 then c
+        else pickPrefReg cols takenMask (unbox r) }
+
+private def pickAvailReg : u32 -> i64 -> i64 ->{Diverge} i64 =
+  \takenMask r lim.
+    if r > lim then -1
+    else if (takenMask land (1u32 lsl (r as u32))) == 0u32 then r
+    else pickAvailReg takenMask (r +% 1) lim
+
+private def buildLocsAndSpills : Array i64 -> Array i64 -> i64 -> i64 -> i64 -> u32 -> map.Map i64 ALoc ->{Diverge, Panic} (map.Map i64 ALoc, (i64, u32)) =
+  \l2v cols i n nextSlot usedMask locs.
+    if i >= n then (locs, (nextSlot, usedMask))
+    else
+      let v = arrayGet l2v i in
+      let c = arrayGet cols i in
+      if c >= 0 then
+        buildLocsAndSpills l2v cols (i +% 1) n nextSlot (usedMask lor (1u32 lsl (c as u32))) (map.insert cmpI64 v (AReg(c as u32)) locs)
+      else
+        buildLocsAndSpills l2v cols (i +% 1) n (nextSlot +% 1) usedMask (map.insert cmpI64 v (ASlot(nextSlot)) locs)
+
+private def collectSavedRegs : u32 -> i64 -> i64 -> i64 -> List (u32, i64) ->{Diverge} List (u32, i64) =
+  \usedMask r lim slotIdx acc.
+    if r > lim then reverse acc
+    else if (usedMask land (1u32 lsl (r as u32))) != 0u32 then
+      collectSavedRegs usedMask (r +% 1) lim (slotIdx +% 1) (Cons((r as u32, 8 *% slotIdx), box acc))
+    else collectSavedRegs usedMask (r +% 1) lim slotIdx acc
+
+data AllocRes = AllocRes(map.Map i64 ALoc, List (u32, i64), i64)
+
+private def allocate : Bool -> LFun ->{Diverge, Panic} AllocRes =
+  \par fn. case fn of
+    { LFun(fid, params, _, envVars, _, _, body) ->
+        let allVars = dedupI64 (append params (append envVars (reverse (boundIn body Nil)))) in
+        let nVars = length allVars in
+        let (_, v2lArr) = foldl (\st v.
+          let (idx, ma) = st in let (m, arr) = ma in
+          (idx +% 1, (map.insert cmpI64 v idx m, arrayPush arr v))) (0, (map.Tip, arrayEmpty)) allVars in
+        let (v2l, l2v) = v2lArr in
+        let cnts0 = arrayNew nVars 0 in
+        let cnts = addCntsArr v2l (addCntsArr v2l (countUsesArr v2l body cnts0) params) envVars in
+        let adj = buildConflictsArr v2l nVars (append params envVars) body in
+        let prefs = collectPrefsArr v2l fid params body (arrayNew nVars Nil) in
+        let regLim = if par then 27 else 28 in
+        let idxList = buildRange 0 nVars Nil in
+        let ordered = sortByCountArr cnts idxList in
+        let cols = foldl (\cArr vi.
+          let nbrs = arrayGet adj vi in
+          let takenMask = foldl (\m w. let cw = arrayGet cArr w in if cw >= 0 then m lor (1u32 lsl (cw as u32)) else m) 0u32 nbrs in
+          let pr = pickPrefReg cArr takenMask (arrayGet prefs vi) in
+          let chosen = if pr >= 0 then pr else pickAvailReg takenMask 19 regLim in
+          if chosen >= 0 then arraySet cArr vi chosen else cArr) (arrayNew nVars (-1)) ordered in
+        let (locs, su) = buildLocsAndSpills l2v cols 0 nVars 0 0u32 map.Tip in
+        let (nSpilled, usedMask) = su in
+        let saved = collectSavedRegs usedMask 19 regLim nSpilled Nil in
+        let frame = ((8 *% (nSpilled +% length saved) +% 15) lsr 4) lsl 4 in
+        AllocRes(locs, saved, frame) }
+
+private def buildRange : i64 -> i64 -> List i64 ->{Diverge} List i64 =
+  \i n acc. if i >= n then reverse acc else buildRange (i +% 1) n (Cons(i, box acc))
+
+-- Function slots & helpers --------------------------------------------------------------------
+
+-- Slots(symMap, locs, saved, loopFid, loopLbl, retLbl, uses, params, fullReuse)
+data Slots = Slots(
+  SymMap,
+  map.Map i64 ALoc,
+  List (u32, i64),
+  i64,
+  i64,
+  i64,
+  map.Map i64 i64,
+  List i64,
+  map.Map i64 Unit)
+
+private def locOf : Slots -> i64 -> ALoc =
+  \sl v. case sl of
+    { Slots(_, locs, _, _, _, _, _, _, _) -> case map.lookup cmpI64 v locs of { Some(l) -> l | None -> ASlot(0) } }
+
+private def destOf : Slots -> i64 -> u32 =
+  \sl v. case locOf sl v of { AReg(r) -> r | ASlot(_) -> 0u32 }
+
+private def eStoreR : EmitSt -> Slots -> u32 -> i64 -> EmitSt =
+  \es sl r v. case locOf sl v of
+    { AReg(x) -> if x == r then es else ei es (AMov(true, x, r))
+    | ASlot(i) -> ei es (AStrImm(0u32, r, 31u32, 8 *% i)) }
+
+private def eLoadR : EmitSt -> Slots -> u32 -> i64 -> EmitSt =
+  \es sl r v. case locOf sl v of
+    { AReg(x) -> if x == r then es else ei es (AMov(true, r, x))
+    | ASlot(i) -> ei es (ALdrImm(0u32, r, 31u32, 8 *% i)) }
+
+private def eAtomR : EmitSt -> Slots -> u32 -> Atom -> EmitSt =
+  \es sl r a.
+    let sm = case sl of { Slots(s, _, _, _, _, _, _, _, _) -> s } in
+    case a of
+      { AInt(n) -> eMovImm es r n
+      | AVar(v) -> eLoadR es sl r v
+      | AGlobal(i) -> eAddr es r (staticSym sm i)
+      | ANullary(t) -> eAddr es r (nullarySym sm t)
+      | AStatic(i) -> eAddr es r (constSym sm i) }
+
+private def eOperandR : EmitSt -> Slots -> u32 -> Atom -> (u32, EmitSt) =
+  \es sl r a. case a of
+    { AVar(v) -> (case locOf sl v of
+        { AReg(x) -> (x, es)
+        | ASlot(_) -> (r, eLoadR es sl r v) })
+    | AInt(n) -> if n == 0 then (31u32, es) else (r, eMovImm es r n)
+    | _ -> (r, eAtomR es sl r a) }
+
+data Op2 = OpReg(u32) | OpImm(i64)
+
+private def eOperandsR : EmitSt -> Slots -> Atom -> Atom -> (u32, (Op2, EmitSt)) =
+  \es sl a b. case b of
+    { AInt(n) ->
+        if n >= 0 && n < 4096 then
+          let (ra, es1) = eOperandR es sl 9u32 a in
+          if ra == 31u32 then (9u32, (OpImm(n), ei es1 (AMovImm(true, 9u32, 0))))
+          else (ra, (OpImm(n), es1))
+        else
+          let (ra, es1) = eOperandR es sl 9u32 a in
+          let (rb, es2) = eOperandR es1 sl 10u32 b in
+          (ra, (OpReg(rb), es2))
+    | _ ->
+        let (ra, es1) = eOperandR es sl 9u32 a in
+        let (rb, es2) = eOperandR es1 sl 10u32 b in
+        (ra, (OpReg(rb), es2)) }
+
+private def eSaveRegs : EmitSt -> Bool -> List (u32, i64) -> EmitSt =
+  \es isLoad rs. case rs of
+    { Nil -> es
+    | Cons(p1, r1) ->
+        let (reg1, o1) = p1 in
+        case unbox r1 of
+          { Cons(p2, r2) ->
+              let (reg2, o2) = p2 in
+              if o2 == o1 +% 8 && o1 <= 504 then
+                eSaveRegs (ei es (ALdpStp(isLoad, 0u32, reg1, reg2, 31u32, o1))) isLoad (unbox r2)
+              else
+                let es1 = ei es (if isLoad then ALdrImm(0u32, reg1, 31u32, o1) else AStrImm(0u32, reg1, 31u32, o1)) in
+                eSaveRegs es1 isLoad (unbox r1)
+          | Nil -> ei es (if isLoad then ALdrImm(0u32, reg1, 31u32, o1) else AStrImm(0u32, reg1, 31u32, o1)) } }
+
+private def eEpilogue : EmitSt -> EmitSt =
+  \es. ei (ei es (AMovSp(31u32, 29u32))) (ALdpStp(true, 2u32, 29u32, 30u32, 31u32, 16))
+
+private def eLeave : EmitSt -> Slots -> EmitSt =
+  \es sl. case sl of { Slots(_, _, saved, _, _, _, _, _, _) -> eEpilogue (eSaveRegs es true saved) }
+
+private def eReturn : EmitSt -> Slots -> EmitSt =
+  \es sl. case sl of
+    { Slots(_, _, _, _, _, retLbl, _, _, _) ->
+        if retLbl >= 0 then ei es (AB(retLbl)) else ei (eLeave es sl) ARet }
+
+-- Parallel move resolver for self-tail-call loops ---------------------------------------------
+
+data MoveSrc = MSrcLoc(ALoc) | MSrcAtom(Atom)
+
+private def mSrcEqLoc : MoveSrc -> ALoc -> Bool =
+  \s d. case s of { MSrcLoc(l) -> locEq l d | MSrcAtom(_) -> false }
+
+private def eMoveOne : EmitSt -> Slots -> ALoc -> MoveSrc -> EmitSt =
+  \es sl dst src. case (dst, src) of
+    { (AReg(r), MSrcLoc(AReg(x))) -> if x == r then es else ei es (AMov(true, r, x))
+    | (AReg(r), MSrcLoc(ASlot(i))) -> ei es (ALdrImm(0u32, r, 31u32, 8 *% i))
+    | (AReg(r), MSrcAtom(a)) -> eAtomR es sl r a
+    | (ASlot(i), MSrcLoc(AReg(r))) -> ei es (AStrImm(0u32, r, 31u32, 8 *% i))
+    | (ASlot(i), MSrcLoc(ASlot(j))) -> ei (ei es (ALdrImm(0u32, 9u32, 31u32, 8 *% j))) (AStrImm(0u32, 9u32, 31u32, 8 *% i))
+    | (ASlot(i), MSrcAtom(a)) -> ei (eAtomR es sl 9u32 a) (AStrImm(0u32, 9u32, 31u32, 8 *% i)) }
+
+private def isReadByAny : ALoc -> List (ALoc, MoveSrc) -> Bool =
+  \d ms. any (\m. let (_, s) = m in mSrcEqLoc s d) ms
+
+private def findFreeMove : List (ALoc, MoveSrc) -> List (ALoc, MoveSrc) -> List (ALoc, MoveSrc) -> Option ((ALoc, MoveSrc), List (ALoc, MoveSrc)) =
+  \allMs cur acc. case cur of
+    { Nil -> None
+    | Cons(m, r) ->
+        let (d, _) = m in
+        if not (isReadByAny d allMs) then Some((m, append (reverse acc) (unbox r)))
+        else findFreeMove allMs (unbox r) (Cons(m, box acc)) }
+
+private def resolveMoves : EmitSt -> Slots -> List (ALoc, MoveSrc) -> List u32 ->{Diverge} EmitSt =
+  \es sl ms scratch. case ms of
+    { Nil -> es
+    | Cons(m0, _) -> case findFreeMove ms ms Nil of
+        { Some(pr) ->
+            let (m, rest) = pr in
+            let (d, s) = m in
+            resolveMoves (eMoveOne es sl d s) sl rest scratch
+        | None -> case scratch of
+            { Nil -> es
+            | Cons(r, rs) ->
+                let (d, _) = m0 in
+                let es1 = eMoveOne es sl (AReg(r)) (MSrcLoc(d)) in
+                let ms2 = map (\m. let (d2, s2) = m in (d2, if mSrcEqLoc s2 d then MSrcLoc(AReg(r)) else s2)) ms in
+                resolveMoves es1 sl ms2 (unbox rs) } } }
+
+private def eMoves : EmitSt -> Slots -> List i64 -> List Atom ->{Diverge} EmitSt =
+  \es sl ps ats.
+    let pairs = buildMoves sl ps ats in
+    let scratch = Cons(10u32, box Cons(11u32, box Cons(12u32, box Cons(13u32, box Cons(14u32, box Cons(15u32, box Nil)))))) in
+    resolveMoves es sl pairs scratch
+
+private def buildMoves : Slots -> List i64 -> List Atom -> List (ALoc, MoveSrc) =
+  \sl ps ats. case ps of
+    { Nil -> Nil
+    | Cons(p, pr) -> case ats of
+        { Nil -> Nil
+        | Cons(a, ar) ->
+            let d = locOf sl p in
+            let s = case a of { AVar(v) -> MSrcLoc(locOf sl v) | _ -> MSrcAtom(a) } in
+            let rest = buildMoves sl (unbox pr) (unbox ar) in
+            if mSrcEqLoc s d then rest else Cons((d, s), box rest) } }
+
+-- Inline dup & alloc helpers ------------------------------------------------------------------
+
+private def eDup : EmitSt -> Slots -> i64 -> EmitSt =
+  \es sl v.
+    let (lSkip, es1) = newLbl es in
+    let (r, es2) = eOperandR es1 sl 16u32 (AVar(v)) in
+    let es3 = ei (ei es2 (ALdrImm(1u32, 17u32, r, -8))) (ATbz(true, 17u32, 31u32, lSkip)) in
+    if esPar es3 then
+      let (lMt, es4) = newLbl es3 in
+      let es5 = ei (ei es4 (ATbz(true, 17u32, 30u32, lMt))) (ATstImm(false, 17u32, 0x3ffffc00u64)) in
+      let es6 = eJumpCond es5 (cEQ ()) (symPanicRc ()) in
+      let es7 = ei (ei (ei es6 (AAddSubImm(false, false, false, 17u32, 17u32, 1024))) (AStrImm(1u32, 17u32, r, -8))) (AB(lSkip)) in
+      let es8 = el es7 lMt in
+      let es9 = if r == 16u32 then es8 else ei es8 (AMov(true, 16u32, r)) in
+      el (ei es9 (ABl(symDupMt ()))) lSkip
+    else
+      let es4 = eJumpCond (ei es3 (ATstImm(false, 17u32, 0x7ffffc00u64))) (cEQ ()) (symPanicRc ()) in
+      let es5 = ei (ei es4 (AAddSubImm(false, false, false, 17u32, 17u32, 1024))) (AStrImm(1u32, 17u32, r, -8)) in
+      el es5 lSkip
+
+private def eAlloc : EmitSt -> Slots -> i64 -> i64 ->{Panic} EmitSt =
+  \es sl nWords lid.
+    let sm = case sl of { Slots(s, _, _, _, _, _, _, _, _) -> s } in
+    let tmpl = layoutTemplate sm lid in
+    ei (eMovImm (eMovImm es 0u32 nWords) 1u32 (tmpl as i64)) (ABl(symAlloc ()))
+
+private def eStoreWords : EmitSt -> Slots -> i64 -> List Atom -> EmitSt =
+  \es sl j ats. case ats of
+    { Nil -> es
+    | Cons(a1, r1) -> case unbox r1 of
+        { Cons(a2, r2) ->
+            if 8 *% j <= 504 then
+              let (reg1, es1) = eOperandR es sl 11u32 a1 in
+              let (reg2, es2) = eOperandR es1 sl 12u32 a2 in
+              eStoreWords (ei es2 (ALdpStp(false, 0u32, reg1, reg2, 0u32, 8 *% j))) sl (j +% 2) (unbox r2)
+            else
+              let (reg1, es1) = eOperandR es sl 11u32 a1 in
+              eStoreWords (ei es1 (AStrImm(0u32, reg1, 0u32, 8 *% j))) sl (j +% 1) (unbox r1)
+        | Nil ->
+            let (reg1, es1) = eOperandR es sl 11u32 a1 in
+            ei es1 (AStrImm(0u32, reg1, 0u32, 8 *% j)) } }
+
+private def eElemLoad : EmitSt -> Elem -> u32 -> u32 -> u32 -> EmitSt =
+  \es elem d ra ri. case elem of
+    { EByte(sgn) -> ei (ei es (AAddSubReg(true, false, false, 11u32, ra, ri, 0u32, 0u32))) (ALdrImm(if sgn then 4u32 else 3u32, d, 11u32, 16))
+    | ENarrow(sgn) -> ei (ei es (AAddSubReg(true, false, false, 11u32, ra, ri, 0u32, 2u32))) (ALdrImm(if sgn then 2u32 else 1u32, d, 11u32, 16))
+    | _ -> ei (ei es (AAddSubReg(true, false, false, 11u32, ra, ri, 0u32, 3u32))) (ALdrImm(0u32, d, 11u32, 16)) }
+
+-- Arithmetic, division, canonical extension, bitwise ------------------------------------------
+
+private def intBounds : Bool -> i64 -> (i64, i64) =
+  \sgn n.
+    if n >= 64 then
+      if sgn then (1 lsl 63, (1 lsl 63) -% 1) else (0, -1)
+    else if sgn then
+      (0 -% (1 lsl (n -% 1)), (1 lsl (n -% 1)) -% 1)
+    else
+      (0, (1 lsl n) -% 1)
+
+private def sxtImms : i64 -> u32 = \n. if n == 8 then 7u32 else if n == 16 then 15u32 else 31u32
+
+private def eExtend : EmitSt -> Bool -> i64 -> u32 -> u32 -> EmitSt =
+  \es sgn n d r.
+    if n >= 64 then (if d == r then es else ei es (AMov(true, d, r)))
+    else if sgn then ei es (ASxt(sxtImms n, d, r))
+    else if n == 32 then ei es (AMov(false, d, r))
+    else
+      let (_, hi) = intBounds false n in
+      ei es (ALogicImm(true, 0u32, d, r, hi as u64))
+
+private def eArithPlain : EmitSt -> u8 -> EmitSt =
+  \es base.
+    if base == '+' then ei es (AAddSubReg(true, false, false, 0u32, 9u32, 10u32, 0u32, 0u32))
+    else if base == '-' then ei es (AAddSubReg(true, true, false, 0u32, 9u32, 10u32, 0u32, 0u32))
+    else ei es (AMul(0u32, 9u32, 10u32))
+
+private def eDetectOvf : EmitSt -> Bool -> i64 -> u8 -> i64 -> EmitSt =
+  \es sgn n base lOvf.
+    let (lo, hi) = intBounds sgn n in
+    if n < 64 && sgn then
+      let es1 = eArithPlain es base in
+      let es2 = eJumpCond (ei (eMovImm es1 11u32 lo) (ACmpReg(true, 0u32, 11u32, 0u32, 0u32))) (cLT ()) lOvf in
+      eJumpCond (ei (eMovImm es2 11u32 hi) (ACmpReg(true, 0u32, 11u32, 0u32, 0u32))) (cGT ()) lOvf
+    else if n < 64 then
+      let es1 = eArithPlain es base in
+      eJumpCond (ei (eMovImm es1 11u32 hi) (ACmpReg(true, 0u32, 11u32, 0u32, 0u32))) (cHI ()) lOvf
+    else if base == '+' then
+      eJumpCond (ei es (AAddSubReg(true, false, true, 0u32, 9u32, 10u32, 0u32, 0u32))) (if sgn then cVS () else cCS ()) lOvf
+    else if base == '-' then
+      eJumpCond (ei es (AAddSubReg(true, true, true, 0u32, 9u32, 10u32, 0u32, 0u32))) (if sgn then cVS () else cLO ()) lOvf
+    else
+      let es1 = ei (ei es (AMul(0u32, 9u32, 10u32))) (AMulH(sgn, 11u32, 9u32, 10u32)) in
+      if sgn then eJumpCond (ei es1 (ACmpReg(true, 11u32, 0u32, 2u32, 63u32))) (cNE ()) lOvf
+      else eJumpCbz es1 true 11u32 lOvf
+
+private def eSaturate : EmitSt -> Bool -> i64 -> u8 -> EmitSt =
+  \es sgn n base.
+    let (lo, hi) = intBounds sgn n in
+    if n < 64 && sgn then
+      let es1 = eMovImm (eMovImm es 11u32 lo) 12u32 hi in
+      ei (ei es1 (ACmpReg(true, 0u32, 11u32, 0u32, 0u32))) (ACsel(0u32, 11u32, 12u32, cLT ()))
+    else if not sgn then
+      if base == '-' then ei es (AMovImm(true, 0u32, 0)) else eMovImm es 0u32 hi
+    else
+      let es1 = eMovImm (eMovImm es 11u32 lo) 12u32 hi in
+      let es2 = if base == '*' then ei (ei es1 (ALogicReg(true, 2u32, 13u32, 9u32, 10u32))) (ACmpImm(true, false, 13u32, 0))
+                else ei es1 (ACmpImm(true, false, 9u32, 0)) in
+      ei es2 (ACsel(0u32, 11u32, 12u32, cLT ()))
+
+private def eDivide : EmitSt -> Bool -> i64 -> u8 -> EmitSt =
+  \es sgn n base.
+    let es1 = eJumpCbz es false 10u32 (symPanicDiv ()) in
+    let es2 = if sgn && n == 64 && base == '/' then
+        let (lOk, esA) = newLbl es1 in
+        let (lo, _) = intBounds true 64 in
+        let esB = ei (ei esA (ACmpImm(true, true, 10u32, 1))) (ABCond(cNE (), lOk)) in
+        el (eJumpCond (ei (eMovImm esB 11u32 lo) (ACmpReg(true, 9u32, 11u32, 0u32, 0u32))) (cEQ ()) (symPanicOverflow ())) lOk
+      else es1 in
+    let es3 = if base == '/' then ei es2 (ADiv(sgn, 0u32, 9u32, 10u32))
+              else ei (ei es2 (ADiv(sgn, 11u32, 9u32, 10u32))) (AMsub(0u32, 11u32, 10u32, 9u32)) in
+    if sgn && n < 64 && base == '/' then
+      let (_, hi) = intBounds true n in
+      eJumpCond (ei (eMovImm es3 11u32 hi) (ACmpReg(true, 0u32, 11u32, 0u32, 0u32))) (cGT ()) (symPanicOverflow ())
+    else es3
+
+private def eShift : EmitSt -> Bool -> i64 -> u32 -> EmitSt =
+  \es sgn n kind.
+    let (lBig, es1) = newLbl es in
+    let (lDone, es2) = newLbl es1 in
+    let es3 = if sgn then ei (ei es2 (ACmpImm(true, false, 10u32, 0))) (ACsel(10u32, 31u32, 10u32, cLT ())) else es2 in
+    let es4 = ei (ei es3 (ACmpImm(true, false, 10u32, 63))) (ABCond(cHI (), lBig)) in
+    let es5 = ei (ei es4 (AShiftReg(true, kind, 0u32, 9u32, 10u32))) (AB(lDone)) in
+    let es6 = el es5 lBig in
+    let es7 = if kind == 2u32 then ei es6 (AShiftImm(true, 2u32, 0u32, 9u32, 63u32)) else ei es6 (AMovImm(true, 0u32, 0)) in
+    let es8 = el es7 lDone in
+    if kind == 0u32 && n < 64 then eExtend es8 sgn n 0u32 0u32 else es8
+
+-- Fast direct-to-destination RHS emission (returns (handled, es)) -----------------------------
+
+private def eRhsInto : EmitSt -> Slots -> u32 -> Rhs ->{Panic} (Bool, EmitSt) =
+  \es sl d rhs. case rhs of
+    { RAtom(a) -> (true, eAtomR es sl d a)
+    | RPrim(op, it, a, b) ->
+        let sgn = symIsSigned it in
+        let n = symIntBits it in
+        if op == sEq () then
+          let (ra, rbes) = eOperandsR es sl a b in
+          let (rb, es1) = rbes in
+          let es2 = case rb of { OpImm(v) -> ei es1 (ACmpImm(true, false, ra, v)) | OpReg(r) -> ei es1 (ACmpReg(true, ra, r, 0u32, 0u32)) } in
+          (true, ei es2 (ACset(d, cEQ ())))
+        else if op == sLt () then
+          let (ra, rbes) = eOperandsR es sl a b in
+          let (rb, es1) = rbes in
+          let es2 = case rb of { OpImm(v) -> ei es1 (ACmpImm(true, false, ra, v)) | OpReg(r) -> ei es1 (ACmpReg(true, ra, r, 0u32, 0u32)) } in
+          (true, ei es2 (ACset(d, if sgn then cLT () else cLO ())))
+        else if op == sLand () || op == sLor () || op == sLxor () then
+          let (ra, es1) = eOperandR es sl 9u32 a in
+          let (rb, es2) = eOperandR es1 sl 10u32 b in
+          let opc = if op == sLand () then 0u32 else if op == sLor () then 1u32 else 2u32 in
+          (true, ei es2 (ALogicReg(true, opc, d, ra, rb)))
+        else if n == 64 && (op == sAdd () || op == sSub () || op == sAddW () || op == sSubW ()) then
+          let isSub = op == sSub () || op == sSubW () in
+          let isS = op == sAdd () || op == sSub () in
+          let (ra, rbes) = eOperandsR es sl a b in
+          let (rb, es1) = rbes in
+          let es2 = case rb of
+            { OpImm(v) -> ei es1 (AAddSubImm(true, isSub, isS, d, ra, v))
+            | OpReg(r) -> ei es1 (AAddSubReg(true, isSub, isS, d, ra, r, 0u32, 0u32)) } in
+          let es3 = if isS then eJumpCond es2 (if sgn then cVS () else if isSub then cLO () else cCS ()) (symPanicOverflow ()) else es2 in
+          (true, es3)
+        else if n == 64 && (op == sMul () || op == sMulW ()) then
+          let isChk = op == sMul () in
+          let (ra, es1) = eOperandR es sl 9u32 a in
+          let (rb, es2) = eOperandR es1 sl 10u32 b in
+          let es3 = if isChk then ei es2 (AMulH(sgn, 11u32, ra, rb)) else es2 in
+          let es4 = ei es3 (AMul(d, ra, rb)) in
+          let es5 = if isChk then
+              if sgn then eJumpCond (ei es4 (ACmpReg(true, 11u32, d, 2u32, 63u32))) (cNE ()) (symPanicOverflow ())
+              else eJumpCbz es4 true 11u32 (symPanicOverflow ())
+            else es4 in
+          (true, es5)
+        else if (op == sLsr () || (op == sLsl () && n == 64)) then
+          case b of
+            { AInt(k) ->
+                if k >= 0 && k < 64 then
+                  let (ra, es1) = eOperandR es sl 9u32 a in
+                  let kind = if op == sLsl () then 0u32 else if sgn then 2u32 else 1u32 in
+                  (true, ei es1 (AShiftImm(true, kind, d, ra, k as u32)))
+                else (false, es)
+            | _ -> (false, es) }
+        else (false, es)
+    | RField(a, i) ->
+        let (ra, es1) = eOperandR es sl 9u32 a in
+        (true, ei es1 (ALdrImm(0u32, d, ra, 8 *% i)))
+    | RConv(to, a) ->
+        let n = symIntBits to in
+        let sgn = symIsSigned to in
+        if n == 64 then (true, eAtomR es sl d a)
+        else
+          let (ra, es1) = eOperandR es sl 9u32 a in
+          (true, eExtend es1 sgn n d ra)
+    | RArray(op, elem, ats) ->
+        if op == sArrayLength () then
+          let a = case ats of { Cons(x, _) -> x | Nil -> AInt(0) } in
+          let (ra, es1) = eOperandR es sl 9u32 a in
+          (true, ei es1 (ALdrImm(0u32, d, ra, 0)))
+        else if op == sArrayGet () then
+          case ats of
+            { Cons(a, r) -> case unbox r of
+                { Cons(i, _) ->
+                    let (ra, es1) = eOperandR es sl 9u32 a in
+                    let (ri, es2) = eOperandR es1 sl 10u32 i in
+                    let es3 = eJumpCond (ei (ei es2 (ALdrImm(0u32, 11u32, ra, 0))) (ACmpReg(true, ri, 11u32, 0u32, 0u32))) (cHS ()) (symPanicBounds ()) in
+                    (true, eElemLoad es3 elem d ra ri)
+                | Nil -> (false, es) }
+            | Nil -> (false, es) }
+        else (false, es)
+    | _ -> (false, es) }
+
+-- General RHS emission (into x0) --------------------------------------------------------------
+
+private def eLoadArgs : EmitSt -> Slots -> u32 -> List Atom -> EmitSt =
+  \es sl r ats. case ats of
+    { Nil -> es
+    | Cons(a, rest) -> eLoadArgs (eAtomR es sl r a) sl (r +% 1u32) (unbox rest) }
+
+private def eStoreObsAddrs : EmitSt -> SymMap -> i64 -> List i64 -> EmitSt =
+  \es sm j fids. case fids of
+    { Nil -> es
+    | Cons(fid, r) ->
+        let es1 = ei (eAddr es 11u32 (funSym sm fid)) (AStrImm(0u32, 11u32, 0u32, 8 *% j)) in
+        eStoreObsAddrs es1 sm (j +% 1) (unbox r) }
+
+private def eStoreClauses : EmitSt -> Slots -> i64 -> List (i64, Atom) -> EmitSt =
+  \es sl i cs. case cs of
+    { Nil -> es
+    | Cons(na, r) ->
+        let (opNum, a) = na in
+        let es1 = ei (eMovImm es 11u32 opNum) (AStrImm(0u32, 11u32, 0u32, 8 *% (2 +% (2 *% i)))) in
+        let es2 = ei (eAtomR es1 sl 11u32 a) (AStrImm(0u32, 11u32, 0u32, 8 *% (3 +% (2 *% i)))) in
+        eStoreClauses es2 sl (i +% 1) (unbox r) }
+
+private def eRhsCode : EmitSt -> Slots -> Rhs ->{Diverge, Panic} EmitSt =
+  \es sl rhs.
+    let sm = case sl of { Slots(s, _, _, _, _, _, _, _, _) -> s } in
+    case rhs of
+      { RAtom(a) -> eAtomR es sl 0u32 a
+      | RPrim(op, it, a, b) ->
+          let es1 = eAtomR (eAtomR es sl 9u32 a) sl 10u32 b in
+          let sgn = symIsSigned it in
+          let n = symIntBits it in
+          if op == sEq () then ei (ei es1 (ACmpReg(true, 9u32, 10u32, 0u32, 0u32))) (ACset(0u32, cEQ ()))
+          else if op == sLt () then ei (ei es1 (ACmpReg(true, 9u32, 10u32, 0u32, 0u32))) (ACset(0u32, if sgn then cLT () else cLO ()))
+          else if op == sLand () then ei es1 (ALogicReg(true, 0u32, 0u32, 9u32, 10u32))
+          else if op == sLor () then ei es1 (ALogicReg(true, 1u32, 0u32, 9u32, 10u32))
+          else if op == sLxor () then ei es1 (ALogicReg(true, 2u32, 0u32, 9u32, 10u32))
+          else if op == sLsl () then eShift es1 sgn n 0u32
+          else if op == sLsr () then eShift es1 sgn n (if sgn then 2u32 else 1u32)
+          else case symArithInfo op of
+            { Some(bm) ->
+                let (base, mode) = bm in
+                if base == '/' || base == '%' then eDivide es1 sgn n base
+                else if mode == '%' then
+                  let es2 = eArithPlain es1 base in
+                  if n < 64 then eExtend es2 sgn n 0u32 0u32 else es2
+                else if mode == '|' then
+                  let (lOvf, es2) = newLbl es1 in
+                  let (lDone, es3) = newLbl es2 in
+                  let es4 = ei (eDetectOvf es3 sgn n base lOvf) (AB(lDone)) in
+                  el (eSaturate (el es4 lOvf) sgn n base) lDone
+                else eDetectOvf es1 sgn n base (symPanicOverflow ())
+            | None -> es1 }
+      | RPrimOpt(op, it, noneLid, someLid, a, b) ->
+          let es1 = eAtomR (eAtomR es sl 9u32 a) sl 10u32 b in
+          let sgn = symIsSigned it in
+          let n = symIntBits it in
+          let base = case symArithInfo op of { Some(bm) -> let (bs, _) = bm in bs | None -> '+' } in
+          let (lOvf, es2) = newLbl es1 in
+          let (lDone, es3) = newLbl es2 in
+          let es4 = eDetectOvf es3 sgn n base lOvf in
+          let es5 = ei es4 (AMov(true, 12u32, 0u32)) in
+          let es6 = ei (ei (eAlloc es5 sl 1 someLid) (AStrImm(0u32, 12u32, 0u32, 0))) (AB(lDone)) in
+          el (eAddr (el es6 lOvf) 0u32 (nullarySym sm noneLid)) lDone
+      | RCall(f, a) ->
+          let es1 = eAtomR (eAtomR es sl 0u32 f) sl 1u32 a in
+          ei (ei es1 (ALdrImm(0u32, 16u32, 0u32, 0))) (ABr(true, 16u32))
+      | RCallKnown(i, ats) ->
+          ei (eLoadArgs es sl 1u32 ats) (ABl(funSym sm i))
+      | RClosure(fid, fvs, lid) ->
+          let es1 = eAlloc es sl (1 +% length fvs) lid in
+          let es2 = ei (eAddr es1 11u32 (funSym sm fid)) (AStrImm(0u32, 11u32, 0u32, 0)) in
+          eStoreWords es2 sl 1 (map (\v. AVar(v)) fvs)
+      | RCodata(fids, fvs, lid) ->
+          let nObs = length fids in
+          let es1 = eAlloc es sl (nObs +% length fvs) lid in
+          let es2 = eStoreObsAddrs es1 sm 0 fids in
+          eStoreWords es2 sl nObs (map (\v. AVar(v)) fvs)
+      | RProj(a, i) ->
+          let es1 = ei (eAtomR es sl 0u32 a) (AMovImm(true, 1u32, 0)) in
+          ei (ei es1 (ALdrImm(0u32, 16u32, 0u32, 8 *% i))) (ABr(true, 16u32))
+      | RAlloc(lid, ats) ->
+          eStoreWords (eAlloc es sl (length ats) lid) sl 0 ats
+      | RAllocAt(tok, lid, ats) ->
+          let (lFresh, es1) = newLbl es in
+          let (lDone, es2) = newLbl es1 in
+          let es3 = ei (eLoadR es2 sl 0u32 tok) (ACbz(true, false, 0u32, lFresh)) in
+          let hdr = 1024u64 lor layoutTemplate sm lid in
+          let es4 = ei (eMovImm es3 15u32 (hdr as i64)) (AStrImm(0u32, 15u32, 0u32, -8)) in
+          let es5 = if esPar es4 then
+              ei (ei (ei es4 (ALdrImm(0u32, 14u32, 28u32, 64))) (AAddSubImm(true, false, false, 14u32, 14u32, 1))) (AStrImm(0u32, 14u32, 28u32, 64))
+            else
+              ei (ei (ei (eAddr es4 13u32 (symStats ())) (ALdrImm(0u32, 14u32, 13u32, 16))) (AAddSubImm(true, false, false, 14u32, 14u32, 1))) (AStrImm(0u32, 14u32, 13u32, 16)) in
+          let es6 = el (eAlloc (el (ei es5 (AB(lDone))) lFresh) sl (length ats) lid) lDone in
+          eStoreWords es6 sl 0 ats
+      | RField(a, i) ->
+          ei (eAtomR es sl 9u32 a) (ALdrImm(0u32, 0u32, 9u32, 8 *% i))
+      | RCell(k, mv) ->
+          let es1 = eAddr (eAtomR es sl 9u32 k) 10u32 (symCells ()) in
+          (case mv of
+            { None -> ei es1 (ALdStReg(true, 0u32, 10u32, 9u32, true))
+            | Some(v) -> ei (ei (eAtomR es1 sl 11u32 v) (ALdStReg(false, 11u32, 10u32, 9u32, true))) (AMovImm(true, 0u32, 0)) })
+      | RPushHandler(cs, lid) ->
+          let n = length cs in
+          let es1 = eAlloc es sl (2 +% (2 *% n)) lid in
+          let es2 = if esPar es1 then ei es1 (ALdrImm(0u32, 11u32, 28u32, 40))
+                    else ei (eAddr es1 12u32 (symHandlers ())) (ALdrImm(0u32, 11u32, 12u32, 0)) in
+          let es3 = ei (ei (eMovImm (ei es2 (AStrImm(0u32, 11u32, 0u32, 0))) 11u32 n) (AStrImm(0u32, 11u32, 0u32, 8))) (AMov(true, 0u32, 0u32)) in
+          let es4 = eStoreClauses es3 sl 0 cs in
+          if esPar es4 then ei es4 (AStrImm(0u32, 0u32, 28u32, 40)) else ei es4 (AStrImm(0u32, 0u32, 12u32, 0))
+      | RPopHandler(a) ->
+          let es1 = ei (eAtomR es sl 0u32 a) (ALdrImm(0u32, 9u32, 0u32, 0)) in
+          let es2 = if esPar es1 then ei es1 (AStrImm(0u32, 9u32, 28u32, 40))
+                    else ei (eAddr es1 10u32 (symHandlers ())) (AStrImm(0u32, 9u32, 10u32, 0)) in
+          ei (ei es2 (ABl(symDrop ()))) (AMovImm(true, 0u32, 0))
+      | RConv(to, a) ->
+          eExtend (eAtomR es sl 0u32 a) (symIsSigned to) (symIntBits to) 0u32 0u32
+      | RFPrim(op, a, b) ->
+          let es1 = ei (ei (eAtomR (eAtomR es sl 9u32 a) sl 10u32 b) (AFmovToD(0u32, 9u32))) (AFmovToD(1u32, 10u32)) in
+          if op == sEq () then ei (ei es1 (AFcmp(0u32, 1u32))) (ACset(0u32, cEQ ()))
+          else if op == sLt () then ei (ei es1 (AFcmp(0u32, 1u32))) (ACset(0u32, cMI ()))
+          else if op == sFGe () then ei (ei es1 (AFcmp(0u32, 1u32))) (ACset(0u32, cGE ()))
+          else
+            let fpOp = if op == sAdd () then 0u32 else if op == sSub () then 1u32 else if op == sMul () then 2u32 else 3u32 in
+            ei (ei es1 (AFpBin(fpOp, 0u32, 0u32, 1u32))) (AFmovFromD(0u32, 0u32))
+      | RFOfInt(fromIt, a) ->
+          ei (ei (eAtomR es sl 9u32 a) (ACvtToFp(symIsSigned fromIt, 0u32, 9u32))) (AFmovFromD(0u32, 0u32))
+      | RFToInt(to, a) ->
+          let sgn = symIsSigned to in
+          let n = symIntBits to in
+          let es1 = ei (ei (eAtomR es sl 9u32 a) (AFmovToD(0u32, 9u32))) (ACvtFromFp(sgn, 0u32, 0u32)) in
+          if n < 64 then
+            let (lo, hi) = intBounds sgn n in
+            let es2 = ei (ei (eMovImm es1 9u32 hi) (ACmpReg(true, 0u32, 9u32, 0u32, 0u32))) (ACsel(0u32, 0u32, 9u32, if sgn then cLT () else cLO ())) in
+            if sgn then ei (ei (eMovImm es2 9u32 lo) (ACmpReg(true, 0u32, 9u32, 0u32, 0u32))) (ACsel(0u32, 0u32, 9u32, cGT ())) else es2
+          else es1
+      | RFloatOp(op, ats) ->
+          let es1 = case ats of
+            { Cons(a, r) ->
+                let esA = ei (eAtomR es sl 9u32 a) (AFmovToD(0u32, 9u32)) in
+                (case unbox r of { Cons(b, _) -> ei (eAtomR esA sl 10u32 b) (AFmovToD(1u32, 10u32)) | Nil -> esA })
+            | Nil -> es } in
+          if op == sFloatSqrt () then ei (ei es1 (AFsqrt(0u32, 0u32))) (AFmovFromD(0u32, 0u32))
+          else
+            let fnS = if op == sFloatExp () then symExp ()
+                      else if op == sFloatLog () then symLog ()
+                      else if op == sFloatPow () then symPow ()
+                      else if op == sFloatSin () then symSin ()
+                      else if op == sFloatCos () then symCos ()
+                      else symFloor () in
+            ei (ei es1 (ABl(fnS))) (AFmovFromD(0u32, 0u32))
+      | RPerform(n, a) ->
+          ei (eMovImm (eAtomR es sl 1u32 a) 0u32 n) (ABl(symPerform ()))
+      | RPerform2(n, lid, a, b) ->
+          let es1 = eRhsCode es sl (RAlloc(lid, Cons(a, box Cons(b, box Nil)))) in
+          ei (eMovImm (ei es1 (AMov(true, 1u32, 0u32))) 0u32 n) (ABl(symPerform ()))
+      | RArena(open) -> ei es (ABl(if open then symArenaOpen () else symArenaClose ()))
+      | RPar(f, g, lid) ->
+          let es1 = eAtomR (eAtomR es sl 0u32 f) sl 1u32 g in
+          ei (eMovImm es1 2u32 ((layoutTemplate sm lid) as i64)) (ABl(symPar ()))
+      | RParMap(f, xs, eIn, eOut) ->
+          let es1 = eAtomR (eAtomR es sl 0u32 f) sl 1u32 xs in
+          let eInCode = elemKind eIn +% (case eIn of { ENarrow(s) -> if s then 4 else 0 | EByte(s) -> if s then 4 else 0 | _ -> 0 }) in
+          let packed = eInCode lor (elemKind eOut lsl 4) in
+          ei (eMovImm es1 2u32 packed) (ABl(symParMap ()))
+      | RThreadSpawn(f, _) -> ei (eAtomR es sl 0u32 f) (ABl(symSpawn ()))
+      | RThreadJoin(h) -> ei (eAtomR es sl 0u32 h) (ABl(symJoin ()))
+      | RChanNew(lid) -> ei (eMovImm es 0u32 ((layoutTemplate sm lid) as i64)) (ABl(symChanNew ()))
+      | RChanSend(tx, v, ptr) ->
+          let es1 = eAtomR (eAtomR es sl 0u32 tx) sl 1u32 v in
+          ei (eMovImm es1 2u32 (if ptr then 1 else 0)) (ABl(symChanSend ()))
+      | RChanClose(tx) -> ei (eAtomR es sl 0u32 tx) (ABl(symChanClose ()))
+      | RChanRecv(rx, noneLid, someLid, pairLid) ->
+          let es1 = eAtomR es sl 0u32 rx in
+          let es2 = eMovImm es1 1u32 ((layoutTemplate sm noneLid) as i64) in
+          let es3 = eMovImm es2 2u32 ((layoutTemplate sm someLid) as i64) in
+          let es4 = eMovImm es3 9u32 ((layoutTemplate sm pairLid) as i64) in
+          ei es4 (ABl(symChanRecv ()))
+      | RArray(op, elem, ats) ->
+          if op == sArrayLength () then
+            let a = case ats of { Cons(x, _) -> x | Nil -> AInt(0) } in
+            ei (eAtomR es sl 9u32 a) (ALdrImm(0u32, 0u32, 9u32, 0))
+          else if op == sArrayGet () then
+            case ats of
+              { Cons(a, r) -> case unbox r of
+                  { Cons(i, _) ->
+                      let es1 = eAtomR (eAtomR es sl 9u32 a) sl 10u32 i in
+                      let es2 = eJumpCond (ei (ei es1 (ALdrImm(0u32, 11u32, 9u32, 0))) (ACmpReg(true, 10u32, 11u32, 0u32, 0u32))) (cHS ()) (symPanicBounds ()) in
+                      eElemLoad es2 elem 0u32 9u32 10u32
+                  | Nil -> es }
+              | Nil -> es }
+          else
+            let es1 = eLoadArgs es sl 0u32 ats in
+            if op == sArrayEmpty () then
+              ei (ei (ei es1 (AMovImm(true, 0u32, 0))) (AMovImm(true, 1u32, elemKind elem))) (ABl(symArrayAlloc ()))
+            else if op == sArrayNew () then
+              ei (ei es1 (AMovImm(true, 2u32, elemKind elem))) (ABl(symArrayNew ()))
+            else if op == sArraySet () then ei es1 (ABl(symArraySet ()))
+            else if op == sArrayCompare () then ei es1 (ABl(symBytesCompare ()))
+            else if op == sArrayPush () then
+              -- Inline unique + has-room fast path
+              let (lSlow, es2) = newLbl es1 in
+              let (lDone, es3) = newLbl es2 in
+              let es4 = ei (ei (ei es3 (ALdpStp(true, 0u32, 9u32, 10u32, 0u32, 0))) (ACmpReg(true, 9u32, 10u32, 0u32, 0u32))) (ABCond(cHS (), lSlow)) in
+              let es5 = ei (ei (ei (ei es4 (ALdrImm(1u32, 11u32, 0u32, -8))) (AShiftImm(false, 1u32, 11u32, 11u32, 10u32))) (ACmpImm(false, false, 11u32, 1))) (ABCond(cNE (), lSlow)) in
+              let es6 = case elem of
+                { ENarrow(_) -> ei (ei es5 (AAddSubReg(true, false, false, 11u32, 0u32, 9u32, 0u32, 2u32))) (AStrImm(1u32, 1u32, 11u32, 16))
+                | EByte(_) -> ei (ei es5 (AAddSubReg(true, false, false, 11u32, 0u32, 9u32, 0u32, 0u32))) (AStrImm(3u32, 1u32, 11u32, 16))
+                | _ -> ei (ei es5 (AAddSubReg(true, false, false, 11u32, 0u32, 9u32, 0u32, 3u32))) (AStrImm(0u32, 1u32, 11u32, 16)) } in
+              let es7 = ei (ei (ei es6 (AAddSubImm(true, false, false, 9u32, 9u32, 1))) (AStrImm(0u32, 9u32, 0u32, 0))) (AB(lDone)) in
+              el (ei (el es7 lSlow) (ABl(symArrayPush ()))) lDone
+            else ei es1 (ABl(symArrayPop ())) }
+
+-- Expression emission -------------------------------------------------------------------------
+
+private def returnsVar : i64 -> Expr -> Bool =
+  \x e. case e of { Ret(AVar(y)) -> x == y | _ -> false }
+
+private def isTailRhs : Rhs -> Bool =
+  \r. case r of { RCall(_, _) -> true | RCallKnown(_, _) -> true | RProj(_, _) -> true | _ -> false }
+
+private def emitTailCall : EmitSt -> Slots -> Rhs ->{Diverge} EmitSt =
+  \es sl rhs.
+    let sm = case sl of { Slots(s, _, _, _, _, _, _, _, _) -> s } in
+    case rhs of
+      { RCall(f, a) ->
+          let es1 = eAtomR (eAtomR es sl 0u32 f) sl 1u32 a in
+          ei (eLeave (ei es1 (ALdrImm(0u32, 16u32, 0u32, 0))) sl) (ABr(false, 16u32))
+      | RCallKnown(i, ats) -> (case sl of
+          { Slots(_, _, _, loopFid, loopLbl, _, _, params, _) ->
+              if loopFid == i && loopLbl >= 0 then
+                ei (eMoves es sl params ats) (AB(loopLbl))
+              else
+                ei (eLeave (eLoadArgs es sl 1u32 ats) sl) (AB(funSym sm i)) })
+      | RProj(a, i) ->
+          let es1 = ei (eAtomR es sl 0u32 a) (AMovImm(true, 1u32, 0)) in
+          ei (eLeave (ei es1 (ALdrImm(0u32, 16u32, 0u32, 8 *% i))) sl) (ABr(false, 16u32))
+      | _ -> es }
+
+private def emitIfThen : EmitSt -> Slots -> Option (i64, i64) -> i64 -> (EmitSt -> i64 -> EmitSt) -> Expr -> Expr -> Expr ->{Diverge, Panic} EmitSt =
+  \es sl join x jumpElse ea eb rest.
+    let tailPos = (case join of { None -> true | Some(_) -> false }) && returnsVar x rest in
+    let (lElse, es1) = newLbl es in
+    let (lJoin, es2) = newLbl es1 in
+    let target = if tailPos then None else Some((x, lJoin)) in
+    let es3 = jumpElse es2 lElse in
+    let es4 = emitExpr es3 sl target ea in
+    let es5 = emitExpr (el es4 lElse) sl target eb in
+    if tailPos then es5 else emitExpr (el es5 lJoin) sl join rest
+
+private def allocLabels : EmitSt -> i64 ->{Diverge} (List i64, EmitSt) =
+  \es n.
+    if n <= 0 then (Nil, es)
+    else
+      let (l, es1) = newLbl es in
+      let (ls, es2) = allocLabels es1 (n -% 1) in
+      (Cons(l, box ls), es2)
+
+private def splitLast : forall (a : Free). List a -> (List a, Option a) =
+  \xs. case xs of
+    { Nil -> (Nil, None)
+    | Cons(x, r) -> case unbox r of
+        { Nil -> (Nil, Some(x))
+        | more -> let (init, lst) = splitLast more in (Cons(x, box init), lst) } }
+
+private def emitCaseDispatch : EmitSt -> List (i64, (i64, Expr)) -> List i64 -> EmitSt =
+  \es brs lbls. case brs of
+    { Nil -> es
+    | Cons(br, brR) -> case lbls of
+        { Nil -> es
+        | Cons(l, lR) ->
+            let (tag, _) = br in
+            let es1 = ei (ei es (ACmpImm(true, false, 9u32, tag))) (ABCond(cEQ (), l)) in
+            emitCaseDispatch es1 (unbox brR) (unbox lR) } }
+
+private def emitCaseBodies : EmitSt -> Slots -> Option (i64, i64) -> List (i64, (i64, Expr)) -> List i64 ->{Diverge, Panic} EmitSt =
+  \es sl target brs lbls. case brs of
+    { Nil -> es
+    | Cons(br, brR) -> case lbls of
+        { Nil -> es
+        | Cons(l, lR) ->
+            let (_, wb) = br in let (_, body) = wb in
+            let es1 = emitExpr (el es l) sl target body in
+            emitCaseBodies es1 sl target (unbox brR) (unbox lR) } }
+
+private def emitExpr : EmitSt -> Slots -> Option (i64, i64) -> Expr ->{Diverge, Panic} EmitSt =
+  \es sl join e. case e of
+    { Ret(a) -> (case join of
+        { None -> eReturn (eAtomR es sl 0u32 a) sl
+        | Some(vl) ->
+            let (v, lbl) = vl in
+            let es1 = case locOf sl v of
+              { AReg(r) -> eAtomR es sl r a
+              | ASlot(_) -> eStoreR (eAtomR es sl 0u32 a) sl 0u32 v } in
+            ei es1 (AB(lbl)) })
+    | Bind(x, rhs, restBox) ->
+        let rest = unbox restBox in
+        if returnsVar x rest then
+          case join of
+            { None ->
+                if isTailRhs rhs then emitTailCall es sl rhs
+                else
+                  let (direct, es1) = eRhsInto es sl 0u32 rhs in
+                  let es2 = if direct then es1 else eRhsCode es1 sl rhs in
+                  eReturn es2 sl
+            | Some(vl) ->
+                let (v, lbl) = vl in
+                let d = destOf sl v in
+                let (direct, es1) = eRhsInto es sl d rhs in
+                let es2 = if direct then es1 else eRhsCode es1 sl rhs in
+                let es3 = if not direct || d == 0u32 then eStoreR es2 sl 0u32 v else es2 in
+                ei es3 (AB(lbl)) }
+        else
+          -- Fuse comparison directly feeding an if when used once (linear in es: never dup es!)
+          let canFuse = case (rhs, rest) of
+            { (RPrim(op, _, _, _), BindIf(_, AVar(c2), _, _, _)) ->
+                let usesMap = case sl of { Slots(_, _, _, _, _, _, u, _, _) -> u } in
+                let cnt = case map.lookup cmpI64 x usesMap of { Some(n) -> n | None -> 0 } in
+                x == c2 && cnt == 2 && (op == sEq () || op == sLt ())
+            | _ -> false } in
+          if canFuse then
+            case (rhs, rest) of
+              { (RPrim(op, it, a, b), BindIf(ix, _, ea, eb, irest)) ->
+                  let (ra, rbes) = eOperandsR es sl a b in
+                  let (rb, es1) = rbes in
+                  let es2 = case rb of { OpImm(v) -> ei es1 (ACmpImm(true, false, ra, v)) | OpReg(r) -> ei es1 (ACmpReg(true, ra, r, 0u32, 0u32)) } in
+                  let cc = if op == sEq () then cNE () else if symIsSigned it then cGE () else cHS () in
+                  emitIfThen es2 sl join ix (\e0 l. ei e0 (ABCond(cc, l))) (unbox ea) (unbox eb) (unbox irest)
+              | _ -> es }
+          else
+            let d = destOf sl x in
+            let (direct, es1) = eRhsInto es sl d rhs in
+            let es2 = if direct then es1 else eRhsCode es1 sl rhs in
+            let es3 = if not direct || d == 0u32 then eStoreR es2 sl 0u32 x else es2 in
+            emitExpr es3 sl join rest
+    | BindIf(x, c, ea, eb, rest) ->
+        let (rc, es1) = eOperandR es sl 9u32 c in
+        emitIfThen es1 sl join x (\e0 l. ei e0 (ACbz(true, false, rc, l))) (unbox ea) (unbox eb) (unbox rest)
+    | BindCase(x, sc, brsBox, restBox) ->
+        let brs = unbox brsBox in
+        let rest = unbox restBox in
+        let tailPos = (case join of { None -> true | Some(_) -> false }) && returnsVar x rest in
+        let (lJoin, es1) = newLbl es in
+        let (lbls, es2) = allocLabels es1 (length brs) in
+        let (rs, es3) = eOperandR es2 sl 9u32 sc in
+        let es4 = ei (ei es3 (ALdrImm(1u32, 9u32, rs, -8))) (ALogicImm(false, 0u32, 9u32, 9u32, 0x3ffu64)) in
+        let (initBrs, mLastBr) = splitLast brs in
+        let (initLbls, mLastLbl) = splitLast lbls in
+        let es5 = emitCaseDispatch es4 initBrs initLbls in
+        let ordBrs = case mLastBr of { Some(lb) -> Cons(lb, box initBrs) | None -> initBrs } in
+        let ordLbls = case mLastLbl of { Some(ll) -> Cons(ll, box initLbls) | None -> initLbls } in
+        let target = if tailPos then None else Some((x, lJoin)) in
+        let es6 = emitCaseBodies es5 sl target ordBrs ordLbls in
+        if tailPos then es6 else emitExpr (el es6 lJoin) sl join rest
+    | Dup(v, rest) -> emitExpr (eDup es sl v) sl join (unbox rest)
+    | Drop(v, mask, rest) ->
+        let es1 = eLoadR es sl 0u32 v in
+        let es2 = if mask == 0u64 then ei es1 (ABl(symDrop ()))
+                  else ei (eMovImm es1 1u32 (mask as i64)) (ABl(symDropFields ())) in
+        emitExpr es2 sl join (unbox rest)
+    | DropReuse(v, mask, tok, rest) ->
+        let fullMap = case sl of { Slots(_, _, _, _, _, _, _, _, fm) -> fm } in
+        let es1 = eLoadR es sl 0u32 v in
+        let es2 = if map.member cmpI64 tok fullMap then
+            let (lSlow, esA) = newLbl es1 in
+            let (lDone, esB) = newLbl esA in
+            let esC = ei (ei (ei (ei esB (ALdrImm(1u32, 9u32, 0u32, -8))) (AShiftImm(false, 1u32, 10u32, 9u32, 10u32))) (ACmpImm(false, false, 10u32, 1))) (ABCond(cNE (), lSlow)) in
+            let esD = if esPar esC then
+                ei (ei (ei esC (ALdrImm(0u32, 13u32, 28u32, 72))) (AAddSubImm(true, false, false, 13u32, 13u32, 1))) (AStrImm(0u32, 13u32, 28u32, 72))
+              else
+                ei (ei (ei (eAddr esC 12u32 (symStats ())) (ALdrImm(0u32, 13u32, 12u32, 24))) (AAddSubImm(true, false, false, 13u32, 13u32, 1))) (AStrImm(0u32, 13u32, 12u32, 24)) in
+            let esE = ei (ei (ei esD (ALogicImm(false, 0u32, 9u32, 9u32, 0x3ffu64))) (AStrImm(1u32, 9u32, 0u32, -8))) (AB(lDone)) in
+            el (ei (eMovImm (el esE lSlow) 1u32 (mask as i64)) (ABl(symDropReuse ()))) lDone
+          else ei (eMovImm es1 1u32 (mask as i64)) (ABl(symDropReuse ())) in
+        emitExpr (eStoreR es2 sl 0u32 tok) sl join (unbox rest) }
+
+-- Function emission ---------------------------------------------------------------------------
+
+private def tailRetCount : Expr ->{Diverge} i64 =
+  \e. case e of
+    { Ret(_) -> 1
+    | Bind(x, rhs, rest) ->
+        if returnsVar x (unbox rest) && isTailRhs rhs then 0 else tailRetCount (unbox rest)
+    | BindIf(x, _, a, b, rest) ->
+        if returnsVar x (unbox rest) then tailRetCount (unbox a) +% tailRetCount (unbox b) else tailRetCount (unbox rest)
+    | BindCase(x, _, brs, rest) ->
+        if returnsVar x (unbox rest) then foldl (\n br. let (_, wb) = br in let (_, b) = wb in n +% tailRetCount b) 0 (unbox brs)
+        else tailRetCount (unbox rest)
+    | Dup(_, rest) -> tailRetCount (unbox rest)
+    | Drop(_, _, rest) -> tailRetCount (unbox rest)
+    | DropReuse(_, _, _, rest) -> tailRetCount (unbox rest) }
+
+private def hasSelfTailLoop : i64 -> Expr ->{Diverge} Bool =
+  \fid e. case e of
+    { Bind(x, RCallKnown(j, _), rest) -> (returnsVar x (unbox rest) && j == fid) || hasSelfTailLoop fid (unbox rest)
+    | Bind(_, _, rest) -> hasSelfTailLoop fid (unbox rest)
+    | BindIf(_, _, a, b, rest) -> hasSelfTailLoop fid (unbox a) || hasSelfTailLoop fid (unbox b) || hasSelfTailLoop fid (unbox rest)
+    | BindCase(_, _, brs, rest) ->
+        any (\br. let (_, wb) = br in let (_, b) = wb in hasSelfTailLoop fid b) (unbox brs) || hasSelfTailLoop fid (unbox rest)
+    | Dup(_, rest) -> hasSelfTailLoop fid (unbox rest)
+    | Drop(_, _, rest) -> hasSelfTailLoop fid (unbox rest)
+    | DropReuse(_, _, _, rest) -> hasSelfTailLoop fid (unbox rest)
+    | Ret(_) -> false }
+
+private def fullFieldReuse : SymMap -> map.Map i64 u64 -> Expr -> map.Map i64 Unit ->{Diverge, Panic} map.Map i64 Unit =
+  \sm known e acc. case e of
+    { Ret(_) -> acc
+    | Bind(_, _, rest) -> fullFieldReuse sm known (unbox rest) acc
+    | BindIf(_, _, a, b, rest) -> fullFieldReuse sm known (unbox rest) (fullFieldReuse sm known (unbox b) (fullFieldReuse sm known (unbox a) acc))
+    | BindCase(_, sc, brs, rest) ->
+        let acc1 = foldl (\ac br.
+          let (lid, wb) = br in let (_, b) = wb in
+          let known1 = case sc of
+            { AVar(v) -> map.insert cmpI64 v (layoutPtrMap sm lid) known
+            | _ -> known } in
+          fullFieldReuse sm known1 b ac) acc (unbox brs) in
+        fullFieldReuse sm known (unbox rest) acc1
+    | Dup(_, rest) -> fullFieldReuse sm known (unbox rest) acc
+    | Drop(v, _, rest) -> fullFieldReuse sm (map.delete cmpI64 v known) (unbox rest) acc
+    | DropReuse(v, mask, tok, rest) ->
+        let acc1 = case map.lookup cmpI64 v known of
+          { Some(pm) -> if pm == mask then map.insert cmpI64 tok () acc else acc
+          | None -> acc } in
+        fullFieldReuse sm (map.delete cmpI64 v known) (unbox rest) acc1 }
+
+private def eStoreEnv : EmitSt -> Slots -> i64 -> List i64 -> EmitSt =
+  \es sl j vs. case vs of
+    { Nil -> es
+    | Cons(v, r) ->
+        let es1 = eStoreR (ei es (ALdrImm(0u32, 9u32, 0u32, 8 *% j))) sl 9u32 v in
+        eStoreEnv es1 sl (j +% 1) (unbox r) }
+
+private def eStoreParams : EmitSt -> Slots -> u32 -> List i64 -> EmitSt =
+  \es sl r ps. case ps of
+    { Nil -> es
+    | Cons(p, rest) -> eStoreParams (eStoreR es sl r p) sl (r +% 1u32) (unbox rest) }
+
+private def emitFun : EmitSt -> SymMap -> i64 -> LFun ->{Diverge, Panic} EmitSt =
+  \es0 sm fnSym fn. case fn of
+    { LFun(fid, params, envBase, envVars, envPtrs, dropsSelf, body) ->
+        case allocate (esPar es0) fn of
+          { AllocRes(locs, saved, frame) ->
+              let canLoop = isNil envVars && not dropsSelf && fid >= 0 in
+              let selfLoop = canLoop && hasSelfTailLoop fid body in
+              let (loopLbl, es1) = if selfLoop then newLbl es0 else (-1, es0) in
+              let (retLbl, es2) = if tailRetCount body >= 2 then newLbl es1 else (-1, es1) in
+              let usesMap = countUses body map.Tip in
+              let fullReuse = fullFieldReuse sm map.Tip body map.Tip in
+              let sl = Slots(sm, locs, saved, if selfLoop then fid else -2, loopLbl, retLbl, usesMap, params, fullReuse) in
+              let es = eFn es2 fnSym in
+              let es = ei (ei es (ALdpStp(false, 1u32, 29u32, 30u32, 31u32, -16))) (AMovSp(29u32, 31u32)) in
+              let es = if frame > 0 then
+                  if frame < 4096 then ei es (AAddSubImm(true, true, false, 31u32, 31u32, frame))
+                  else ei (eMovImm es 9u32 frame) (ASubSpReg(9u32))
+                else es in
+              let es = eSaveRegs es false saved in
+              let es = eStoreEnv es sl envBase envVars in
+              let es = eStoreParams es sl 1u32 params in
+              let es = if selfLoop then el es loopLbl else es in
+              let es = foldl (\e v. eDup e sl v) es envPtrs in
+              let es = if dropsSelf then ei es (ABl(symDrop ())) else es in
+              let es = emitExpr es sl None body in
+              let es = if retLbl >= 0 then ei (eLeave (el es retLbl) sl) ARet else es in
+              flushStubs es } }
+
+-- Result printers & _main entry ---------------------------------------------------------------
+
+private def ePrintStr : EmitSt -> List u8 ->{Diverge} EmitSt =
+  \es s.
+    let esc = escapePct s in
+    let (l, es1) = internLit es esc in
+    ei (eAddr es1 0u32 l) (ABl(symPrintf ()))
+
+private def escapePct : List u8 -> List u8 =
+  \s. case s of
+    { Nil -> Nil
+    | Cons(c, r) -> if c == '%' then Cons('%', box Cons('%', box (escapePct (unbox r)))) else Cons(c, box (escapePct (unbox r))) }
+
+private def dataOf : List Decl -> u32 -> Option (List u32, List Ctor) =
+  \ds d. case ds of
+    { Nil -> None
+    | Cons(decl, r) -> case decl of
+        { DData(_, n, ps, cs) -> if n == d then Some((ps, cs)) else dataOf (unbox r) d
+        | _ -> dataOf (unbox r) d } }
+
+private def conTagMap : List Decl -> map.Map u32 i64 =
+  \ds.
+    let (_, m) = foldl (\nm d. case d of
+      { DData(_, _, _, cs) -> foldl (\nm2 c. let (t, mp) = nm2 in case c of { Ctor(cn, _) -> (t +% 1, map.insert symCmp cn t mp) }) nm cs
+      | _ -> nm }) (0, map.Tip) ds in
+    m
+
+private def collectPrinterTys : List Decl -> List Ty -> map.Map Ty (Ty, i64) -> i64 ->{Diverge} (map.Map Ty (Ty, i64), i64) =
+  \decls todo acc nextSym. case todo of
+    { Nil -> (acc, nextSym)
+    | Cons(t, rest) ->
+        if map.member mono.cmpTy t acc then collectPrinterTys decls (unbox rest) acc nextSym
+        else
+          let acc1 = map.insert mono.cmpTy t (t, nextSym) acc in
+          let deps = case t of
+            { TData(d, tys) ->
+                if d == sArray () then unbox tys
+                else case dataOf decls d of
+                  { Some(pc) ->
+                      let (ps, cs) = pc in
+                      let tv = zipMapTyP ps (unbox tys) map.Tip in
+                      foldl (\a c. case c of { Ctor(_, fs) -> append (map (\ft. substTy tv map.Tip ft) fs) a }) Nil cs
+                  | None -> Nil }
+            | TBox(a) -> Cons(unbox a, box Nil)
+            | TPair(a, b) -> Cons(unbox a, box Cons(unbox b, box Nil))
+            | _ -> Nil } in
+          collectPrinterTys decls (append deps (unbox rest)) acc1 (nextSym +% 1) }
+
+private def zipMapTyP : List u32 -> List Ty -> map.Map u32 Ty -> map.Map u32 Ty =
+  \ks vs acc. case ks of
+    { Nil -> acc
+    | Cons(k, kr) -> case vs of
+        { Nil -> acc
+        | Cons(v, vr) -> zipMapTyP (unbox kr) (unbox vr) (map.insert symCmp k v acc) } }
+
+private def ePrintField : EmitSt -> map.Map Ty (Ty, i64) -> i64 -> Ty ->{Diverge} EmitSt =
+  \es printers idx ft.
+    let es1 = ei es (ALdrImm(0u32, 0u32, 31u32, 16)) in
+    let es2 = if idx >= 0 then ei es1 (ALdrImm(0u32, 0u32, 0u32, 8 *% idx)) else es1 in
+    case map.lookup mono.cmpTy ft printers of
+      { Some(tl) -> let (_, lbl) = tl in ei es2 (ABl(lbl))
+      | None -> ePrintStr es2 "..." }
+
+private def findLayoutByKey : Array (i64, (i64, u64)) -> i64 -> i64 -> u64 -> i64 -> i64 ->{Diverge, Panic} Option i64 =
+  \arr tag words bm i n.
+    if i >= n then None
+    else
+      let (t, wb) = arrayGet arr i in
+      let (w, m) = wb in
+      if t == tag && w == words && m == bm then Some(i)
+      else findLayoutByKey arr tag words bm (i +% 1) n
+
+private def mkBitmapP : i64 -> List Bool -> u64 =
+  \off bs. case bs of
+    { Nil -> 0u64
+    | Cons(p, r) ->
+        let rest = mkBitmapP (off +% 1) (unbox r) in
+        if p then rest lor (1u64 lsl (off as u64)) else rest }
+
+private def emitPrinter : EmitSt -> SymTab -> List Decl -> map.Map u32 Unit -> map.Map u32 i64 -> Array (i64, (i64, u64)) -> map.Map Ty (Ty, i64) -> i64 -> Ty ->{Diverge, Panic} EmitSt =
+  \es0 tab decls enums cTags layouts printers lbl t.
+    let es = eFn es0 lbl in
+    let es = ei (ei (ei (ei es (ALdpStp(false, 1u32, 29u32, 30u32, 31u32, -16))) (AMovSp(29u32, 31u32))) (AAddSubImm(true, true, false, 31u32, 31u32, 32))) (AStrImm(0u32, 0u32, 31u32, 16)) in
+    let es = case t of
+      { TInt(n) ->
+          let es1 = ei es (AStrImm(0u32, 0u32, 31u32, 0)) in
+          let fmt = if n == sF64 () then "0x%llx" else if symIsSigned n then "%lld" else "%llu" in
+          let (sL, es2) = internLit es1 fmt in
+          ei (eAddr es2 0u32 sL) (ABl(symPrintf ()))
+      | TBool ->
+          let (lFalse, es1) = newLbl es in
+          let (lDone, es2) = newLbl es1 in
+          let es3 = ei es2 (ACbz(true, false, 0u32, lFalse)) in
+          let es4 = ei (ePrintStr es3 "true") (AB(lDone)) in
+          el (ePrintStr (el es4 lFalse) "false") lDone
+      | TUnit -> ePrintStr es "()"
+      | TBox(a) -> ePrintField (ePrintStr es "box ") printers (-1) (unbox a)
+      | TPair(a, b) ->
+          let es1 = ePrintField (ePrintStr es "(") printers 0 (unbox a) in
+          let es2 = ePrintField (ePrintStr es1 ", ") printers 1 (unbox b) in
+          ePrintStr es2 ")"
+      | TData(d, tys) ->
+          if d == sArray () then
+            let a = case unbox tys of { Cons(x, _) -> x | Nil -> TUnit } in
+            let (lLoop, es1) = newLbl es in
+            let (lFirst, es2) = newLbl es1 in
+            let (lDone, es3) = newLbl es2 in
+            let es4 = ei (ePrintStr es3 "[") (AStrImm(0u32, 31u32, 31u32, 24)) in
+            let es5 = el es4 lLoop in
+            let es6 = ei (ei (ei (ei es5 (ALdpStp(true, 0u32, 9u32, 11u32, 31u32, 16))) (ALdrImm(0u32, 10u32, 9u32, 0))) (ACmpReg(true, 11u32, 10u32, 0u32, 0u32))) (ABCond(cHS (), lDone)) in
+            let es7 = el (ePrintStr (ei es6 (ACbz(true, false, 11u32, lFirst))) ", ") lFirst in
+            let es8 = eElemLoad (ei es7 (ALdpStp(true, 0u32, 9u32, 11u32, 31u32, 16))) (elemOf (enumTy enums a)) 0u32 9u32 11u32 in
+            let es9 = case map.lookup mono.cmpTy a printers of
+              { Some(tl) -> let (_, pl) = tl in ei es8 (ABl(pl))
+              | None -> ePrintStr es8 "..." } in
+            let es10 = ei (ei (ei (ei es9 (ALdrImm(0u32, 11u32, 31u32, 24))) (AAddSubImm(true, false, false, 11u32, 11u32, 1))) (AStrImm(0u32, 11u32, 31u32, 24))) (AB(lLoop)) in
+            ePrintStr (el es10 lDone) "]"
+          else if map.member symCmp d enums then
+            case dataOf decls d of
+              { Some(pc) ->
+                  let (_, cs) = pc in
+                  let (lDone, es1) = newLbl es in
+                  el (emitEnumPrinter es1 tab cTags cs lDone) lDone
+              | None -> ePrintStr es "<enum>" }
+          else case dataOf decls d of
+            { Some(pc) ->
+                let (ps, cs) = pc in
+                let tv = zipMapTyP ps (unbox tys) map.Tip in
+                let built = reverse (foldl (\acc c. case c of
+                  { Ctor(cn, fs) ->
+                      let fts = map (\ft. substTy tv map.Tip ft) fs in
+                      let repFts = map (\ft. enumTy enums ft) fts in
+                      let tag = case map.lookup symCmp cn cTags of { Some(t0) -> t0 | None -> 0 } in
+                      let bm = mkBitmapP 0 (map isPtr repFts) in
+                      case findLayoutByKey layouts tag (length repFts) bm 0 (arrayLength layouts) of
+                        { Some(lid) -> Cons((cn, (fts, lid)), box acc)
+                        | None -> acc } }) Nil cs) in
+                let (lDone, es1) = newLbl es in
+                let (lbls, es2) = allocLabels es1 (length built) in
+                let es3 = ei (ei (ei es2 (ALdrImm(0u32, 9u32, 31u32, 16))) (ALdrImm(1u32, 9u32, 9u32, -8))) (ALogicImm(false, 0u32, 9u32, 9u32, 0x3ffu64)) in
+                let es4 = ei (emitDataPrDisp es3 built lbls) (AB(lDone)) in
+                el (emitDataPrBodies es4 tab printers built lbls lDone) lDone
+            | None -> ePrintStr es "<codata>" }
+      | _ -> ePrintStr es "<closure>" } in
+    ei (eEpilogue es) ARet
+
+private def emitEnumPrinter : EmitSt -> SymTab -> map.Map u32 i64 -> List Ctor -> i64 ->{Diverge, Panic} EmitSt =
+  \es tab cTags cs lDone. case cs of
+    { Nil -> es
+    | Cons(c, r) -> case c of
+        { Ctor(cn, _) ->
+            let (lNext, es1) = newLbl es in
+            let tag = case map.lookup symCmp cn cTags of { Some(t0) -> t0 | None -> 0 } in
+            let es2 = ei (ei (eMovImm (ei es1 (ALdrImm(0u32, 9u32, 31u32, 16))) 10u32 tag) (ACmpReg(true, 9u32, 10u32, 0u32, 0u32))) (ABCond(cNE (), lNext)) in
+            let es3 = ei (ePrintStr es2 (symStr tab cn)) (AB(lDone)) in
+            emitEnumPrinter (el es3 lNext) tab cTags (unbox r) lDone } }
+
+private def emitDataPrDisp : EmitSt -> List (u32, (List Ty, i64)) -> List i64 -> EmitSt =
+  \es built lbls. case built of
+    { Nil -> es
+    | Cons(b, br) -> case lbls of
+        { Nil -> es
+        | Cons(l, lr) ->
+            let (_, fl) = b in let (_, lid) = fl in
+            let es1 = ei (ei (eMovImm es 10u32 lid) (ACmpReg(true, 9u32, 10u32, 0u32, 0u32))) (ABCond(cEQ (), l)) in
+            emitDataPrDisp es1 (unbox br) (unbox lr) } }
+
+private def emitDataPrFields : EmitSt -> map.Map Ty (Ty, i64) -> i64 -> List Ty ->{Diverge} EmitSt =
+  \es printers i fts. case fts of
+    { Nil -> es
+    | Cons(ft, r) ->
+        let es1 = if i > 0 then ePrintStr es ", " else es in
+        let es2 = ePrintField es1 printers i ft in
+        emitDataPrFields es2 printers (i +% 1) (unbox r) }
+
+private def emitDataPrBodies : EmitSt -> SymTab -> map.Map Ty (Ty, i64) -> List (u32, (List Ty, i64)) -> List i64 -> i64 ->{Diverge, Panic} EmitSt =
+  \es tab printers built lbls lDone. case built of
+    { Nil -> es
+    | Cons(b, br) -> case lbls of
+        { Nil -> es
+        | Cons(l, lr) ->
+            let (cn, fl) = b in let (fts, _) = fl in
+            let es1 = ePrintStr (el es l) (symStr tab cn) in
+            let es2 = if isNil fts then es1 else ePrintStr (emitDataPrFields (ePrintStr es1 "(") printers 0 fts) ")" in
+            emitDataPrBodies (ei es2 (AB(lDone))) tab printers (unbox br) (unbox lr) lDone } }
+
+private def emitEntry : EmitSt -> map.Map u32 Unit -> map.Map Ty (Ty, i64) -> Ty ->{Diverge} EmitSt =
+  \es0 enums printers mainTy.
+    let (lNoStats, es1) = newLbl es0 in
+    let (sEnv, es2) = internLit es1 "KEEL_STATS" in
+    let (sFmt, es3) = internLit es2 "keel-stats: allocs=%lld recycled=%lld inplace=%lld freed=%lld live=%lld\n" in
+    let es = eFn es3 (symMain ()) in
+    let es = ei (ei (ei es (ALdpStp(false, 1u32, 29u32, 30u32, 31u32, -16))) (AMovSp(29u32, 31u32))) (AAddSubImm(true, true, false, 31u32, 31u32, 64)) in
+    let es = if esPar es then ei (eAddr (ei es (AStrImm(0u32, 28u32, 31u32, 56))) 28u32 (symMainCtx ())) (ABl(symPoolInit ())) else es in
+    let es = ei (ei (ei es (AMovImm(true, 0u32, 0))) (ABl(symKfMain ()))) (AStrImm(0u32, 0u32, 31u32, 48)) in
+    let es = ePrintStr es "result: " in
+    let es = ei es (ALdrImm(0u32, 0u32, 31u32, 48)) in
+    let es = case map.lookup mono.cmpTy mainTy printers of
+      { Some(tl) -> let (_, pl) = tl in ei es (ABl(pl))
+      | None -> es } in
+    let es = ePrintStr es "\n" in
+    let es = if isPtr (enumTy enums mainTy) then ei (ei es (ALdrImm(0u32, 0u32, 31u32, 48))) (ABl(symDrop ())) else es in
+    let es = if esPar es then ei es (ABl(symPoolShutdown ())) else es in
+    let es = ei (ei (eAddr es 0u32 sEnv) (ABl(symGetenv ()))) (ACbz(true, false, 0u32, lNoStats)) in
+    let es = ei (ei (eAddr es 13u32 (symStats ())) (ALdpStp(true, 0u32, 9u32, 10u32, 13u32, 0))) (ALdpStp(true, 0u32, 11u32, 12u32, 13u32, 16)) in
+    let es = ei (ei es (ALdpStp(false, 0u32, 9u32, 10u32, 31u32, 0))) (ALdpStp(false, 0u32, 11u32, 12u32, 31u32, 16)) in
+    let es = ei (ei (ei (ei es (AAddSubReg(true, false, false, 14u32, 9u32, 10u32, 0u32, 0u32))) (AAddSubReg(true, false, false, 14u32, 14u32, 11u32, 0u32, 0u32))) (AAddSubReg(true, true, false, 14u32, 14u32, 12u32, 0u32, 0u32))) (AStrImm(0u32, 14u32, 31u32, 32)) in
+    let es = ei (eAddr (ei es (AMovImm(true, 0u32, 2))) 1u32 sFmt) (ABl(symDprintf ())) in
+    let es = el es lNoStats in
+    let es = if esPar es then ei es (ALdrImm(0u32, 28u32, 31u32, 56)) else es in
+    ei (eEpilogue (ei es (AMovImm(true, 0u32, 0)))) ARet
+
+-- Data & BSS section emission -----------------------------------------------------------------
+
+private def emitFunsLoop : EmitSt -> SymMap -> Array (Option LFun) -> i64 -> i64 ->{Diverge, Panic} EmitSt =
+  \es sm funs i n.
+    if i >= n then es
+    else case arrayGet funs i of
+      { None -> emitFunsLoop es sm funs (i +% 1) n
+      | Some(fn) -> emitFunsLoop (emitFun es sm (funSym sm i) fn) sm funs (i +% 1) n }
+
+private def emitNullaries : EmitSt -> SymMap -> Array (i64, (i64, u64)) -> i64 -> i64 ->{Diverge, Panic} EmitSt =
+  \es sm layouts i n.
+    if i >= n then es
+    else
+      let (tag, wb) = arrayGet layouts i in
+      let (w, _) = wb in
+      if tag >= 0 && w == 0 then
+        let hdr = 0x80000000u64 lor 1024u64 lor layoutTemplate sm i in
+        emitNullaries (el (emitIt es (IQuad(hdr))) (nullarySym sm i)) sm layouts (i +% 1) n
+      else emitNullaries es sm layouts (i +% 1) n
+
+private def emitConsts : EmitSt -> SymMap -> Array (i64, List Atom) -> i64 -> i64 ->{Diverge, Panic} EmitSt =
+  \es sm consts i n.
+    if i >= n then es
+    else
+      let (lid, ws) = arrayGet consts i in
+      let hdr = 0x80000000u64 lor 1024u64 lor layoutTemplate sm lid in
+      let es1 = el (emitIt es (IQuad(hdr))) (constSym sm i) in
+      let es2 = foldl (\e a. case a of
+        { AStatic(j) -> emitIt e (IQuadSym(constSym sm j, 0))
+        | AInt(v) -> emitIt e (IQuad(v as u64))
+        | _ -> emitIt e (IQuad(0u64)) }) es1 ws in
+      emitConsts es2 sm consts (i +% 1) n
+
+private def emitCellWords : EmitSt -> Array u64 -> i64 -> i64 ->{Diverge, Panic} EmitSt =
+  \es cells i n.
+    if i >= n then es else emitCellWords (emitIt es (IQuad(arrayGet cells i))) cells (i +% 1) n
+
+private def emitPrintersList : EmitSt -> SymTab -> List Decl -> map.Map u32 Unit -> map.Map u32 i64 -> Array (i64, (i64, u64)) -> map.Map Ty (Ty, i64) -> List (Ty, (Ty, i64)) ->{Diverge, Panic} EmitSt =
+  \es tab decls enums cTags layouts printers ps. case ps of
+    { Nil -> es
+    | Cons(kv, r) ->
+        let (_, tl) = kv in let (t, lbl) = tl in
+        let es1 = emitPrinter es tab decls enums cTags layouts printers lbl t in
+        emitPrintersList es1 tab decls enums cTags layouts printers (unbox r) }
+
+-- Top-level codegen entry: returns (numSyms, Array AsmItem) ready for macho.assembleMachO.
+def emitProgram : SymTab -> List Decl -> Ty -> LProg ->{Diverge, Panic} (i64, Array AsmItem) =
+  \tab userDecls rawMainTy lp. case lp of
+    { LProg(funs, statics, mainF, layouts, consts, cells, _, usesPar) ->
+        let decls = append (builtinData ()) userDecls in
+        let enums = enumsOf userDecls in
+        let cTags = conTagMap decls in
+        let funBase = symDynBase () in
+        let nFuns = arrayLength funs in
+        let maxSt = foldl (\m s. let (i, _) = s in if i +% 1 > m then i +% 1 else m) 0 statics in
+        let staticBase = funBase +% nFuns in
+        let nLayouts = arrayLength layouts in
+        let nullaryBase = staticBase +% maxSt in
+        let nConsts = arrayLength consts in
+        let constBase = nullaryBase +% nLayouts in
+        let sm = SymMap(funBase, staticBase, nullaryBase, constBase, layouts) in
+        let (printers, firstFree) = collectPrinterTys decls (Cons(rawMainTy, box Nil)) map.Tip (constBase +% nConsts) in
+        let es0 = initEmitSt firstFree usesPar in
+        let es = emitIt es0 (ISec(SecText)) in
+        let es = emitFunsLoop es sm funs 0 nFuns in
+        let es = emitFun es sm (symKfMain ()) mainF in
+        let es = emitEntry es enums printers rawMainTy in
+        let es = emitPrintersList es tab decls enums cTags layouts printers (map.toList printers) in
+        let es = emitRuntime es in
+        -- Data section
+        let es = emitIt (emitIt es (ISec(SecData))) (IAlign(3)) in
+        let es = foldl (\e s.
+          let (defIdx, fids) = s in
+          let e1 = el (emitIt e (IQuad(0x80000000u64))) (staticSym sm defIdx) in
+          foldl (\e2 fid. emitIt e2 (IQuadSym(funSym sm fid, 0))) e1 fids) es statics in
+        let es = emitNullaries es sm layouts 0 nLayouts in
+        let es = emitConsts es sm consts 0 nConsts in
+        -- Runtime globals
+        let es = emitIt (emitIt (el es (symHeapPtr ())) (IQuadSym(symHeap (), 0))) (IQuadSym(symHeap (), nativeHeapSize ())) in
+        let es = emitIt (el es (symArenaBase ())) (IQuad((-1) as u64)) in
+        let es = emitIt (el es (symArenaTop ())) (IQuad(0u64)) in
+        let es = emitIt (el es (symFl ())) (IQuadSym(symFreelists (), 0)) in
+        let es = emitCellWords (el es (symCells ())) cells 0 (arrayLength cells) in
+        let es = if usesPar then
+            let es1 = emitIt (el es (symGlobalHeapPtr ())) (IQuadSym(symHeap (), 0)) in
+            let es2 = emitIt (el es1 (symGlobalHeapEnd ())) (IQuadSym(symHeap (), nativeHeapSize ())) in
+            let es3 = el (emitIt es2 (IAlign(4))) (symMainCtx ()) in
+            let es4 = emitIt (emitIt (emitIt (emitIt es3 (IQuad(0u64))) (IQuad(0u64))) (IQuad((-1) as u64))) (IQuad(0u64)) in
+            emitIt (emitIt (emitIt es4 (IQuadSym(symMainCtx (), 80))) (IQuad(0u64))) (IZero(560))
+          else es in
+        -- Interned C strings (take sl out linearly so es isn't dupped!)
+        let (strList, es) = case es of { EmitSt(its, ns, sm0, sl0, p0, st0) -> (reverse sl0, EmitSt(its, ns, sm0, Nil, p0, st0)) } in
+        let es = foldl (\e sb. let (sid, bs) = sb in emitIt (el e sid) (IBytes(bs))) es strList in
+        -- BSS section
+        let es = emitIt es (ISec(SecBss)) in
+        let es = emitIt es (IZerofill(symFreelists (), 8 *% (maxSmall () +% 1), 3)) in
+        let es = emitIt es (IZerofill(symNofree (), 8 *% (maxSmall () +% 1), 3)) in
+        let es = emitIt es (IZerofill(symStats (), 32, 3)) in
+        let es = emitIt es (IZerofill(symHandlers (), 8, 3)) in
+        let es = if usesPar then
+            let es1 = emitIt es (IZerofill(symPoolMu (), 64, 3)) in
+            let es2 = emitIt es1 (IZerofill(symPoolCv (), 64, 3)) in
+            let es3 = emitIt es2 (IZerofill(symPoolDoneCv (), 64, 3)) in
+            let es4 = emitIt es3 (IZerofill(symPoolHead (), 8, 3)) in
+            let es5 = emitIt es4 (IZerofill(symPoolStop (), 8, 3)) in
+            let es6 = emitIt es5 (IZerofill(symPoolNworkers (), 8, 3)) in
+            let es7 = emitIt es6 (IZerofill(symPoolTids (), 8 *% (maxWorkers () +% 1), 3)) in
+            emitIt es7 (IZerofill(symWorkerCtxs (), ctxSize () *% (maxWorkers () +% 1), 4))
+          else es in
+        let es = emitIt es (IZerofill(symHeap (), nativeHeapSize (), 4)) in
+        case es of { EmitSt(items, numSyms, _, _, _, _) -> (numSyms, items) } }

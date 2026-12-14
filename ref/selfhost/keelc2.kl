@@ -1,0 +1,63 @@
+-- keelc2: Self-hosted native ARM64 Mach-O compiler for Keel (Phase 5).
+--
+-- Reads from stdin:
+--   line 1: input .kl file path (imports resolve relative to it)
+--   line 2: output .o file path (optional; defaults to <input>.o)
+--
+-- Pipeline:
+--   load (lex + parse + resolve) -> checker -> mono -> lower (ANF + RC) -> codegen -> macho -> .o
+--
+-- Link the emitted object file with: cc -Wl,-x -Wl,-dead_strip out.o -o out
+
+import std.string
+import std.file
+import load
+import checker
+import mono
+import lower
+import runtime
+import codegen
+import macho
+
+private def secondLine : List u8 -> List u8 =
+  \s. case s of
+    { Nil -> Nil
+    | Cons(c, r) -> if c == '\n' then firstLine (unbox r) else secondLine (unbox r) }
+
+private def writeObjFile : List u8 -> Array u8 ->{Diverge, Panic, Files} Bool =
+  \path bs.
+    let h = file.create path in
+    if h < 0 then false
+    else
+      let n = file.put h bs in
+      file.close h;
+      n == arrayLength bs
+
+def compileFile : List u8 -> List u8 ->{Diverge, Panic, IO, Files} i64 =
+  \inPath outPath. case load.programOf inPath of
+    { Err(e) -> println e; -1
+    | Ok(p) ->
+        let (tab, rest0) = p in
+        let (lib, rest) = rest0 in
+        let (decls, entry) = rest in
+        case entry of
+          { None -> println "error: no main"; -1
+          | Some(prog) -> case checker.program tab lib decls prog of
+              { Rejected(m) -> println m; -1
+              | Core(ds1, m1, ty, _) ->
+                  let (ds2, mt) = mono.monomorphize ds1 m1 ty in
+                  let (m2, ty2) = mt in
+                  let lp = lower.lower ds2 m2 ty2 in
+                  let (numSyms, items) = codegen.emitProgram tab ds2 ty2 lp in
+                  let obj = macho.assembleMachO numSyms (runtimeSymNames ()) (symMain ()) items in
+                  if writeObjFile outPath obj then
+                    (print "wrote "; print (string.fromInt (arrayLength obj)); print " bytes to "; println outPath; 0)
+                  else
+                    (print "error: could not write "; println outPath; -1) } } }
+
+main =
+  let inp = readAll () in
+  let inPath = firstLine inp in
+  let out0 = secondLine inp in
+  let outPath = case out0 of { Nil -> append inPath ".o" | _ -> out0 } in
+  compileFile inPath outPath

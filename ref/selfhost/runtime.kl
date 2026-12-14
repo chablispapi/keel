@@ -1,0 +1,1811 @@
+-- Hosted Apple ARM64 runtime & low-level AInst emitter for keelc2 (Phase 5).
+-- Mirrors Keel.Runtime, Keel.ParRuntime, and Keel.AArch64's runtime directly as typed AInsts.
+-- Uniform 8-byte word layouts: layoutId 0..1019 = plain block (header bits 32..39 = words,
+-- bits 40..55 = ptrMap), layoutId 1020..1023 = arrays (1020 + elemKind).
+
+import std.string
+import std.map
+import name
+import encode
+
+private def arrayLayout : Unit -> i64 = \u. 1020
+
+-- Fixed well-known symbol IDs (0..127) --------------------------------------------------------
+
+def symMain : Unit -> i64 = \u. 0
+def symKfMain : Unit -> i64 = \u. 1
+
+-- External C / POSIX / libm symbols (2..55)
+def symPrintf : Unit -> i64 = \u. 2
+def symDprintf : Unit -> i64 = \u. 3
+def symGetenv : Unit -> i64 = \u. 4
+def symAtoi : Unit -> i64 = \u. 5
+def symWrite : Unit -> i64 = \u. 6
+def symExit : Unit -> i64 = \u. 7
+def symPutchar : Unit -> i64 = \u. 8
+def symGetchar : Unit -> i64 = \u. 9
+def symFopen : Unit -> i64 = \u. 10
+def symGetcUnlocked : Unit -> i64 = \u. 11
+def symFputc : Unit -> i64 = \u. 12
+def symFclose : Unit -> i64 = \u. 13
+def symFseek : Unit -> i64 = \u. 14
+def symFtell : Unit -> i64 = \u. 15
+def symFread : Unit -> i64 = \u. 16
+def symFwrite : Unit -> i64 = \u. 17
+def symMalloc : Unit -> i64 = \u. 18
+def symCalloc : Unit -> i64 = \u. 19
+def symFree : Unit -> i64 = \u. 20
+def symExp : Unit -> i64 = \u. 21
+def symLog : Unit -> i64 = \u. 22
+def symPow : Unit -> i64 = \u. 23
+def symSin : Unit -> i64 = \u. 24
+def symCos : Unit -> i64 = \u. 25
+def symFloor : Unit -> i64 = \u. 26
+def symPthreadCreate : Unit -> i64 = \u. 27
+def symPthreadJoin : Unit -> i64 = \u. 28
+def symPthreadAttrInit : Unit -> i64 = \u. 29
+def symPthreadAttrSetStack : Unit -> i64 = \u. 30
+def symPthreadAttrDestroy : Unit -> i64 = \u. 31
+def symPthreadMutexInit : Unit -> i64 = \u. 32
+def symPthreadMutexDestroy : Unit -> i64 = \u. 33
+def symPthreadMutexLock : Unit -> i64 = \u. 34
+def symPthreadMutexUnlock : Unit -> i64 = \u. 35
+def symPthreadCondInit : Unit -> i64 = \u. 36
+def symPthreadCondDestroy : Unit -> i64 = \u. 37
+def symPthreadCondWait : Unit -> i64 = \u. 38
+def symPthreadCondSignal : Unit -> i64 = \u. 39
+def symPthreadCondBroadcast : Unit -> i64 = \u. 40
+def symSignal : Unit -> i64 = \u. 41
+def symSocket : Unit -> i64 = \u. 42
+def symSetsockopt : Unit -> i64 = \u. 43
+def symBind : Unit -> i64 = \u. 44
+def symListen : Unit -> i64 = \u. 45
+def symFcntl : Unit -> i64 = \u. 46
+def symConnect : Unit -> i64 = \u. 47
+def symClose : Unit -> i64 = \u. 48
+def symGetsockname : Unit -> i64 = \u. 49
+def symAccept : Unit -> i64 = \u. 50
+def symSend : Unit -> i64 = \u. 51
+def symRecv : Unit -> i64 = \u. 52
+def symErrorPtr : Unit -> i64 = \u. 53
+def symPoll : Unit -> i64 = \u. 54
+def symClockGettime : Unit -> i64 = \u. 55
+
+-- Runtime function symbols (60..101)
+def symAlloc : Unit -> i64 = \u. 60
+def symArenaOpen : Unit -> i64 = \u. 61
+def symArenaClose : Unit -> i64 = \u. 62
+def symDrop : Unit -> i64 = \u. 63
+def symDropFields : Unit -> i64 = \u. 64
+def symFreeBlock : Unit -> i64 = \u. 65
+def symDropReuse : Unit -> i64 = \u. 66
+def symArrayAlloc : Unit -> i64 = \u. 67
+def symArrayNew : Unit -> i64 = \u. 68
+def symArrayClone : Unit -> i64 = \u. 69
+def symArraySet : Unit -> i64 = \u. 70
+def symArrayPush : Unit -> i64 = \u. 71
+def symArrayPop : Unit -> i64 = \u. 72
+def symBytesCompare : Unit -> i64 = \u. 73
+def symPerform : Unit -> i64 = \u. 74
+def symPanicUnhandled : Unit -> i64 = \u. 75
+def symPanicDiv : Unit -> i64 = \u. 76
+def symPanicBounds : Unit -> i64 = \u. 77
+def symPanicOverflow : Unit -> i64 = \u. 78
+def symPanicOom : Unit -> i64 = \u. 79
+def symPanicRc : Unit -> i64 = \u. 80
+def symDupMt : Unit -> i64 = \u. 81
+def symMarkMt : Unit -> i64 = \u. 82
+def symRefillSlab : Unit -> i64 = \u. 83
+def symWorkerEntry : Unit -> i64 = \u. 84
+def symSpawnEntry : Unit -> i64 = \u. 85
+def symMergeStats : Unit -> i64 = \u. 86
+def symPoolInit : Unit -> i64 = \u. 87
+def symPoolShutdown : Unit -> i64 = \u. 88
+def symWorkerLoop : Unit -> i64 = \u. 89
+def symRunTask : Unit -> i64 = \u. 90
+def symJoinTask : Unit -> i64 = \u. 91
+def symPar : Unit -> i64 = \u. 92
+def symParMap : Unit -> i64 = \u. 93
+def symParMapSlice : Unit -> i64 = \u. 94
+def symSpawn : Unit -> i64 = \u. 95
+def symSpawnBody : Unit -> i64 = \u. 96
+def symJoin : Unit -> i64 = \u. 97
+def symChanNew : Unit -> i64 = \u. 98
+def symChanSend : Unit -> i64 = \u. 99
+def symChanClose : Unit -> i64 = \u. 100
+def symChanRecv : Unit -> i64 = \u. 101
+
+-- Runtime data/bss symbols (102..123)
+def symHeapPtr : Unit -> i64 = \u. 102
+def symHeapEnd : Unit -> i64 = \u. 103
+def symArenaBase : Unit -> i64 = \u. 104
+def symArenaTop : Unit -> i64 = \u. 105
+def symFl : Unit -> i64 = \u. 106
+def symCells : Unit -> i64 = \u. 107
+def symFreelists : Unit -> i64 = \u. 108
+def symNofree : Unit -> i64 = \u. 109
+def symStats : Unit -> i64 = \u. 110
+def symHandlers : Unit -> i64 = \u. 111
+def symHeap : Unit -> i64 = \u. 112
+def symGlobalHeapPtr : Unit -> i64 = \u. 113
+def symGlobalHeapEnd : Unit -> i64 = \u. 114
+def symMainCtx : Unit -> i64 = \u. 115
+def symPoolMu : Unit -> i64 = \u. 116
+def symPoolCv : Unit -> i64 = \u. 117
+def symPoolDoneCv : Unit -> i64 = \u. 118
+def symPoolHead : Unit -> i64 = \u. 119
+def symPoolStop : Unit -> i64 = \u. 120
+def symPoolNworkers : Unit -> i64 = \u. 121
+def symPoolTids : Unit -> i64 = \u. 122
+def symWorkerCtxs : Unit -> i64 = \u. 123
+
+def symDynBase : Unit -> i64 = \u. 128
+
+def maxSmall : Unit -> i64 = \u. 64
+def maxWorkers : Unit -> i64 = \u. 15
+def ctxSize : Unit -> i64 = \u. 608
+def nativeHeapSize : Unit -> i64 = \u. 16106127360 -- 15 GiB
+
+-- Symbol name table for Mach-O (only _main and external libc/pthread/libm names needed).
+def runtimeSymNames : Unit ->{Diverge, Panic} Array (Array u8) =
+  \u.
+    let raw = nSplit "_main _kf_main _printf _dprintf _getenv _atoi _write _exit _putchar_unlocked _getchar_unlocked _fopen _getc_unlocked _fputc _fclose _fseek _ftell _fread _fwrite _malloc _calloc _free _exp _log _pow _sin _cos _floor _pthread_create _pthread_join _pthread_attr_init _pthread_attr_setstacksize _pthread_attr_destroy _pthread_mutex_init _pthread_mutex_destroy _pthread_mutex_lock _pthread_mutex_unlock _pthread_cond_init _pthread_cond_destroy _pthread_cond_wait _pthread_cond_signal _pthread_cond_broadcast _signal _socket _setsockopt _bind _listen _fcntl _connect _close _getsockname _accept _send _recv ___error _poll _clock_gettime" in
+    foldl (\arr s. arrayPush arr s) arrayEmpty raw
+
+-- Emitter state & helpers ---------------------------------------------------------------------
+
+-- EmitSt(items, nextSym, strMap, strList, usesPar, stubs)
+data EmitSt = EmitSt(
+  Array AsmItem,
+  i64,
+  map.Map (Array u8) i64,
+  List (i64, Array u8),
+  Bool,
+  List (i64, i64))
+
+def initEmitSt : i64 -> Bool -> EmitSt =
+  \firstSym par. EmitSt(arrayEmpty, firstSym, map.Tip, Nil, par, Nil)
+
+def esPar : EmitSt -> Bool = \es. case es of { EmitSt(_, _, _, _, p, _) -> p }
+
+def emitIt : EmitSt -> AsmItem -> EmitSt =
+  \es it. case es of { EmitSt(arr, ns, sm, sl, p, st) -> EmitSt(arrayPush arr it, ns, sm, sl, p, st) }
+
+def ei : EmitSt -> AInst -> EmitSt = \es i. emitIt es (IInst(i))
+def el : EmitSt -> i64 -> EmitSt = \es s. emitIt es (ILabel(s))
+def eFn : EmitSt -> i64 -> EmitSt = \es s. el (emitIt es (IAlign(2))) s
+
+def newLbl : EmitSt -> (i64, EmitSt) =
+  \es. case es of { EmitSt(arr, ns, sm, sl, p, st) -> (ns, EmitSt(arr, ns +% 1, sm, sl, p, st)) }
+
+def internCStr : EmitSt -> Array u8 -> (i64, EmitSt) =
+  \es s. case es of
+    { EmitSt(arr, ns, sm, sl, p, st) -> case map.lookup nCmp s sm of
+        { Some(id) -> (id, EmitSt(arr, ns, sm, sl, p, st))
+        | None ->
+            let withNul = arrayPush s 0u8 in
+            (ns, EmitSt(arr, ns +% 1, map.insert nCmp s ns sm, Cons((ns, withNul), box sl), p, st)) } }
+
+def internLit : EmitSt -> List u8 ->{Diverge} (i64, EmitSt) =
+  \es s. internCStr es (nb s)
+
+def eAddr : EmitSt -> u32 -> i64 -> EmitSt =
+  \es r sym. ei (ei es (AAdrp(r, sym))) (AAddPageOff(r, r, sym))
+
+def eLoadSym : EmitSt -> u32 -> i64 -> EmitSt =
+  \es r sym. ei (eAddr es r sym) (ALdrImm(0u32, r, r, 0))
+
+def eMovImm : EmitSt -> u32 -> i64 -> EmitSt =
+  \es r n.
+    let u = n as u64 in
+    let c0 = (u land 0xffffu64) as u32 in
+    let c1 = ((u lsr 16u64) land 0xffffu64) as u32 in
+    let c2 = ((u lsr 32u64) land 0xffffu64) as u32 in
+    let c3 = ((u lsr 48u64) land 0xffffu64) as u32 in
+    let nPos = (if c0 != 0u32 then 1 else 0) +% (if c1 != 0u32 then 1 else 0) +% (if c2 != 0u32 then 1 else 0) +% (if c3 != 0u32 then 1 else 0) in
+    let nNeg = (if c0 != 0xffffu32 then 1 else 0) +% (if c1 != 0xffffu32 then 1 else 0) +% (if c2 != 0xffffu32 then 1 else 0) +% (if c3 != 0xffffu32 then 1 else 0) in
+    if nPos == 0 then ei es (AMovImm(true, r, 0))
+    else if nNeg < nPos then
+      if nNeg == 0 then ei es (AMovN(r, 0u32, 0u32))
+      else emitNegChunks es r c0 c1 c2 c3 false
+    else emitPosChunks es r c0 c1 c2 c3 false
+
+private def emitPosChunks : EmitSt -> u32 -> u32 -> u32 -> u32 -> u32 -> Bool -> EmitSt =
+  \es r c0 c1 c2 c3 started.
+    let (es1, st1) = if c0 != 0u32 then (ei es (AMovZ(r, c0, 0u32)), true) else (es, started) in
+    let (es2, st2) = if c1 != 0u32 then (ei es1 (if st1 then AMovK(r, c1, 1u32) else AMovZ(r, c1, 1u32)), true) else (es1, st1) in
+    let (es3, st3) = if c2 != 0u32 then (ei es2 (if st2 then AMovK(r, c2, 2u32) else AMovZ(r, c2, 2u32)), true) else (es2, st2) in
+    if c3 != 0u32 then ei es3 (if st3 then AMovK(r, c3, 3u32) else AMovZ(r, c3, 3u32)) else es3
+
+private def emitNegChunks : EmitSt -> u32 -> u32 -> u32 -> u32 -> u32 -> Bool -> EmitSt =
+  \es r c0 c1 c2 c3 started.
+    let (es1, st1) = if c0 != 0xffffu32 then (ei es (AMovN(r, 0xffffu32 -% c0, 0u32)), true) else (es, started) in
+    let (es2, st2) = if c1 != 0xffffu32 then (ei es1 (if st1 then AMovK(r, c1, 1u32) else AMovN(r, 0xffffu32 -% c1, 1u32)), true) else (es1, st1) in
+    let (es3, st3) = if c2 != 0xffffu32 then (ei es2 (if st2 then AMovK(r, c2, 2u32) else AMovN(r, 0xffffu32 -% c2, 2u32)), true) else (es2, st2) in
+    if c3 != 0xffffu32 then ei es3 (if st3 then AMovK(r, c3, 3u32) else AMovN(r, 0xffffu32 -% c3, 3u32)) else es3
+
+-- Panic branch stubs (±1 MiB conditional branch reach -> local b _keel_panic_* at function end)
+private def lookupStub : i64 -> List (i64, i64) -> Option i64 =
+  \t ss. case ss of { Nil -> None | Cons(p, r) -> let (k, v) = p in if k == t then Some(v) else lookupStub t (unbox r) }
+
+def stubTarget : EmitSt -> i64 -> (i64, EmitSt) =
+  \es target.
+    if target >= symPanicUnhandled () && target <= symPanicRc () then
+      case es of
+        { EmitSt(arr, ns, sm, sl, p, stubs) -> case lookupStub target stubs of
+            { Some(l) -> (l, EmitSt(arr, ns, sm, sl, p, stubs))
+            | None -> (ns, EmitSt(arr, ns +% 1, sm, sl, p, Cons((target, ns), box stubs))) } }
+    else (target, es)
+
+def eJumpCond : EmitSt -> u32 -> i64 -> EmitSt =
+  \es cc target. let (l, es1) = stubTarget es target in ei es1 (ABCond(cc, l))
+
+def eJumpCbz : EmitSt -> Bool -> u32 -> i64 -> EmitSt =
+  \es isNz r target. let (l, es1) = stubTarget es target in ei es1 (ACbz(true, isNz, r, l))
+
+def flushStubs : EmitSt -> EmitSt =
+  \es. case es of
+    { EmitSt(arr, ns, sm, sl, p, stubs) ->
+        let es0 = EmitSt(arr, ns, sm, sl, p, Nil) in
+        foldl (\e st. let (target, l) = st in ei (el e l) (AB(target))) es0 stubs }
+
+-- Frame helpers for runtime routines (n 8-byte slots at [sp, #16 + 8*i])
+private def rtFrameSz : i64 -> i64 = \n. ((16 +% (8 *% n) +% 15) lsr 4) lsl 4
+private def rtSlot : i64 -> i64 = \i. 16 +% (8 *% i)
+
+private def eRtFrame : EmitSt -> i64 -> EmitSt =
+  \es n.
+    let fs = rtFrameSz n in
+    if fs <= 512 then ei (ei es (ALdpStp(false, 1u32, 29u32, 30u32, 31u32, 0 -% fs))) (AMovSp(29u32, 31u32))
+    else ei (ei (ei es (AAddSubImm(true, true, false, 31u32, 31u32, fs))) (ALdpStp(false, 0u32, 29u32, 30u32, 31u32, 0))) (AMovSp(29u32, 31u32))
+
+private def eRtUnframe : EmitSt -> i64 -> EmitSt =
+  \es n.
+    let fs = rtFrameSz n in
+    if fs <= 512 then ei es (ALdpStp(true, 2u32, 29u32, 30u32, 31u32, fs))
+    else ei (ei es (ALdpStp(true, 0u32, 29u32, 30u32, 31u32, 0))) (AAddSubImm(true, false, false, 31u32, 31u32, fs))
+
+-- Runtime field access (per-thread x28 ctx when usesPar, globals otherwise)
+-- Ctx offsets: 0=heap_ptr, 8=heap_end, 16=arena_base, 24=arena_top, 32=fl, 40=handlers, 48=stats, 80=freelists
+private def eRtAddr : EmitSt -> i64 -> i64 -> u32 -> EmitSt =
+  \es sym ctxOff d.
+    if esPar es then
+      if ctxOff == 0 then ei es (AMov(true, d, 28u32))
+      else ei es (AAddSubImm(true, false, false, d, 28u32, ctxOff))
+    else eAddr es d sym
+
+private def eRtLoad : EmitSt -> i64 -> i64 -> u32 -> EmitSt =
+  \es sym ctxOff d.
+    if esPar es then ei es (ALdrImm(0u32, d, 28u32, ctxOff))
+    else eLoadSym es d sym
+
+private def eRtStore : EmitSt -> i64 -> i64 -> u32 -> u32 -> EmitSt =
+  \es sym ctxOff v tmp.
+    if esPar es then ei es (AStrImm(0u32, v, 28u32, ctxOff))
+    else ei (eAddr es tmp sym) (AStrImm(0u32, v, tmp, 0))
+
+private def eStat : EmitSt -> i64 -> u32 -> u32 -> EmitSt =
+  \es off t1 t2.
+    if esPar es then
+      ei (ei (ei es (ALdrImm(0u32, t2, 28u32, 48 +% off))) (AAddSubImm(true, false, false, t2, t2, 1))) (AStrImm(0u32, t2, 28u32, 48 +% off))
+    else
+      ei (ei (ei (eAddr es t1 (symStats ())) (ALdrImm(0u32, t2, t1, off))) (AAddSubImm(true, false, false, t2, t2, 1))) (AStrImm(0u32, t2, t1, off))
+
+private def eInOpenArena : EmitSt -> u32 -> u32 -> i64 -> EmitSt =
+  \es b t lbl.
+    if esPar es then
+      ei (eRtLoad es (symArenaTop ()) 24 t) (ACbz(true, true, t, lbl))
+    else
+      ei (ei (eRtLoad es (symArenaBase ()) 16 t) (ACmpReg(true, b, t, 0u32, 0u32))) (ABCond(cHS (), lbl))
+
+-- Atomic helpers (uses x17 as header address for 32-bit ops)
+private def eAtomicAdd32Imm : EmitSt -> u32 -> u32 -> i64 -> u32 -> u32 -> EmitSt =
+  \es d base delta t1 t2.
+    let (lRetry, es1) = newLbl es in
+    let es2 = el (ei es1 (AAddSubImm(true, true, false, 17u32, base, 8))) lRetry in
+    let es3 = ei es2 (ALdaxr(false, d, 17u32)) in
+    let es4 = if delta >= 0 then ei es3 (AAddSubImm(false, false, false, t1, d, delta))
+              else ei es3 (AAddSubImm(false, true, false, t1, d, 0 -% delta)) in
+    ei (ei es4 (AStlxr(false, t2, t1, 17u32))) (ACbz(false, true, t2, lRetry))
+
+private def eAtomicAdd32Reg : EmitSt -> u32 -> u32 -> u32 -> u32 -> u32 -> EmitSt =
+  \es d base deltaR t1 t2.
+    let (lRetry, es1) = newLbl es in
+    let es2 = el (ei es1 (AAddSubImm(true, true, false, 17u32, base, 8))) lRetry in
+    let es3 = ei (ei es2 (ALdaxr(false, d, 17u32))) (AAddSubReg(false, false, false, t1, d, deltaR, 0u32, 0u32)) in
+    ei (ei es3 (AStlxr(false, t2, t1, 17u32))) (ACbz(false, true, t2, lRetry))
+
+private def eAtomicOr32Imm : EmitSt -> u32 -> u64 -> u32 -> u32 -> EmitSt =
+  \es base imm t1 t2.
+    let (lRetry, es1) = newLbl es in
+    let es2 = el (ei es1 (AAddSubImm(true, true, false, 17u32, base, 8))) lRetry in
+    let es3 = ei (ei es2 (ALdaxr(false, t1, 17u32))) (ALogicImm(false, 1u32, t1, t1, imm)) in
+    ei (ei es3 (AStlxr(false, t2, t1, 17u32))) (ACbz(false, true, t2, lRetry))
+
+private def eAtomicAdd64 : EmitSt -> u32 -> u32 -> u32 -> u32 -> u32 -> EmitSt =
+  \es d base deltaR t1 t2.
+    let (lRetry, es1) = newLbl es in
+    let es2 = el es1 lRetry in
+    let es3 = ei (ei es2 (ALdaxr(true, d, base))) (AAddSubReg(true, false, false, t1, d, deltaR, 0u32, 0u32)) in
+    ei (ei es3 (AStlxr(true, t2, t1, base))) (ACbz(false, true, t2, lRetry))
+
+-- Inline incRef for runtime (b, t0, t1, t2)
+private def eIncRef : EmitSt -> u32 -> u32 -> u32 -> u32 -> EmitSt =
+  \es b t0 t1 t2.
+    let (lDone, es1) = newLbl es in
+    let es2 = ei (ei es1 (ALdrImm(2u32, t0, b, -8))) (ATbz(true, t0, 63u32, lDone)) in
+    if esPar es2 then
+      let (lMt, es3) = newLbl es2 in
+      let (lImm, es4) = newLbl es3 in
+      let es5 = ei es4 (ATbz(true, t0, 30u32, lMt)) in
+      let es6 = ei (ei (ei es5 (AAddSubImm(false, false, false, t0, t0, 1024))) (AStrImm(1u32, t0, b, -8))) (AB(lDone)) in
+      let es7 = el es6 lMt in
+      let es8 = ei (ei (eMovImm es7 t1 0x3ffffc00) (ALogicReg(true, 0u32, t1, t1, t0))) (ACbz(true, false, t1, lImm)) in
+      let es9 = ei (eAtomicAdd32Imm es8 t0 b 1024 t1 t2) (AB(lDone)) in
+      let es10 = eAtomicOr32Imm (el es9 lImm) b 0x80000000u64 t1 t2 in
+      el es10 lDone
+    else
+      let es3 = ei (ei es2 (AAddSubImm(false, false, false, t0, t0, 1024))) (AStrImm(1u32, t0, b, -8)) in
+      el es3 lDone
+
+-- Register aliases matching Keel.Asm: A0=0, A1=1, A2=2, T0=13, T1=14, T2=15, T3=16, T4=9, T5=10, T6=11, T7=12
+private def rT0 : Unit -> u32 = \u. 13u32
+private def rT1 : Unit -> u32 = \u. 14u32
+private def rT2 : Unit -> u32 = \u. 15u32
+private def rT3 : Unit -> u32 = \u. 16u32
+private def rT4 : Unit -> u32 = \u. 9u32
+private def rT5 : Unit -> u32 = \u. 10u32
+private def rT6 : Unit -> u32 = \u. 11u32
+private def rT7 : Unit -> u32 = \u. 12u32
+
+-- Allocator & Arenas --------------------------------------------------------------------------
+
+-- _keel_alloc: x0 = payload words, x1 = header template (without count) -> x0 = payload.
+-- Clobbers x13..x16 only!
+private def emitAlloc : EmitSt -> EmitSt =
+  \es0.
+    let (lBump, es1) = newLbl es0 in
+    let (lPop, es2) = newLbl es1 in
+    let (lHdr, es3) = newLbl es2 in
+    let (lLink0, es4) = newLbl es3 in
+    let (lRefill, es5) = newLbl es4 in
+    let es = eFn es5 (symAlloc ()) in
+    let es = eMovImm es (rT0 ()) (maxSmall ()) in
+    let es = ei (ei es (ACmpReg(true, 0u32, rT0 (), 0u32, 0u32))) (ABCond(cHI (), lBump)) in
+    let es = eRtLoad es (symFl ()) 32 (rT0 ()) in
+    let es = ei es (ALdStReg(true, rT1 (), rT0 (), 0u32, true)) in
+    let es = ei es (ACbz(true, false, rT1 (), lBump)) in
+    let es = ei es (ACbz(true, false, 0u32, lLink0)) in
+    let es = ei es (ALdrImm(0u32, rT2 (), rT1 (), 0)) in
+    let es = el es lPop in
+    let es = ei es (ALdStReg(false, rT2 (), rT0 (), 0u32, true)) in
+    let es = eStat es 8 (rT2 ()) (rT3 ()) in
+    let es = ei es (AB(lHdr)) in
+    -- bump
+    let es = el es lBump in
+    let es = eRtAddr es (symHeapPtr ()) 0 (rT0 ()) in
+    let es = ei es (ALdrImm(0u32, rT1 (), rT0 (), 0)) in
+    let es = ei es (AAddSubReg(true, false, false, rT2 (), rT1 (), 0u32, 0u32, 3u32)) in
+    let es = ei es (AAddSubImm(true, false, false, rT2 (), rT2 (), 8)) in
+    let es = ei es (ALdrImm(0u32, rT3 (), rT0 (), 8)) in
+    let es = ei es (ACmpReg(true, rT2 (), rT3 (), 0u32, 0u32)) in
+    let es = ei es (ABCond(cHI (), if esPar es then lRefill else symPanicOom ())) in
+    let es = ei es (AStrImm(0u32, rT2 (), rT0 (), 0)) in
+    let es = ei es (AAddSubImm(true, false, false, rT1 (), rT1 (), 8)) in
+    let es = eStat es 0 (rT2 ()) (rT3 ()) in
+    -- header
+    let es = el es lHdr in
+    let es = ei es (ALogicImm(true, 1u32, rT2 (), 1u32, 1024u64)) in
+    let es = ei es (AStrImm(0u32, rT2 (), rT1 (), -8)) in
+    let es = ei (ei es (AMov(true, 0u32, rT1 ()))) ARet in
+    -- link0
+    let es = el es lLink0 in
+    let es = ei es (ALdrImm(2u32, rT2 (), rT1 (), -4)) in
+    let es = ei es (ACbz(true, false, rT2 (), lPop)) in
+    let es = ei es (AAddSubReg(true, false, false, rT2 (), rT1 (), rT2 (), 0u32, 3u32)) in
+    let es = ei es (AB(lPop)) in
+    if esPar es then
+      let es = el es lRefill in
+      let es = eRtFrame es 2 in
+      let es = ei (ei es (AStrImm(0u32, 0u32, 31u32, rtSlot 0))) (AStrImm(0u32, 1u32, 31u32, rtSlot 1)) in
+      let es = ei (ei es (AAddSubReg(true, true, false, 0u32, rT2 (), rT1 (), 0u32, 0u32))) (ABl(symRefillSlab ())) in
+      let es = ei (ei es (ALdrImm(0u32, 0u32, 31u32, rtSlot 0))) (ALdrImm(0u32, 1u32, 31u32, rtSlot 1)) in
+      ei (eRtUnframe es 2) (AB(lBump))
+    else es
+
+private def emitArenaOpen : EmitSt -> EmitSt =
+  \es0.
+    let (lTop, es1) = newLbl es0 in
+    let (lKeep, es2) = newLbl es1 in
+    let (lRefill, es3) = newLbl es2 in
+    let es = el (eFn es3 (symArenaOpen ())) lTop in
+    let es = eRtAddr es (symHeapPtr ()) 0 (rT0 ()) in
+    let es = ei es (ALdrImm(0u32, rT1 (), rT0 (), 0)) in
+    let es = ei es (AAddSubImm(true, false, false, rT2 (), rT1 (), if esPar es then 32 else 24)) in
+    let es = ei es (ALdrImm(0u32, rT3 (), rT0 (), 8)) in
+    let es = ei es (ACmpReg(true, rT2 (), rT3 (), 0u32, 0u32)) in
+    let es = ei es (ABCond(cHI (), if esPar es then lRefill else symPanicOom ())) in
+    let es = ei es (AStrImm(0u32, rT2 (), rT0 (), 0)) in
+    let es = if esPar es then ei es (AStrImm(0u32, rT3 (), rT1 (), 24)) else es in
+    let es = ei (eRtLoad es (symArenaBase ()) 16 (rT2 ())) (AStrImm(0u32, rT2 (), rT1 (), 0)) in
+    let es = ei (eRtLoad es (symArenaTop ()) 24 (rT4 ())) (AStrImm(0u32, rT4 (), rT1 (), 8)) in
+    let es = eRtStore es (symArenaTop ()) 24 (rT1 ()) (rT3 ()) in
+    let es = ei (ei (eRtAddr es (symStats ()) 48 (rT4 ())) (ALdrImm(0u32, rT4 (), rT4 (), 0))) (AStrImm(0u32, rT4 (), rT1 (), 16)) in
+    let es = ei (ei es (ACmpReg(true, rT2 (), rT1 (), 0u32, 0u32))) (ABCond(cLO (), lKeep)) in
+    let es = eRtStore es (symArenaBase ()) 16 (rT1 ()) (rT0 ()) in
+    let es = el es lKeep in
+    let es = eRtStore (eAddr es (rT0 ()) (symNofree ())) (symFl ()) 32 (rT0 ()) (rT1 ()) in
+    let es = ei (ei es (AMovImm(true, 0u32, 0))) ARet in
+    if esPar es then
+      let es = eRtFrame (el es lRefill) 0 in
+      let es = ei (ei es (AMovImm(true, 0u32, 32))) (ABl(symRefillSlab ())) in
+      ei (eRtUnframe es 0) (AB(lTop))
+    else es
+
+private def emitArenaClose : EmitSt -> EmitSt =
+  \es0.
+    let (lOut, es1) = newLbl es0 in
+    let (lDone, es2) = newLbl es1 in
+    let es = eFn es2 (symArenaClose ()) in
+    let es = eRtLoad es (symArenaTop ()) 24 (rT1 ()) in
+    let es = eRtStore (ei es (ALdrImm(0u32, rT2 (), rT1 (), 8))) (symArenaTop ()) 24 (rT2 ()) (rT0 ()) in
+    let es = eRtStore (ei es (ALdrImm(0u32, rT2 (), rT1 (), 0))) (symArenaBase ()) 16 (rT2 ()) (rT3 ()) in
+    let es = eRtAddr es (symStats ()) 48 (rT3 ()) in
+    let es = ei (ei es (ALdrImm(0u32, rT0 (), rT3 (), 0))) (ALdrImm(0u32, rT4 (), rT1 (), 16)) in
+    let es = ei es (AAddSubReg(true, true, false, rT0 (), rT0 (), rT4 (), 0u32, 0u32)) in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT4 (), rT3 (), 24))) (AAddSubReg(true, false, false, rT4 (), rT4 (), rT0 (), 0u32, 0u32))) (AStrImm(0u32, rT4 (), rT3 (), 24)) in
+    let es = ei (ei es (ALdrImm(0u32, rT4 (), rT1 (), 8))) (ACbz(true, false, rT4 (), lOut)) in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT5 (), rT4 (), 16))) (AAddSubReg(true, false, false, rT5 (), rT5 (), rT0 (), 0u32, 0u32))) (AStrImm(0u32, rT5 (), rT4 (), 16)) in
+    let es = el es lOut in
+    let es = eRtStore es (symHeapPtr ()) 0 (rT1 ()) (rT3 ()) in
+    let es = if esPar es then eRtStore (ei es (ALdrImm(0u32, rT4 (), rT1 (), 24))) (symHeapEnd ()) 8 (rT4 ()) (rT3 ()) else es in
+    let es = ei (ei es (AAddSubImm(true, false, false, rT4 (), rT2 (), 1))) (ACbz(true, true, rT4 (), lDone)) in
+    let es = eRtStore (eRtAddr es (symFreelists ()) 80 (rT0 ())) (symFl ()) 32 (rT0 ()) (rT3 ()) in
+    ei (ei (el es lDone) (AMovImm(true, 0u32, 0))) ARet
+
+-- Reference counting: drop, drop_fields, drop_reuse, free_block -------------------------------
+
+private def eHeaderMap : EmitSt -> u32 -> u32 -> EmitSt =
+  \es d b.
+    -- Uniform layout: header bits 40..55 = 16-bit pointer map (high word bits 8..23).
+    let es1 = ei es (ALdrImm(1u32, d, b, -4)) in
+    let es2 = ei es1 (AShiftImm(true, 1u32, d, d, 8u32)) in
+    ei es2 (ALogicImm(true, 0u32, d, d, 0xffffu64))
+
+private def eLowBit : EmitSt -> u32 -> u32 -> EmitSt =
+  \es d s. ei (ei es (ARbit(d, s))) (AClz(d, d))
+
+private def eDecrement : EmitSt -> i64 -> EmitSt =
+  \es outLbl.
+    let (lZero, es1) = newLbl es in
+    let es2 = ei (ei es1 (ALdrImm(2u32, rT0 (), 0u32, -8))) (ATbz(true, rT0 (), 63u32, outLbl)) in
+    if esPar es2 then
+      let (lMt, es3) = newLbl es2 in
+      let es4 = ei es3 (ATbz(true, rT0 (), 30u32, lMt)) in
+      let es5 = ei (ei es4 (AShiftImm(true, 1u32, rT1 (), rT0 (), 10u32))) (ACbz(true, false, rT1 (), symPanicRc ())) in
+      let es6 = ei (ei es5 (AAddSubImm(false, true, false, rT0 (), rT0 (), 1024))) (AStrImm(1u32, rT0 (), 0u32, -8)) in
+      let es7 = ei (ei (ei es6 (AShiftImm(true, 1u32, rT1 (), rT0 (), 10u32))) (ACbz(true, true, rT1 (), outLbl))) (AB(lZero)) in
+      let es8 = el es7 lMt in
+      let es9 = ei (ei (eMovImm es8 (rT1 ()) 0x3ffffc00) (ALogicReg(true, 0u32, rT1 (), rT1 (), rT0 ()))) (ACbz(true, false, rT1 (), outLbl)) in
+      let es10 = eAtomicAdd32Imm es9 (rT0 ()) 0u32 (-1024) (rT1 ()) (rT2 ()) in
+      let es11 = ei (ei (eMovImm es10 (rT1 ()) 0x3ffffc00) (ALogicReg(true, 0u32, rT1 (), rT1 (), rT0 ()))) (AShiftImm(true, 1u32, rT1 (), rT1 (), 10u32)) in
+      let es12 = ei es11 (ACbz(true, false, rT1 (), symPanicRc ())) in
+      let es13 = ei (ei es12 (AAddSubImm(true, true, false, rT1 (), rT1 (), 1))) (ACbz(true, true, rT1 (), outLbl)) in
+      let es14 = ei (ei es13 (ALogicImm(true, 0u32, rT0 (), rT0 (), 0x3ffu64))) (AStrImm(1u32, rT0 (), 0u32, -8)) in
+      el es14 lZero
+    else
+      let es3 = ei (ei es2 (AShiftImm(true, 1u32, rT1 (), rT0 (), 10u32))) (ACbz(true, false, rT1 (), symPanicRc ())) in
+      let es4 = ei (ei es3 (AAddSubImm(false, true, false, rT0 (), rT0 (), 1024))) (AStrImm(1u32, rT0 (), 0u32, -8)) in
+      let es5 = ei (ei es4 (AShiftImm(true, 1u32, rT1 (), rT0 (), 10u32))) (ACbz(true, true, rT1 (), outLbl)) in
+      el es5 lZero
+
+private def emitDropBlock : EmitSt -> EmitSt =
+  \es0.
+    let (lFast, es1) = newLbl es0 in
+    let (lTop, es2) = newLbl es1 in
+    let (lZero, es3) = newLbl es2 in
+    let (lLoop, es4) = newLbl es3 in
+    let (lLast, es5) = newLbl es4 in
+    let (lFree, es6) = newLbl es5 in
+    let (lDone, es7) = newLbl es6 in
+    let (lArr, es8) = newLbl es7 in
+    let (lElems, es9) = newLbl es8 in
+    let es = eFn es9 (symDrop ()) in
+    let es = eDecrement es lFast in
+    let es = ei (eRtFrame es 2) (AB(lZero)) in
+    let es = ei (el es lFast) ARet in
+    let es = eDecrement (el es lTop) lDone in
+    let es = el es lZero in
+    let es = eInOpenArena es 0u32 (rT1 ()) lDone in
+    let es = eStat es 24 (rT1 ()) (rT2 ()) in
+    let es = ei es (AStrImm(0u32, 0u32, 31u32, rtSlot 0)) in
+    let es = ei es (ALogicImm(true, 0u32, rT2 (), rT0 (), 0x3ffu64)) in
+    let es = ei (ei (eMovImm es (rT1 ()) (arrayLayout ())) (ACmpReg(true, rT2 (), rT1 (), 0u32, 0u32))) (ABCond(cHS (), lArr)) in
+    let es = eHeaderMap es (rT0 ()) 0u32 in
+    -- child loop
+    let es = el es lLoop in
+    let es = ei es (ACbz(true, false, rT0 (), lFree)) in
+    let es = ei (ei es (AAddSubImm(true, true, false, rT1 (), rT0 (), 1))) (ALogicReg(true, 0u32, rT1 (), rT1 (), rT0 ())) in
+    let es = ei es (ACbz(true, false, rT1 (), lLast)) in
+    let es = eLowBit es (rT2 ()) (rT0 ()) in
+    let es = ei (ei es (AStrImm(0u32, rT1 (), 31u32, rtSlot 1))) (ALdrImm(0u32, rT4 (), 31u32, rtSlot 0)) in
+    let es = ei (ei es (ALdStReg(true, 0u32, rT4 (), rT2 (), true))) (ABl(symDrop ())) in
+    let es = ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 1))) (AB(lLoop)) in
+    -- last child: free parent, loop on child
+    let es = el es lLast in
+    let es = eLowBit es (rT2 ()) (rT0 ()) in
+    let es = ei es (ALdrImm(0u32, rT4 (), 31u32, rtSlot 0)) in
+    let es = ei (ei es (ALdStReg(true, rT5 (), rT4 (), rT2 (), true))) (AStrImm(0u32, rT5 (), 31u32, rtSlot 1)) in
+    let es = ei (ei es (AMov(true, 0u32, rT4 ()))) (ABl(symFreeBlock ())) in
+    let es = ei (ei es (ALdrImm(0u32, 0u32, 31u32, rtSlot 1))) (AB(lTop)) in
+    -- free
+    let es = el es lFree in
+    let es = ei (ei es (ALdrImm(0u32, 0u32, 31u32, rtSlot 0))) (ABl(symFreeBlock ())) in
+    let es = ei (eRtUnframe (el es lDone) 2) ARet in
+    -- array
+    let es = el es lArr in
+    let es = ei (ei (eMovImm es (rT1 ()) (arrayLayout () +% 2)) (ACmpReg(true, rT2 (), rT1 (), 0u32, 0u32))) (ABCond(cNE (), lFree)) in
+    let es = ei es (ALdrImm(0u32, rT0 (), 0u32, 0)) in
+    let es = el es lElems in
+    let es = ei es (ACbz(true, false, rT0 (), lFree)) in
+    let es = ei (ei es (AAddSubImm(true, true, false, rT0 (), rT0 (), 1))) (AStrImm(0u32, rT0 (), 31u32, rtSlot 1)) in
+    let es = ei es (ALdrImm(0u32, rT4 (), 31u32, rtSlot 0)) in
+    let es = ei (ei es (AAddSubReg(true, false, false, rT1 (), rT4 (), rT0 (), 0u32, 3u32))) (ALdrImm(0u32, 0u32, rT1 (), 16)) in
+    let es = ei (ei (ei es (ABl(symDrop ()))) (ALdrImm(0u32, rT0 (), 31u32, rtSlot 1))) (AB(lElems)) in
+    es
+
+private def emitDropFields : EmitSt -> EmitSt =
+  \es0.
+    let (lPartial, es1) = newLbl es0 in
+    let (lLoop, es2) = newLbl es1 in
+    let (lLast, es3) = newLbl es2 in
+    let (lDupMask, es4) = newLbl es3 in
+    let (lDupLoop, es5) = newLbl es4 in
+    let (lRet, es6) = newLbl es5 in
+    let es = eFn es6 (symDropFields ()) in
+    let es = eDecrement es lDupMask in
+    -- Unique (count reached 0)
+    let es = eInOpenArena es 0u32 (rT1 ()) lRet in
+    let es = eStat es 24 (rT1 ()) (rT2 ()) in
+    let es = eHeaderMap es (rT0 ()) 0u32 in
+    let es = ei (ei es (ALogicReg(true, 0u32, rT1 (), rT0 (), 1u32))) (ALogicReg(true, 2u32, rT0 (), rT0 (), rT1 ())) in
+    let es = ei (ei es (ACbz(true, true, rT0 (), lPartial))) (AB(symFreeBlock ())) in
+    -- Partial: drop remaining children, tail-call drop on last
+    let es = el es lPartial in
+    let es = ei (eRtFrame es 2) (AStrImm(0u32, 0u32, 31u32, rtSlot 0)) in
+    let es = el es lLoop in
+    let es = ei (ei es (AAddSubImm(true, true, false, rT1 (), rT0 (), 1))) (ALogicReg(true, 0u32, rT1 (), rT1 (), rT0 ())) in
+    let es = ei es (ACbz(true, false, rT1 (), lLast)) in
+    let es = eLowBit es (rT2 ()) (rT0 ()) in
+    let es = ei (ei es (AStrImm(0u32, rT1 (), 31u32, rtSlot 1))) (ALdrImm(0u32, rT4 (), 31u32, rtSlot 0)) in
+    let es = ei (ei es (ALdStReg(true, 0u32, rT4 (), rT2 (), true))) (ABl(symDrop ())) in
+    let es = ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 1))) (AB(lLoop)) in
+    let es = el es lLast in
+    let es = eLowBit es (rT2 ()) (rT0 ()) in
+    let es = ei es (ALdrImm(0u32, rT4 (), 31u32, rtSlot 0)) in
+    let es = ei (ei es (ALdStReg(true, rT5 (), rT4 (), rT2 (), true))) (AStrImm(0u32, rT5 (), 31u32, rtSlot 1)) in
+    let es = ei (ei es (AMov(true, 0u32, rT4 ()))) (ABl(symFreeBlock ())) in
+    let es = ei (eRtUnframe (ei es (ALdrImm(0u32, 0u32, 31u32, rtSlot 1))) 2) (AB(symDrop ())) in
+    -- Shared or immortal: dup fields in mask A1 framelessly
+    let es = ei (el es lDupMask) (ACbz(true, false, 1u32, lRet)) in
+    let es = el es lDupLoop in
+    let es = eLowBit es (rT2 ()) 1u32 in
+    let es = ei (ei es (AAddSubImm(true, true, false, rT1 (), 1u32, 1))) (ALogicReg(true, 0u32, 1u32, 1u32, rT1 ())) in
+    let es = ei es (ALdStReg(true, rT4 (), 0u32, rT2 (), true)) in
+    let es = eIncRef es (rT4 ()) (rT0 ()) (rT1 ()) (rT2 ()) in
+    let es = ei es (ACbz(true, true, 1u32, lDupLoop)) in
+    ei (el es lRet) ARet
+
+private def emitDropReuse : EmitSt -> EmitSt =
+  \es0.
+    let (lUnique, es1) = newLbl es0 in
+    let (lShared, es2) = newLbl es1 in
+    let (lNone, es3) = newLbl es2 in
+    let (lLoop, es4) = newLbl es3 in
+    let (lDropped, es5) = newLbl es4 in
+    let (lDup, es6) = newLbl es5 in
+    let (lZero, es7) = newLbl es6 in
+    let (lDone, es8) = newLbl es7 in
+    let es = eRtFrame (eFn es8 (symDropReuse ())) 2 in
+    let es = ei (ei es (ALdrImm(2u32, rT0 (), 0u32, -8))) (ATbz(true, rT0 (), 63u32, lNone)) in
+    let es = ei (ei es (AShiftImm(true, 1u32, rT1 (), rT0 (), 10u32))) (ACbz(true, false, rT1 (), symPanicRc ())) in
+    let es = ei (ei es (AAddSubImm(true, true, false, rT1 (), rT1 (), 1))) (ACbz(true, true, rT1 (), lShared)) in
+    -- unique
+    let es = el es lUnique in
+    let es = eStat es 24 (rT1 ()) (rT2 ()) in
+    let es = ei es (AStrImm(0u32, 0u32, 31u32, rtSlot 0)) in
+    let es = eHeaderMap es (rT0 ()) 0u32 in
+    let es = ei (ei es (ALogicReg(true, 0u32, rT1 (), rT0 (), 1u32))) (ALogicReg(true, 2u32, rT0 (), rT0 (), rT1 ())) in
+    let es = el es lLoop in
+    let es = ei es (ACbz(true, false, rT0 (), lDropped)) in
+    let es = ei (ei es (AAddSubImm(true, true, false, rT1 (), rT0 (), 1))) (ALogicReg(true, 0u32, rT1 (), rT1 (), rT0 ())) in
+    let es = eLowBit es (rT2 ()) (rT0 ()) in
+    let es = ei (ei es (AStrImm(0u32, rT1 (), 31u32, rtSlot 1))) (ALdrImm(0u32, rT4 (), 31u32, rtSlot 0)) in
+    let es = ei (ei es (ALdStReg(true, 0u32, rT4 (), rT2 (), true))) (ABl(symDrop ())) in
+    let es = ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 1))) (AB(lLoop)) in
+    let es = el es lDropped in
+    let es = ei es (ALdrImm(0u32, 0u32, 31u32, rtSlot 0)) in
+    let es = ei (ei (ei es (ALdrImm(1u32, rT0 (), 0u32, -8))) (ALogicImm(true, 0u32, rT0 (), rT0 (), 0x3ffu64))) (AStrImm(1u32, rT0 (), 0u32, -8)) in
+    let es = ei es (AB(lDone)) in
+    -- shared
+    let es = el es lShared in
+    let es = if esPar es then
+        let (lSt, esA) = newLbl es in
+        let esB = ei esA (ATbz(false, rT0 (), 30u32, lSt)) in
+        let esC = ei (ei (eMovImm esB (rT1 ()) 0x3ffffc00) (ALogicReg(true, 0u32, rT1 (), rT1 (), rT0 ()))) (ACbz(true, false, rT1 (), lNone)) in
+        let esD = eAtomicAdd32Imm esC (rT0 ()) 0u32 (-1024) (rT1 ()) (rT2 ()) in
+        let esE = ei (ei (eMovImm esD (rT1 ()) 0x3ffffc00) (ALogicReg(true, 0u32, rT1 (), rT1 (), rT0 ()))) (AShiftImm(true, 1u32, rT1 (), rT1 (), 10u32)) in
+        let esF = ei esE (ACbz(true, false, rT1 (), symPanicRc ())) in
+        let esG = ei (ei esF (AAddSubImm(true, true, false, rT1 (), rT1 (), 1))) (ACbz(true, true, rT1 (), lNone)) in
+        let esH = ei (ei (ei esG (ALogicImm(true, 0u32, rT0 (), rT0 (), 0x3ffu64))) (AStrImm(1u32, rT0 (), 0u32, -8))) (AB(lUnique)) in
+        el esH lSt
+      else es in
+    let es = ei (ei es (AAddSubImm(false, true, false, rT0 (), rT0 (), 1024))) (AStrImm(1u32, rT0 (), 0u32, -8)) in
+    -- none: dup transferred fields and return 0
+    let es = ei (el es lNone) (ACbz(true, false, 1u32, lZero)) in
+    let es = el es lDup in
+    let es = eLowBit es (rT2 ()) 1u32 in
+    let es = ei (ei es (AAddSubImm(true, true, false, rT1 (), 1u32, 1))) (ALogicReg(true, 0u32, 1u32, 1u32, rT1 ())) in
+    let es = ei es (ALdStReg(true, rT4 (), 0u32, rT2 (), true)) in
+    let es = eIncRef es (rT4 ()) (rT5 ()) (rT0 ()) (rT1 ()) in
+    let es = ei es (ACbz(true, true, 1u32, lDup)) in
+    let es = ei (el es lZero) (AMovImm(true, 0u32, 0)) in
+    ei (eRtUnframe (el es lDone) 2) ARet
+
+private def emitFreeBlock : EmitSt -> EmitSt =
+  \es0.
+    let (lDone, es1) = newLbl es0 in
+    let (lLink0, es2) = newLbl es1 in
+    let (lLink, es3) = newLbl es2 in
+    let es = eFn es3 (symFreeBlock ()) in
+    let es = ei es (ALdrImm(3u32, rT0 (), 0u32, -4)) in
+    let es = ei (ei (eMovImm es (rT1 ()) (maxSmall ())) (ACmpReg(true, rT0 (), rT1 (), 0u32, 0u32))) (ABCond(cHI (), lDone)) in
+    let es = eRtAddr es (symFreelists ()) 80 (rT1 ()) in
+    let es = ei es (ALdStReg(true, rT2 (), rT1 (), rT0 (), true)) in
+    let es = ei es (ACbz(true, false, rT0 (), lLink0)) in
+    let es = ei es (AStrImm(0u32, rT2 (), 0u32, 0)) in
+    let es = ei es (ALdStReg(false, 0u32, rT1 (), rT0 (), true)) in
+    let es = ei (el es lDone) ARet in
+    let es = el es lLink0 in
+    let es = ei es (ACbz(true, false, rT2 (), lLink)) in
+    let es = ei (ei es (AAddSubReg(true, true, false, rT2 (), rT2 (), 0u32, 0u32, 0u32))) (AShiftImm(true, 2u32, rT2 (), rT2 (), 3u32)) in
+    let es = ei (ei (el es lLink) (AStrImm(1u32, rT2 (), 0u32, -4))) (AStrImm(0u32, 0u32, rT1 (), 0)) in
+    ei es ARet
+
+-- Array routines ------------------------------------------------------------------------------
+
+private def eKindOf : EmitSt -> u32 -> u32 -> EmitSt =
+  \es d b.
+    let es1 = ei es (ALdrImm(1u32, d, b, -8)) in
+    let es2 = ei es1 (ALogicImm(true, 0u32, d, d, 0x3ffu64)) in
+    ei es2 (AAddSubImm(true, true, false, d, d, arrayLayout ()))
+
+private def eUnique : EmitSt -> u32 -> u32 -> i64 -> EmitSt =
+  \es t b lbl.
+    let es1 = ei (ei es (ALdrImm(1u32, t, b, -8))) (AShiftImm(true, 1u32, t, t, 10u32)) in
+    ei (ei es1 (AAddSubImm(true, true, false, t, t, 1))) (ACbz(true, false, t, lbl))
+
+private def eElemWords : EmitSt -> u32 -> u32 -> u32 -> u32 -> EmitSt =
+  \es d n k t.
+    let (lOther, es1) = newLbl es in
+    let (lBytes, es2) = newLbl es1 in
+    let (lAdd, es3) = newLbl es2 in
+    let es = ei (ei es3 (AAddSubImm(true, true, false, t, k, 3))) (ACbz(true, false, t, lBytes)) in
+    let es = ei es (ACbz(true, false, k, lOther)) in
+    let es = ei (ei es (AShiftImm(true, 0u32, d, n, 3u32))) (AB(lAdd)) in
+    let es = ei (ei (el es lOther) (AShiftImm(true, 0u32, d, n, 2u32))) (AB(lAdd)) in
+    let es = el es lBytes in
+    let es = if d == n then es else ei es (AMov(true, d, n)) in
+    ei (ei (el es lAdd) (AAddSubImm(true, false, false, d, d, 23))) (AShiftImm(true, 1u32, d, d, 3u32))
+
+private def eCapWords : EmitSt -> u32 -> u32 -> EmitSt =
+  \es r t.
+    let (lOk, es1) = newLbl es in
+    let es = ei (ei (eMovImm es1 t 255) (ACmpReg(true, r, t, 0u32, 0u32))) (ABCond(cLO (), lOk)) in
+    el (ei es (AMov(true, r, t))) lOk
+
+private def emitArrayAlloc : EmitSt -> EmitSt =
+  \es0.
+    let es = eRtFrame (eFn es0 (symArrayAlloc ())) 3 in
+    let es = ei (ei es (AStrImm(0u32, 0u32, 31u32, rtSlot 0))) (AStrImm(0u32, 1u32, 31u32, rtSlot 1)) in
+    let es = eElemWords es 0u32 0u32 1u32 (rT0 ()) in
+    let es = ei (ei (ei es (AStrImm(0u32, 0u32, 31u32, rtSlot 2))) (AMovImm(true, 1u32, 0))) (ABl(symAlloc ())) in
+    let es = ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 0))) (ALdrImm(0u32, rT1 (), 31u32, rtSlot 1)) in
+    let es = ei (ei (eMovImm es (rT2 ()) (1024 +% arrayLayout ())) (AAddSubReg(true, false, false, rT2 (), rT2 (), rT1 (), 0u32, 0u32))) (AStrImm(1u32, rT2 (), 0u32, -8)) in
+    let es = eCapWords (ei es (ALdrImm(0u32, rT3 (), 31u32, rtSlot 2))) (rT3 ()) (rT4 ()) in
+    let es = ei es (AStrImm(1u32, rT3 (), 0u32, -4)) in
+    let es = ei (ei (ei es (AMovImm(true, rT4 (), 0))) (AStrImm(0u32, rT4 (), 0u32, 0))) (AStrImm(0u32, rT0 (), 0u32, 8)) in
+    ei (eRtUnframe es 3) ARet
+
+private def emitArrayNew : EmitSt -> EmitSt =
+  \es0.
+    let (lFill, es1) = newLbl es0 in
+    let (lFill4, es2) = newLbl es1 in
+    let (lFill1, es3) = newLbl es2 in
+    let (lFilled, es4) = newLbl es3 in
+    let (lCounted, es5) = newLbl es4 in
+    let (lDropIt, es6) = newLbl es5 in
+    let (lDone, es7) = newLbl es6 in
+    let es = eRtFrame (eFn es7 (symArrayNew ())) 3 in
+    let es = ei es (ATbz(true, 0u32, 63u32, symPanicBounds ())) in
+    let es = ei (ei (ei es (AStrImm(0u32, 1u32, 31u32, rtSlot 0))) (AStrImm(0u32, 2u32, 31u32, rtSlot 1))) (AStrImm(0u32, 0u32, 31u32, rtSlot 2)) in
+    let es = ei (ei es (AMov(true, 1u32, 2u32))) (ABl(symArrayAlloc ())) in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 2))) (ALdrImm(0u32, rT1 (), 31u32, rtSlot 0))) (ALdrImm(0u32, rT2 (), 31u32, rtSlot 1)) in
+    let es = ei (ei es (AStrImm(0u32, rT0 (), 0u32, 0))) (AMovImm(true, rT3 (), 0)) in
+    let es = ei es (ACbz(true, false, rT2 (), lFill4)) in
+    let es = ei (ei es (AAddSubImm(true, true, false, rT4 (), rT2 (), 3))) (ACbz(true, false, rT4 (), lFill1)) in
+    -- fill 8-byte words
+    let es = el es lFill in
+    let es = ei (ei es (ACmpReg(true, rT3 (), rT0 (), 0u32, 0u32))) (ABCond(cHS (), lFilled)) in
+    let es = ei (ei es (AAddSubReg(true, false, false, rT4 (), 0u32, rT3 (), 0u32, 3u32))) (AStrImm(0u32, rT1 (), rT4 (), 16)) in
+    let es = ei (ei es (AAddSubImm(true, false, false, rT3 (), rT3 (), 1))) (AB(lFill)) in
+    -- fill 4-byte
+    let es = el es lFill4 in
+    let es = ei (ei es (ACmpReg(true, rT3 (), rT0 (), 0u32, 0u32))) (ABCond(cHS (), lFilled)) in
+    let es = ei (ei es (AAddSubReg(true, false, false, rT4 (), 0u32, rT3 (), 0u32, 2u32))) (AStrImm(1u32, rT1 (), rT4 (), 16)) in
+    let es = ei (ei es (AAddSubImm(true, false, false, rT3 (), rT3 (), 1))) (AB(lFill4)) in
+    -- fill 1-byte
+    let es = el es lFill1 in
+    let es = ei (ei es (ACmpReg(true, rT3 (), rT0 (), 0u32, 0u32))) (ABCond(cHS (), lFilled)) in
+    let es = ei (ei es (AAddSubReg(true, false, false, rT4 (), 0u32, rT3 (), 0u32, 0u32))) (AStrImm(3u32, rT1 (), rT4 (), 16)) in
+    let es = ei (ei es (AAddSubImm(true, false, false, rT3 (), rT3 (), 1))) (AB(lFill1)) in
+    -- filled: adjust element RC if EPtr (kind == 2)
+    let es = el es lFilled in
+    let es = ei (ei (eMovImm es (rT4 ()) 2) (ACmpReg(true, rT2 (), rT4 (), 0u32, 0u32))) (ABCond(cNE (), lDone)) in
+    let es = ei es (ACbz(true, false, rT0 (), lDropIt)) in
+    let es = ei (ei es (ALdrImm(2u32, rT4 (), rT1 (), -8))) (ATbz(true, rT4 (), 63u32, lDone)) in
+    let es = if esPar es then
+        let (lSt, esA) = newLbl es in
+        let (lMtImm, esB) = newLbl esA in
+        let esC = ei esB (ATbz(false, rT4 (), 30u32, lSt)) in
+        let esD = ei (ei (eMovImm esC (rT3 ()) 0x3ffffc00) (ALogicReg(true, 0u32, rT3 (), rT3 (), rT4 ()))) (ACbz(true, false, rT3 (), lMtImm)) in
+        let esE = ei (ei esD (AAddSubImm(true, true, false, rT5 (), rT0 (), 1))) (ACbz(true, false, rT5 (), lDone)) in
+        let esF = ei (ei (eMovImm esE (rT3 ()) 0x100000) (ACmpReg(true, rT5 (), rT3 (), 0u32, 0u32))) (ABCond(cHS (), lMtImm)) in
+        let esG = ei esF (AShiftImm(true, 0u32, rT5 (), rT5 (), 10u32)) in
+        let esH = ei (eAtomicAdd32Reg esG (rT3 ()) (rT1 ()) (rT5 ()) (rT4 ()) 1u32) (AB(lDone)) in
+        let esI = ei (eAtomicOr32Imm (el esH lMtImm) (rT1 ()) 0x80000000u64 (rT3 ()) (rT4 ())) (AB(lDone)) in
+        el esI lSt
+      else es in
+    let es = ei (ei (ei es (AShiftImm(true, 1u32, rT5 (), rT4 (), 10u32))) (AAddSubReg(true, false, false, rT5 (), rT5 (), rT0 (), 0u32, 0u32))) (AAddSubImm(true, true, false, rT5 (), rT5 (), 1)) in
+    let es = ei es (ALogicImm(true, 0u32, rT4 (), rT4 (), 0x3ffu64)) in
+    let es = ei (ei es (AShiftImm(true, 1u32, rT3 (), rT5 (), if esPar es then 20u32 else 21u32))) (ACbz(true, false, rT3 (), lCounted)) in
+    let es = eMovImm es (rT5 ()) 0x200000 in
+    let es = el es lCounted in
+    let es = ei (ei (ei es (AShiftImm(true, 0u32, rT5 (), rT5 (), 10u32))) (ALogicReg(true, 1u32, rT4 (), rT4 (), rT5 ()))) (AStrImm(1u32, rT4 (), rT1 (), -8)) in
+    let es = ei es (AB(lDone)) in
+    let es = el es lDropIt in
+    let es = ei (ei (ei es (AStrImm(0u32, 0u32, 31u32, rtSlot 2))) (AMov(true, 0u32, rT1 ()))) (ABl(symDrop ())) in
+    let es = ei es (ALdrImm(0u32, 0u32, 31u32, rtSlot 2)) in
+    ei (eRtUnframe (el es lDone) 3) ARet
+
+private def emitArrayClone : EmitSt -> EmitSt =
+  \es0.
+    let (lCopy, es1) = newLbl es0 in
+    let (lCopied, es2) = newLbl es1 in
+    let (lShared, es3) = newLbl es2 in
+    let (lDup, es4) = newLbl es3 in
+    let (lDec, es5) = newLbl es4 in
+    let (lDone, es6) = newLbl es5 in
+    let es = eRtFrame (eFn es6 (symArrayClone ())) 3 in
+    let es = ei es (AStrImm(0u32, 0u32, 31u32, rtSlot 0)) in
+    let es = eKindOf es (rT0 ()) 0u32 in
+    let es = ei es (AStrImm(0u32, rT0 (), 31u32, rtSlot 1)) in
+    let es = ei (ei (ei es (AMov(true, 0u32, 1u32))) (AMov(true, 1u32, rT0 ()))) (ABl(symArrayAlloc ())) in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 0))) (ALdrImm(0u32, rT1 (), rT0 (), 0))) (AStrImm(0u32, rT1 (), 0u32, 0)) in
+    let es = eElemWords (ei es (ALdrImm(0u32, rT2 (), 31u32, rtSlot 1))) (rT5 ()) (rT1 ()) (rT2 ()) (rT3 ()) in
+    let es = ei (ei es (AAddSubImm(true, true, false, rT5 (), rT5 (), 2))) (AMovImm(true, rT2 (), 0)) in
+    -- copy words
+    let es = el es lCopy in
+    let es = ei (ei es (ACmpReg(true, rT2 (), rT5 (), 0u32, 0u32))) (ABCond(cHS (), lCopied)) in
+    let es = ei (ei es (AAddSubReg(true, false, false, rT3 (), rT0 (), rT2 (), 0u32, 3u32))) (ALdrImm(0u32, rT4 (), rT3 (), 16)) in
+    let es = ei (ei es (AAddSubReg(true, false, false, rT3 (), 0u32, rT2 (), 0u32, 3u32))) (AStrImm(0u32, rT4 (), rT3 (), 16)) in
+    let es = ei (ei es (AAddSubImm(true, false, false, rT2 (), rT2 (), 1))) (AB(lCopy)) in
+    -- copied
+    let es = el es lCopied in
+    let es = ei (ei (ei es (ALdrImm(2u32, rT2 (), rT0 (), -8))) (AShiftImm(true, 1u32, rT3 (), rT2 (), 10u32))) (AAddSubImm(true, true, false, rT3 (), rT3 (), 1)) in
+    let es = ei es (ACbz(true, true, rT3 (), lShared)) in
+    let es = ei (ei es (ALogicImm(true, 0u32, rT3 (), rT2 (), 0x3ffu64))) (AStrImm(1u32, rT3 (), rT0 (), -8)) in
+    let es = eInOpenArena es (rT0 ()) (rT3 ()) lDone in
+    let es = eStat es 24 (rT3 ()) (rT4 ()) in
+    let es = ei (ei (ei es (AStrImm(0u32, 0u32, 31u32, rtSlot 1))) (AMov(true, 0u32, rT0 ()))) (ABl(symFreeBlock ())) in
+    let es = ei (ei es (ALdrImm(0u32, 0u32, 31u32, rtSlot 1))) (AB(lDone)) in
+    -- shared
+    let es = el es lShared in
+    let es = ei (ei (ei (eMovImm (ei es (ALogicImm(true, 0u32, rT3 (), rT2 (), 0x3ffu64))) (rT4 ()) (arrayLayout () +% 2)) (ACmpReg(true, rT3 (), rT4 (), 0u32, 0u32))) (ABCond(cNE (), lDec))) (AMovImm(true, rT3 (), 0)) in
+    let es = el es lDup in
+    let es = ei (ei es (ACmpReg(true, rT3 (), rT1 (), 0u32, 0u32))) (ABCond(cHS (), lDec)) in
+    let es = ei (ei es (AAddSubReg(true, false, false, rT4 (), rT0 (), rT3 (), 0u32, 3u32))) (ALdrImm(0u32, rT4 (), rT4 (), 16)) in
+    let es = eIncRef es (rT4 ()) (rT5 ()) 1u32 2u32 in
+    let es = ei (ei es (AAddSubImm(true, false, false, rT3 (), rT3 (), 1))) (AB(lDup)) in
+    let es = el es lDec in
+    let es = ei es (ATbz(true, rT2 (), 63u32, lDone)) in
+    let es = if esPar es then
+        let (lStDec, esA) = newLbl es in
+        let esB = ei esA (ATbz(false, rT2 (), 30u32, lStDec)) in
+        let esC = ei (ei (ei esB (AStrImm(0u32, 0u32, 31u32, rtSlot 1))) (AMov(true, 0u32, rT0 ()))) (ABl(symDrop ())) in
+        let esD = ei (ei esC (ALdrImm(0u32, 0u32, 31u32, rtSlot 1))) (AB(lDone)) in
+        el esD lStDec
+      else es in
+    let es = ei (ei es (AAddSubImm(false, true, false, rT2 (), rT2 (), 1024))) (AStrImm(1u32, rT2 (), rT0 (), -8)) in
+    ei (eRtUnframe (el es lDone) 3) ARet
+
+private def emitArraySet : EmitSt -> EmitSt =
+  \es0.
+    let (lPut, es1) = newLbl es0 in
+    let (lWord, es2) = newLbl es1 in
+    let (lNotByte, es3) = newLbl es2 in
+    let (lDone, es4) = newLbl es3 in
+    let es = eRtFrame (eFn es4 (symArraySet ())) 2 in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT0 (), 0u32, 0))) (ACmpReg(true, 1u32, rT0 (), 0u32, 0u32))) (ABCond(cHS (), symPanicBounds ())) in
+    let es = eUnique es (rT1 ()) 0u32 lPut in
+    let es = ei (ei es (AStrImm(0u32, 1u32, 31u32, rtSlot 0))) (AStrImm(0u32, 2u32, 31u32, rtSlot 1)) in
+    let es = ei (ei es (ALdrImm(0u32, 1u32, 0u32, 8))) (ABl(symArrayClone ())) in
+    let es = ei (ei es (ALdrImm(0u32, 1u32, 31u32, rtSlot 0))) (ALdrImm(0u32, 2u32, 31u32, rtSlot 1)) in
+    let es = eKindOf (el es lPut) (rT2 ()) 0u32 in
+    let es = ei es (ACbz(true, true, rT2 (), lWord)) in
+    let es = ei (ei (ei es (AAddSubReg(true, false, false, rT0 (), 0u32, 1u32, 0u32, 2u32))) (AStrImm(1u32, 2u32, rT0 (), 16))) (AB(lDone)) in
+    let es = el es lWord in
+    let es = ei (ei es (AAddSubImm(true, true, false, rT4 (), rT2 (), 3))) (ACbz(true, true, rT4 (), lNotByte)) in
+    let es = ei (ei (ei es (AAddSubReg(true, false, false, rT0 (), 0u32, 1u32, 0u32, 0u32))) (AStrImm(3u32, 2u32, rT0 (), 16))) (AB(lDone)) in
+    let es = el es lNotByte in
+    let es = ei es (AAddSubReg(true, false, false, rT0 (), 0u32, 1u32, 0u32, 3u32)) in
+    let es = ei (ei es (ALdrImm(0u32, rT1 (), rT0 (), 16))) (AStrImm(0u32, 2u32, rT0 (), 16)) in
+    let es = ei (ei es (AAddSubImm(true, true, false, rT2 (), rT2 (), 2))) (ACbz(true, true, rT2 (), lDone)) in
+    let es = ei (ei (ei es (AStrImm(0u32, 0u32, 31u32, rtSlot 0))) (AMov(true, 0u32, rT1 ()))) (ABl(symDrop ())) in
+    let es = ei es (ALdrImm(0u32, 0u32, 31u32, rtSlot 0)) in
+    ei (eRtUnframe (el es lDone) 2) ARet
+
+private def emitArrayPush : EmitSt -> EmitSt =
+  \es0.
+    let (lGrow, es1) = newLbl es0 in
+    let (lCapped, es2) = newLbl es1 in
+    let (lInPlace, es3) = newLbl es2 in
+    let (lCopy, es4) = newLbl es3 in
+    let (lPut, es5) = newLbl es4 in
+    let (lWord, es6) = newLbl es5 in
+    let (lNotByte, es7) = newLbl es6 in
+    let (lCount, es8) = newLbl es7 in
+    let es = eRtFrame (eFn es8 (symArrayPush ())) 1 in
+    let es = ei es (AStrImm(0u32, 1u32, 31u32, rtSlot 0)) in
+    let es = ei (ei es (ALdrImm(0u32, rT0 (), 0u32, 0))) (ALdrImm(0u32, rT1 (), 0u32, 8)) in
+    let es = ei (ei es (ACmpReg(true, rT0 (), rT1 (), 0u32, 0u32))) (ABCond(cHS (), lGrow)) in
+    let es = eUnique es (rT2 ()) 0u32 lPut in
+    let es = ei (ei (ei es (AMov(true, 1u32, rT1 ()))) (ABl(symArrayClone ()))) (AB(lPut)) in
+    -- grow
+    let es = el es lGrow in
+    let es = ei es (AShiftImm(true, 0u32, 1u32, rT1 (), 1u32)) in
+    let es = ei (ei (eMovImm es (rT3 ()) 4) (ACmpReg(true, 1u32, rT3 (), 0u32, 0u32))) (ABCond(cHS (), lCapped)) in
+    let es = ei es (AMov(true, 1u32, rT3 ())) in
+    let es = el es lCapped in
+    let es = ei (eUnique es (rT2 ()) 0u32 lInPlace) (AB(lCopy)) in
+    -- in-place growth when at top of bump slab
+    let es = eKindOf (el es lInPlace) (rT2 ()) 0u32 in
+    let es = eElemWords es (rT4 ()) (rT1 ()) (rT2 ()) (rT3 ()) in
+    let es = ei es (AAddSubReg(true, false, false, rT4 (), 0u32, rT4 (), 0u32, 3u32)) in
+    let es = eRtAddr es (symHeapPtr ()) 0 (rT5 ()) in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT3 (), rT5 (), 0))) (ACmpReg(true, rT4 (), rT3 (), 0u32, 0u32))) (ABCond(cNE (), lCopy)) in
+    let es = eElemWords es (rT4 ()) 1u32 (rT2 ()) (rT3 ()) in
+    let es = ei es (AAddSubReg(true, false, false, rT3 (), 0u32, rT4 (), 0u32, 3u32)) in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT1 (), rT5 (), 8))) (ACmpReg(true, rT3 (), rT1 (), 0u32, 0u32))) (ABCond(cHI (), if esPar es then lCopy else symPanicOom ())) in
+    let es = ei (ei es (AStrImm(0u32, rT3 (), rT5 (), 0))) (AStrImm(0u32, 1u32, 0u32, 8)) in
+    let es = ei (ei (eCapWords es (rT4 ()) (rT1 ())) (AStrImm(3u32, rT4 (), 0u32, -4))) (AB(lPut)) in
+    -- copy
+    let es = ei (el es lCopy) (ABl(symArrayClone ())) in
+    -- put
+    let es = el es lPut in
+    let es = ei (ei es (ALdrImm(0u32, rT0 (), 0u32, 0))) (ALdrImm(0u32, 1u32, 31u32, rtSlot 0)) in
+    let es = ei (eKindOf es (rT2 ()) 0u32) (ACbz(true, true, rT2 (), lWord)) in
+    let es = ei (ei (ei es (AAddSubReg(true, false, false, rT1 (), 0u32, rT0 (), 0u32, 2u32))) (AStrImm(1u32, 1u32, rT1 (), 16))) (AB(lCount)) in
+    let es = el es lWord in
+    let es = ei (ei es (AAddSubImm(true, true, false, rT4 (), rT2 (), 3))) (ACbz(true, true, rT4 (), lNotByte)) in
+    let es = ei (ei (ei es (AAddSubReg(true, false, false, rT1 (), 0u32, rT0 (), 0u32, 0u32))) (AStrImm(3u32, 1u32, rT1 (), 16))) (AB(lCount)) in
+    let es = el es lNotByte in
+    let es = ei (ei es (AAddSubReg(true, false, false, rT1 (), 0u32, rT0 (), 0u32, 3u32))) (AStrImm(0u32, 1u32, rT1 (), 16)) in
+    let es = el es lCount in
+    let es = ei (ei es (AAddSubImm(true, false, false, rT0 (), rT0 (), 1))) (AStrImm(0u32, rT0 (), 0u32, 0)) in
+    ei (eRtUnframe es 1) ARet
+
+private def emitArrayPop : EmitSt -> EmitSt =
+  \es0.
+    let (lTake, es1) = newLbl es0 in
+    let (lDone, es2) = newLbl es1 in
+    let es = eRtFrame (eFn es2 (symArrayPop ())) 1 in
+    let es = ei (ei es (ALdrImm(0u32, rT0 (), 0u32, 0))) (ACbz(true, false, rT0 (), symPanicBounds ())) in
+    let es = eUnique es (rT1 ()) 0u32 lTake in
+    let es = ei (ei es (ALdrImm(0u32, 1u32, 0u32, 8))) (ABl(symArrayClone ())) in
+    let es = el es lTake in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT0 (), 0u32, 0))) (AAddSubImm(true, true, false, rT0 (), rT0 (), 1))) (AStrImm(0u32, rT0 (), 0u32, 0)) in
+    let es = eKindOf es (rT2 ()) 0u32 in
+    let es = ei (ei (eMovImm es (rT3 ()) 2) (ACmpReg(true, rT2 (), rT3 (), 0u32, 0u32))) (ABCond(cNE (), lDone)) in
+    let es = ei (ei es (AAddSubReg(true, false, false, rT1 (), 0u32, rT0 (), 0u32, 3u32))) (AStrImm(0u32, 0u32, 31u32, rtSlot 0)) in
+    let es = ei (ei (ei es (ALdrImm(0u32, 0u32, rT1 (), 16))) (ABl(symDrop ()))) (ALdrImm(0u32, 0u32, 31u32, rtSlot 0)) in
+    ei (eRtUnframe (el es lDone) 1) ARet
+
+private def emitBytesCompare : EmitSt -> EmitSt =
+  \es0.
+    let (lSame, es1) = newLbl es0 in
+    let (lShorter, es2) = newLbl es1 in
+    let (lWordLoop, es3) = newLbl es2 in
+    let (lDiffer, es4) = newLbl es3 in
+    let (lByteLoop, es5) = newLbl es4 in
+    let (lFound, es6) = newLbl es5 in
+    let (lLess, es7) = newLbl es6 in
+    let (lLengths, es8) = newLbl es7 in
+    let (lGreater, es9) = newLbl es8 in
+    let es = eFn es9 (symBytesCompare ()) in
+    let es = ei (ei es (ACmpReg(true, 0u32, 1u32, 0u32, 0u32))) (ABCond(cEQ (), lSame)) in
+    let es = ei (ei es (ALdrImm(0u32, rT0 (), 0u32, 0))) (ALdrImm(0u32, rT1 (), 1u32, 0)) in
+    let es = ei (ei (ei es (AMov(true, rT2 (), rT0 ()))) (ACmpReg(true, rT0 (), rT1 (), 0u32, 0u32))) (ABCond(cLO (), lShorter)) in
+    let es = ei es (AMov(true, rT2 (), rT1 ())) in
+    let es = ei (ei (el es lShorter) (AMovImm(true, rT3 (), 0))) (AMovImm(true, 2u32, 8)) in
+    let es = el es lWordLoop in
+    let es = ei (ei (ei es (AAddSubReg(true, true, false, rT4 (), rT2 (), rT3 (), 0u32, 0u32))) (ACmpReg(true, rT4 (), 2u32, 0u32, 0u32))) (ABCond(cLO (), lByteLoop)) in
+    let es = ei (ei es (AAddSubReg(true, false, false, rT4 (), 0u32, rT3 (), 0u32, 0u32))) (ALdrImm(0u32, rT4 (), rT4 (), 16)) in
+    let es = ei (ei es (AAddSubReg(true, false, false, rT5 (), 1u32, rT3 (), 0u32, 0u32))) (ALdrImm(0u32, rT5 (), rT5 (), 16)) in
+    let es = ei (ei es (ACmpReg(true, rT4 (), rT5 (), 0u32, 0u32))) (ABCond(cNE (), lDiffer)) in
+    let es = ei (ei es (AAddSubImm(true, false, false, rT3 (), rT3 (), 8))) (AB(lWordLoop)) in
+    let es = el es lDiffer in
+    let es = eLowBit (ei es (ALogicReg(true, 2u32, rT4 (), rT4 (), rT5 ()))) (rT5 ()) (rT4 ()) in
+    let es = ei (ei es (AShiftImm(true, 1u32, rT5 (), rT5 (), 3u32))) (AAddSubReg(true, false, false, rT3 (), rT3 (), rT5 (), 0u32, 0u32)) in
+    let es = el es lByteLoop in
+    let es = ei (ei es (ACmpReg(true, rT3 (), rT2 (), 0u32, 0u32))) (ABCond(cEQ (), lLengths)) in
+    let es = ei (ei es (AAddSubReg(true, false, false, rT4 (), 0u32, rT3 (), 0u32, 0u32))) (ALdrImm(3u32, rT4 (), rT4 (), 16)) in
+    let es = ei (ei es (AAddSubReg(true, false, false, rT5 (), 1u32, rT3 (), 0u32, 0u32))) (ALdrImm(3u32, rT5 (), rT5 (), 16)) in
+    let es = ei (ei es (ACmpReg(true, rT4 (), rT5 (), 0u32, 0u32))) (ABCond(cNE (), lFound)) in
+    let es = ei (ei es (AAddSubImm(true, false, false, rT3 (), rT3 (), 1))) (AB(lByteLoop)) in
+    let es = ei (ei (el es lFound) (ACmpReg(true, rT4 (), rT5 (), 0u32, 0u32))) (ABCond(cLO (), lLess)) in
+    let es = ei (ei es (AMovImm(true, 0u32, 1))) ARet in
+    let es = ei (ei (el es lLess) (AMovImm(true, 0u32, -1))) ARet in
+    let es = el es lLengths in
+    let es = ei (ei es (ACmpReg(true, rT0 (), rT1 (), 0u32, 0u32))) (ABCond(cLO (), lLess)) in
+    let es = ei (ei es (ACmpReg(true, rT0 (), rT1 (), 0u32, 0u32))) (ABCond(cNE (), lGreater)) in
+    let es = ei (ei (el es lSame) (AMovImm(true, 0u32, 0))) ARet in
+    ei (ei (el es lGreater) (AMovImm(true, 0u32, 1))) ARet
+
+-- Parallel runtime (emitted only when usesPar == true) ----------------------------------------
+
+-- C call helper: move up to 4 reg/imm args via 32-byte stack temp so args never clobber each other
+data CArg = CReg(u32) | CImm(i64)
+
+private def eCCall : EmitSt -> i64 -> List CArg -> EmitSt =
+  \es fnSym args. case args of
+    { Nil -> ei es (ABl(fnSym))
+    | _ ->
+        let es1 = ei es (AAddSubImm(true, true, false, 31u32, 31u32, 32)) in
+        let es2 = storeCArgs es1 args 0 in
+        let es3 = loadCArgs es2 args 0 in
+        ei (ei es3 (AAddSubImm(true, false, false, 31u32, 31u32, 32))) (ABl(fnSym)) }
+
+private def storeCArgs : EmitSt -> List CArg -> i64 -> EmitSt =
+  \es args i. case args of
+    { Nil -> es
+    | Cons(a, r) ->
+        let es1 = case a of
+          { CReg(reg) -> ei es (AStrImm(0u32, reg, 31u32, 8 *% i))
+          | CImm(v) -> ei (eMovImm es 17u32 v) (AStrImm(0u32, 17u32, 31u32, 8 *% i)) } in
+        storeCArgs es1 (unbox r) (i +% 1) }
+
+private def loadCArgs : EmitSt -> List CArg -> i64 -> EmitSt =
+  \es args i. case args of
+    { Nil -> es
+    | Cons(_, r) -> loadCArgs (ei es (ALdrImm(0u32, i as u32, 31u32, 8 *% i))) (unbox r) (i +% 1) }
+
+private def c1 : CArg -> List CArg = \a. Cons(a, box Nil)
+private def c2 : CArg -> CArg -> List CArg = \a b. Cons(a, box Cons(b, box Nil))
+private def c4 : CArg -> CArg -> CArg -> CArg -> List CArg = \a b c d. Cons(a, box Cons(b, box Cons(c, box Cons(d, box Nil))))
+
+private def emitDupMt : EmitSt -> EmitSt =
+  \es0.
+    let (lImm, es1) = newLbl es0 in
+    let es = eFn es1 (symDupMt ()) in
+    let es = ei es (ALdrImm(1u32, rT0 (), rT3 (), -8)) in
+    let es = ei (ei (eMovImm es (rT1 ()) 0x3ffffc00) (ALogicReg(true, 0u32, rT1 (), rT1 (), rT0 ()))) (ACbz(true, false, rT1 (), lImm)) in
+    let es = ei (eAtomicAdd32Imm es (rT0 ()) (rT3 ()) 1024 (rT1 ()) (rT2 ())) ARet in
+    ei (eAtomicOr32Imm (el es lImm) (rT3 ()) 0x80000000u64 (rT1 ()) (rT2 ())) ARet
+
+private def emitMarkMt : EmitSt -> EmitSt =
+  \es0.
+    let (lFast, es1) = newLbl es0 in
+    let (lTop, es2) = newLbl es1 in
+    let (lMark, es3) = newLbl es2 in
+    let (lLoop, es4) = newLbl es3 in
+    let (lLast, es5) = newLbl es4 in
+    let (lArr, es6) = newLbl es5 in
+    let (lElems, es7) = newLbl es6 in
+    let (lDone, es8) = newLbl es7 in
+    let es = eFn es8 (symMarkMt ()) in
+    let es = ei (ei es (ALdrImm(2u32, rT0 (), 0u32, -8))) (ATbz(true, rT0 (), 63u32, lFast)) in
+    let es = ei es (ATbz(true, rT0 (), 30u32, lFast)) in
+    let es = ei (eRtFrame es 2) (AB(lMark)) in
+    let es = ei (el es lFast) ARet in
+    let es = ei (ei (el es lTop) (ALdrImm(2u32, rT0 (), 0u32, -8))) (ATbz(true, rT0 (), 63u32, lDone)) in
+    let es = ei es (ATbz(true, rT0 (), 30u32, lDone)) in
+    let es = el es lMark in
+    let es = ei (ei (eMovImm es (rT1 ()) 0x40000000) (ALogicReg(true, 1u32, rT1 (), rT1 (), rT0 ()))) (AStrImm(1u32, rT1 (), 0u32, -8)) in
+    let es = ei es (AStrImm(0u32, 0u32, 31u32, rtSlot 0)) in
+    let es = ei es (ALogicImm(true, 0u32, rT2 (), rT0 (), 0x3ffu64)) in
+    let es = ei (ei (eMovImm es (rT1 ()) (arrayLayout ())) (ACmpReg(true, rT2 (), rT1 (), 0u32, 0u32))) (ABCond(cHS (), lArr)) in
+    let es = eHeaderMap es (rT0 ()) 0u32 in
+    let es = el es lLoop in
+    let es = ei es (ACbz(true, false, rT0 (), lDone)) in
+    let es = ei (ei es (AAddSubImm(true, true, false, rT1 (), rT0 (), 1))) (ALogicReg(true, 0u32, rT1 (), rT1 (), rT0 ())) in
+    let es = ei es (ACbz(true, false, rT1 (), lLast)) in
+    let es = eLowBit es (rT2 ()) (rT0 ()) in
+    let es = ei (ei es (AStrImm(0u32, rT1 (), 31u32, rtSlot 1))) (ALdrImm(0u32, rT4 (), 31u32, rtSlot 0)) in
+    let es = ei (ei es (ALdStReg(true, 0u32, rT4 (), rT2 (), true))) (ABl(symMarkMt ())) in
+    let es = ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 1))) (AB(lLoop)) in
+    let es = el es lLast in
+    let es = eLowBit es (rT2 ()) (rT0 ()) in
+    let es = ei (ei es (ALdrImm(0u32, rT4 (), 31u32, rtSlot 0))) (ALdStReg(true, 0u32, rT4 (), rT2 (), true)) in
+    let es = ei es (AB(lTop)) in
+    let es = el es lArr in
+    let es = ei (ei (eMovImm es (rT1 ()) (arrayLayout () +% 2)) (ACmpReg(true, rT2 (), rT1 (), 0u32, 0u32))) (ABCond(cNE (), lDone)) in
+    let es = ei es (ALdrImm(0u32, rT0 (), 0u32, 0)) in
+    let es = el es lElems in
+    let es = ei es (ACbz(true, false, rT0 (), lDone)) in
+    let es = ei (ei es (AAddSubImm(true, true, false, rT0 (), rT0 (), 1))) (AStrImm(0u32, rT0 (), 31u32, rtSlot 1)) in
+    let es = ei es (ALdrImm(0u32, rT4 (), 31u32, rtSlot 0)) in
+    let es = ei (ei es (AAddSubReg(true, false, false, rT1 (), rT4 (), rT0 (), 0u32, 3u32))) (ALdrImm(0u32, 0u32, rT1 (), 16)) in
+    let es = ei (ei (ei es (ABl(symMarkMt ()))) (ALdrImm(0u32, rT0 (), 31u32, rtSlot 1))) (AB(lElems)) in
+    ei (eRtUnframe (el es lDone) 2) ARet
+
+private def emitRefillSlab : EmitSt -> EmitSt =
+  \es0.
+    let (lSized, es1) = newLbl es0 in
+    let es = eFn es1 (symRefillSlab ()) in
+    let es = ei (ei (eMovImm es (rT0 ()) 1048576) (ACmpReg(true, 0u32, rT0 (), 0u32, 0u32))) (ABCond(cHS (), lSized)) in
+    let es = ei es (AMov(true, 0u32, rT0 ())) in
+    let es = el es lSized in
+    let es = ei (ei (eMovImm (ei es (AAddSubImm(true, false, false, 0u32, 0u32, 15))) (rT0 ()) (-16)) (ALogicReg(true, 0u32, 0u32, 0u32, rT0 ()))) (AMov(true, 0u32, 0u32)) in
+    let es = eAtomicAdd64 (eAddr es (rT0 ()) (symGlobalHeapPtr ())) (rT1 ()) (rT0 ()) 0u32 (rT2 ()) (rT3 ()) in
+    let es = ei es (AAddSubReg(true, false, false, rT2 (), rT1 (), 0u32, 0u32, 0u32)) in
+    let es = ei (ei (eLoadSym es (rT3 ()) (symGlobalHeapEnd ())) (ACmpReg(true, rT2 (), rT3 (), 0u32, 0u32))) (ABCond(cHI (), symPanicOom ())) in
+    let es = eRtStore (eRtStore es (symHeapPtr ()) 0 (rT1 ()) (rT3 ())) (symHeapEnd ()) 8 (rT2 ()) (rT3 ()) in
+    ei es ARet
+
+private def emitMergeOne : EmitSt -> i64 -> EmitSt =
+  \es off.
+    let (lSkip, es1) = newLbl es in
+    let es2 = ei (ei es1 (ALdrImm(0u32, 0u32, rT4 (), off))) (ACbz(true, false, 0u32, lSkip)) in
+    let es3 = ei es2 (AAddSubImm(true, false, false, 1u32, rT5 (), off)) in
+    el (eAtomicAdd64 es3 (rT0 ()) 1u32 0u32 (rT1 ()) (rT2 ())) lSkip
+
+private def emitParRuntime : EmitSt ->{Diverge} EmitSt =
+  \es0.
+    let es = emitDupMt es0 in
+    let es = emitMarkMt es in
+    let es = emitRefillSlab es in
+    -- _keel_worker_entry & _keel_spawn_entry trampolines
+    let es = eFn es (symWorkerEntry ()) in
+    let es = ei (ei (ei es (ALdpStp(false, 1u32, 29u32, 30u32, 31u32, -32))) (AMovSp(29u32, 31u32))) (AStrImm(0u32, 28u32, 31u32, 16)) in
+    let es = ei (ei es (AMov(true, 28u32, 0u32))) (ABl(symWorkerLoop ())) in
+    let es = ei (ei (ei (ei es (AMovImm(true, 0u32, 0))) (ALdrImm(0u32, 28u32, 31u32, 16))) (ALdpStp(true, 2u32, 29u32, 30u32, 31u32, 32))) ARet in
+    let es = eFn es (symSpawnEntry ()) in
+    let es = ei (ei (ei es (ALdpStp(false, 1u32, 29u32, 30u32, 31u32, -32))) (AMovSp(29u32, 31u32))) (AStrImm(0u32, 28u32, 31u32, 16)) in
+    let es = ei (ei es (AMov(true, 28u32, 0u32))) (ABl(symSpawnBody ())) in
+    let es = ei (ei (ei (ei es (AMovImm(true, 0u32, 0))) (ALdrImm(0u32, 28u32, 31u32, 16))) (ALdpStp(true, 2u32, 29u32, 30u32, 31u32, 32))) ARet in
+    -- _keel_merge_stats
+    let es = eAddr (eRtAddr (eFn es (symMergeStats ())) (symStats ()) 48 (rT4 ())) (rT5 ()) (symStats ()) in
+    let es = ei (emitMergeOne (emitMergeOne (emitMergeOne (emitMergeOne es 0) 8) 16) 24) ARet in
+    -- _keel_pool_init
+    let es = emitPoolInit es in
+    let es = emitPoolShutdown es in
+    let es = emitWorkerLoop es in
+    let es = emitRunTask es in
+    let es = emitJoinTask es in
+    let es = emitParFn es in
+    let es = emitParMapFn es in
+    let es = emitParMapSlice es in
+    let es = emitSpawnFn es in
+    let es = emitSpawnBody es in
+    let es = emitJoinFn es in
+    let es = emitChanNew es in
+    let es = emitChanSend es in
+    let es = emitChanClose es in
+    emitChanRecv es
+
+private def emitPoolInit : EmitSt ->{Diverge} EmitSt =
+  \es0.
+    let (lHaveN, es1) = newLbl es0 in
+    let (lLoop, es2) = newLbl es1 in
+    let (lDone, es3) = newLbl es2 in
+    let (sEnv, es4) = internLit es3 "KEEL_THREADS" in
+    let es = eRtFrame (eFn es4 (symPoolInit ())) 11 in
+    let es = eCCall (eAddr es (rT0 ()) (symPoolMu ())) (symPthreadMutexInit ()) (c2 (CReg(rT0 ())) (CImm(0))) in
+    let es = eCCall (eAddr es (rT0 ()) (symPoolCv ())) (symPthreadCondInit ()) (c2 (CReg(rT0 ())) (CImm(0))) in
+    let es = eCCall (eAddr es (rT0 ()) (symPoolDoneCv ())) (symPthreadCondInit ()) (c2 (CReg(rT0 ())) (CImm(0))) in
+    let es = eCCall (eAddr es (rT0 ()) sEnv) (symGetenv ()) (c1 (CReg(rT0 ()))) in
+    let es = ei (eMovImm es (rT1 ()) 4) (ACbz(true, false, 0u32, lHaveN)) in
+    let es = eCCall es (symAtoi ()) (c1 (CReg(0u32))) in
+    let es = ei (ei (eMovImm es (rT1 ()) 1) (ACmpReg(true, 0u32, rT1 (), 0u32, 0u32))) (ABCond(cLT (), lHaveN)) in
+    let es = ei (ei (eMovImm (ei es (AMov(true, rT1 (), 0u32))) (rT2 ()) (maxWorkers () +% 1)) (ACmpReg(true, rT1 (), rT2 (), 0u32, 0u32))) (ABCond(cLS (), lHaveN)) in
+    let es = ei es (AMov(true, rT1 (), rT2 ())) in
+    let es = el es lHaveN in
+    let es = ei es (AAddSubImm(true, true, false, rT1 (), rT1 (), 1)) in
+    let es = ei (eAddr es (rT0 ()) (symPoolNworkers ())) (AStrImm(0u32, rT1 (), rT0 (), 0)) in
+    let es = ei (ei (ei es (AStrImm(0u32, rT1 (), 31u32, rtSlot 0))) (AMovImm(true, rT2 (), 0))) (AStrImm(0u32, rT2 (), 31u32, rtSlot 1)) in
+    let es = ei (eAddr es (rT3 ()) (symWorkerCtxs ())) (AStrImm(0u32, rT3 (), 31u32, rtSlot 2)) in
+    let es = eCCall (ei es (AAddSubImm(true, false, false, rT0 (), 31u32, rtSlot 3))) (symPthreadAttrInit ()) (c1 (CReg(rT0 ()))) in
+    let es = eCCall (ei es (AAddSubImm(true, false, false, rT0 (), 31u32, rtSlot 3))) (symPthreadAttrSetStack ()) (c2 (CReg(rT0 ())) (CImm(8388608))) in
+    let es = el es lLoop in
+    let es = ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 1))) (ALdrImm(0u32, rT1 (), 31u32, rtSlot 0)) in
+    let es = ei (ei es (ACmpReg(true, rT0 (), rT1 (), 0u32, 0u32))) (ABCond(cHS (), lDone)) in
+    let es = ei es (ALdrImm(0u32, rT2 (), 31u32, rtSlot 2)) in
+    let es = ei (eMovImm es (rT3 ()) (-1)) (AStrImm(0u32, rT3 (), rT2 (), 16)) in
+    let es = ei (ei es (AAddSubImm(true, false, false, rT3 (), rT2 (), 80))) (AStrImm(0u32, rT3 (), rT2 (), 32)) in
+    let es = ei (eAddr es (rT3 ()) (symPoolTids ())) (AAddSubReg(true, false, false, rT5 (), rT3 (), rT0 (), 0u32, 3u32)) in
+    let es = eAddr (ei es (AAddSubImm(true, false, false, rT1 (), 31u32, rtSlot 3))) (rT4 ()) (symWorkerEntry ()) in
+    let es = eCCall es (symPthreadCreate ()) (c4 (CReg(rT5 ())) (CReg(rT1 ())) (CReg(rT4 ())) (CReg(rT2 ()))) in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 1))) (AAddSubImm(true, false, false, rT0 (), rT0 (), 1))) (AStrImm(0u32, rT0 (), 31u32, rtSlot 1)) in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT2 (), 31u32, rtSlot 2))) (AAddSubImm(true, false, false, rT2 (), rT2 (), ctxSize ()))) (AStrImm(0u32, rT2 (), 31u32, rtSlot 2)) in
+    let es = ei es (AB(lLoop)) in
+    let es = el es lDone in
+    let es = eCCall (ei es (AAddSubImm(true, false, false, rT0 (), 31u32, rtSlot 3))) (symPthreadAttrDestroy ()) (c1 (CReg(rT0 ()))) in
+    ei (eRtUnframe es 11) ARet
+
+private def emitPoolShutdown : EmitSt -> EmitSt =
+  \es0.
+    let (lLoop, es1) = newLbl es0 in
+    let (lMerge, es2) = newLbl es1 in
+    let es = eRtFrame (eFn es2 (symPoolShutdown ())) 2 in
+    let es = ei (ei (eLoadSym es (rT0 ()) (symPoolNworkers ())) (AStrImm(0u32, rT0 (), 31u32, rtSlot 0))) (ACbz(true, false, rT0 (), lMerge)) in
+    let es = eCCall (eAddr es (rT0 ()) (symPoolMu ())) (symPthreadMutexLock ()) (c1 (CReg(rT0 ()))) in
+    let es = ei (ei (eAddr es (rT0 ()) (symPoolStop ())) (AMovImm(true, rT1 (), 1))) (AStrImm(0u32, rT1 (), rT0 (), 0)) in
+    let es = eCCall (eAddr es (rT0 ()) (symPoolCv ())) (symPthreadCondBroadcast ()) (c1 (CReg(rT0 ()))) in
+    let es = eCCall (eAddr es (rT0 ()) (symPoolMu ())) (symPthreadMutexUnlock ()) (c1 (CReg(rT0 ()))) in
+    let es = ei (ei es (AMovImm(true, rT0 (), 0))) (AStrImm(0u32, rT0 (), 31u32, rtSlot 1)) in
+    let es = el es lLoop in
+    let es = ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 1))) (ALdrImm(0u32, rT1 (), 31u32, rtSlot 0)) in
+    let es = ei (ei es (ACmpReg(true, rT0 (), rT1 (), 0u32, 0u32))) (ABCond(cHS (), lMerge)) in
+    let es = ei (eAddr es (rT2 ()) (symPoolTids ())) (ALdStReg(true, rT3 (), rT2 (), rT0 (), true)) in
+    let es = eCCall es (symPthreadJoin ()) (c2 (CReg(rT3 ())) (CImm(0))) in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 1))) (AAddSubImm(true, false, false, rT0 (), rT0 (), 1))) (AStrImm(0u32, rT0 (), 31u32, rtSlot 1)) in
+    let es = ei es (AB(lLoop)) in
+    let es = ei (el es lMerge) (ABl(symMergeStats ())) in
+    ei (eRtUnframe es 2) ARet
+
+private def emitWorkerLoop : EmitSt -> EmitSt =
+  \es0.
+    let (lLoop, es1) = newLbl es0 in
+    let (lEmpty, es2) = newLbl es1 in
+    let (lExit, es3) = newLbl es2 in
+    let es = eRtFrame (eFn es3 (symWorkerLoop ())) 1 in
+    let es = eCCall (eAddr es (rT0 ()) (symPoolMu ())) (symPthreadMutexLock ()) (c1 (CReg(rT0 ()))) in
+    let es = el es lLoop in
+    let es = ei (eLoadSym es (rT0 ()) (symPoolHead ())) (ACbz(true, false, rT0 (), lEmpty)) in
+    let es = ei (eAddr (ei es (ALdrImm(0u32, rT1 (), rT0 (), 0))) (rT2 ()) (symPoolHead ())) (AStrImm(0u32, rT1 (), rT2 (), 0)) in
+    let es = ei (ei (ei es (AMovImm(true, rT1 (), 1))) (AStrImm(0u32, rT1 (), rT0 (), 24))) (AStrImm(0u32, rT0 (), 31u32, rtSlot 0)) in
+    let es = eCCall (eAddr es (rT0 ()) (symPoolMu ())) (symPthreadMutexUnlock ()) (c1 (CReg(rT0 ()))) in
+    let es = ei (ei es (ALdrImm(0u32, 0u32, 31u32, rtSlot 0))) (ABl(symRunTask ())) in
+    let es = eCCall (eAddr es (rT0 ()) (symPoolMu ())) (symPthreadMutexLock ()) (c1 (CReg(rT0 ()))) in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 0))) (AMovImm(true, rT1 (), 2))) (AStrImm(0u32, rT1 (), rT0 (), 24)) in
+    let es = ei (eCCall (eAddr es (rT0 ()) (symPoolDoneCv ())) (symPthreadCondBroadcast ()) (c1 (CReg(rT0 ())))) (AB(lLoop)) in
+    let es = el es lEmpty in
+    let es = ei (eLoadSym es (rT0 ()) (symPoolStop ())) (ACbz(true, true, rT0 (), lExit)) in
+    let es = eCCall (eAddr (eAddr es (rT0 ()) (symPoolCv ())) (rT1 ()) (symPoolMu ())) (symPthreadCondWait ()) (c2 (CReg(rT0 ())) (CReg(rT1 ()))) in
+    let es = ei es (AB(lLoop)) in
+    let es = el es lExit in
+    let es = ei (eCCall (eAddr es (rT0 ()) (symPoolMu ())) (symPthreadMutexUnlock ()) (c1 (CReg(rT0 ())))) (ABl(symMergeStats ())) in
+    ei (eRtUnframe es 1) ARet
+
+private def emitRunTask : EmitSt -> EmitSt =
+  \es0.
+    let (lSlice, es1) = newLbl es0 in
+    let es = eFn es1 (symRunTask ()) in
+    let es = ei (ei es (ALdrImm(0u32, rT0 (), 0u32, 32))) (ACbz(true, true, rT0 (), lSlice)) in
+    let es = ei (eRtFrame es 1) (AStrImm(0u32, 0u32, 31u32, rtSlot 0)) in
+    let es = ei (ei (ei es (ALdrImm(0u32, 0u32, 0u32, 8))) (AMovImm(true, 1u32, 0))) (ALdrImm(0u32, rT0 (), 0u32, 0)) in
+    let es = ei (ei (ei es (ABr(true, rT0 ()))) (ALdrImm(0u32, rT0 (), 31u32, rtSlot 0))) (AStrImm(0u32, 0u32, rT0 (), 16)) in
+    let es = ei (eRtUnframe es 1) ARet in
+    let es = el es lSlice in
+    let es = ei (ei (ei es (ALdrImm(0u32, 1u32, 0u32, 8))) (ALdrImm(0u32, 2u32, 0u32, 16))) (AMov(true, 0u32, rT0 ())) in
+    ei es (AB(symParMapSlice ()))
+
+private def emitJoinTask : EmitSt -> EmitSt =
+  \es0.
+    let (lLoop, es1) = newLbl es0 in
+    let (lWait, es2) = newLbl es1 in
+    let (lSteal, es3) = newLbl es2 in
+    let (lUnlink, es4) = newLbl es3 in
+    let (lFound, es5) = newLbl es4 in
+    let (lUnlock, es6) = newLbl es5 in
+    let (lRet, es7) = newLbl es6 in
+    let es = ei (eRtFrame (eFn es7 (symJoinTask ())) 2) (AStrImm(0u32, 0u32, 31u32, rtSlot 0)) in
+    let es = eCCall (eAddr es (rT0 ()) (symPoolMu ())) (symPthreadMutexLock ()) (c1 (CReg(rT0 ()))) in
+    let es = el es lLoop in
+    let es = ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 0))) (ALdrImm(0u32, rT1 (), rT0 (), 24)) in
+    let es = ei (ei (eMovImm es (rT2 ()) 2) (ACmpReg(true, rT1 (), rT2 (), 0u32, 0u32))) (ABCond(cEQ (), lUnlock)) in
+    let es = ei es (ACbz(true, false, rT1 (), lSteal)) in
+    let es = ei (eLoadSym es (rT0 ()) (symPoolHead ())) (ACbz(true, false, rT0 (), lWait)) in
+    let es = ei (eAddr (ei es (ALdrImm(0u32, rT1 (), rT0 (), 0))) (rT2 ()) (symPoolHead ())) (AStrImm(0u32, rT1 (), rT2 (), 0)) in
+    let es = ei (ei (ei es (AMovImm(true, rT1 (), 1))) (AStrImm(0u32, rT1 (), rT0 (), 24))) (AStrImm(0u32, rT0 (), 31u32, rtSlot 1)) in
+    let es = eCCall (eAddr es (rT0 ()) (symPoolMu ())) (symPthreadMutexUnlock ()) (c1 (CReg(rT0 ()))) in
+    let es = ei (ei es (ALdrImm(0u32, 0u32, 31u32, rtSlot 1))) (ABl(symRunTask ())) in
+    let es = eCCall (eAddr es (rT0 ()) (symPoolMu ())) (symPthreadMutexLock ()) (c1 (CReg(rT0 ()))) in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 1))) (AMovImm(true, rT1 (), 2))) (AStrImm(0u32, rT1 (), rT0 (), 24)) in
+    let es = ei (eCCall (eAddr es (rT0 ()) (symPoolDoneCv ())) (symPthreadCondBroadcast ()) (c1 (CReg(rT0 ())))) (AB(lLoop)) in
+    let es = el es lWait in
+    let es = ei (eCCall (eAddr (eAddr es (rT0 ()) (symPoolDoneCv ())) (rT1 ()) (symPoolMu ())) (symPthreadCondWait ()) (c2 (CReg(rT0 ())) (CReg(rT1 ())))) (AB(lLoop)) in
+    let es = eAddr (el es lSteal) (rT1 ()) (symPoolHead ()) in
+    let es = el es lUnlink in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT2 (), rT1 (), 0))) (ACmpReg(true, rT2 (), rT0 (), 0u32, 0u32))) (ABCond(cEQ (), lFound)) in
+    let es = ei (ei es (AMov(true, rT1 (), rT2 ()))) (AB(lUnlink)) in
+    let es = el es lFound in
+    let es = ei (ei es (ALdrImm(0u32, rT2 (), rT0 (), 0))) (AStrImm(0u32, rT2 (), rT1 (), 0)) in
+    let es = ei (ei es (AMovImm(true, rT2 (), 1))) (AStrImm(0u32, rT2 (), rT0 (), 24)) in
+    let es = eCCall (eAddr es (rT0 ()) (symPoolMu ())) (symPthreadMutexUnlock ()) (c1 (CReg(rT0 ()))) in
+    let es = ei (ei es (ALdrImm(0u32, 0u32, 31u32, rtSlot 0))) (ABl(symRunTask ())) in
+    let es = ei (ei (ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 0))) (AMovImm(true, rT1 (), 2))) (AStrImm(0u32, rT1 (), rT0 (), 24))) (AB(lRet)) in
+    let es = eCCall (eAddr (el es lUnlock) (rT0 ()) (symPoolMu ())) (symPthreadMutexUnlock ()) (c1 (CReg(rT0 ()))) in
+    ei (eRtUnframe (el es lRet) 2) ARet
+
+private def emitParFn : EmitSt -> EmitSt =
+  \es0.
+    let (lSeq, es1) = newLbl es0 in
+    let es = eRtFrame (eFn es1 (symPar ())) 10 in
+    let es = ei (ei (ei es (AStrImm(0u32, 0u32, 31u32, rtSlot 0))) (AStrImm(0u32, 1u32, 31u32, rtSlot 1))) (AStrImm(0u32, 2u32, 31u32, rtSlot 2)) in
+    let es = ei (eLoadSym es (rT0 ()) (symPoolNworkers ())) (ACbz(true, false, rT0 (), lSeq)) in
+    let es = ei (ei es (AMov(true, 0u32, 1u32))) (ABl(symMarkMt ())) in
+    let es = ei es (AAddSubImm(true, false, false, rT0 (), 31u32, rtSlot 4)) in
+    let es = ei (ei es (ALdrImm(0u32, rT1 (), 31u32, rtSlot 1))) (AStrImm(0u32, rT1 (), rT0 (), 8)) in
+    let es = ei (ei (ei es (AMovImm(true, rT1 (), 0))) (AStrImm(0u32, rT1 (), rT0 (), 24))) (AStrImm(0u32, rT1 (), rT0 (), 32)) in
+    let es = eCCall (eAddr es (rT0 ()) (symPoolMu ())) (symPthreadMutexLock ()) (c1 (CReg(rT0 ()))) in
+    let es = eAddr (ei es (AAddSubImm(true, false, false, rT0 (), 31u32, rtSlot 4))) (rT1 ()) (symPoolHead ()) in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT2 (), rT1 (), 0))) (AStrImm(0u32, rT2 (), rT0 (), 0))) (AStrImm(0u32, rT0 (), rT1 (), 0)) in
+    let es = eCCall (eAddr es (rT0 ()) (symPoolCv ())) (symPthreadCondSignal ()) (c1 (CReg(rT0 ()))) in
+    let es = eCCall (eAddr es (rT0 ()) (symPoolMu ())) (symPthreadMutexUnlock ()) (c1 (CReg(rT0 ()))) in
+    let es = ei (ei (ei es (ALdrImm(0u32, 0u32, 31u32, rtSlot 0))) (AMovImm(true, 1u32, 0))) (ALdrImm(0u32, rT0 (), 0u32, 0)) in
+    let es = ei (ei es (ABr(true, rT0 ()))) (AStrImm(0u32, 0u32, 31u32, rtSlot 3)) in
+    let es = ei (ei es (AAddSubImm(true, false, false, 0u32, 31u32, rtSlot 4))) (ABl(symJoinTask ())) in
+    let es = ei (ei (ei es (AMovImm(true, 0u32, 2))) (ALdrImm(0u32, 1u32, 31u32, rtSlot 2))) (ABl(symAlloc ())) in
+    let es = ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 3))) (AStrImm(0u32, rT0 (), 0u32, 0)) in
+    let es = ei (ei es (ALdrImm(0u32, rT1 (), 31u32, rtSlot 6))) (AStrImm(0u32, rT1 (), 0u32, 8)) in
+    let es = ei (eRtUnframe es 10) ARet in
+    -- sequential fast path
+    let es = el es lSeq in
+    let es = ei (ei (ei es (ALdrImm(0u32, 0u32, 31u32, rtSlot 0))) (AMovImm(true, 1u32, 0))) (ALdrImm(0u32, rT0 (), 0u32, 0)) in
+    let es = ei (ei es (ABr(true, rT0 ()))) (AStrImm(0u32, 0u32, 31u32, rtSlot 3)) in
+    let es = ei (ei (ei es (ALdrImm(0u32, 0u32, 31u32, rtSlot 1))) (AMovImm(true, 1u32, 0))) (ALdrImm(0u32, rT0 (), 0u32, 0)) in
+    let es = ei (ei es (ABr(true, rT0 ()))) (AStrImm(0u32, 0u32, 31u32, rtSlot 6)) in
+    let es = ei (ei (ei es (AMovImm(true, 0u32, 2))) (ALdrImm(0u32, 1u32, 31u32, rtSlot 2))) (ABl(symAlloc ())) in
+    let es = ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 3))) (AStrImm(0u32, rT0 (), 0u32, 0)) in
+    let es = ei (ei es (ALdrImm(0u32, rT1 (), 31u32, rtSlot 6))) (AStrImm(0u32, rT1 (), 0u32, 8)) in
+    ei (eRtUnframe es 10) ARet
+
+private def emitParMapFn : EmitSt -> EmitSt =
+  \es0.
+    let (lHaveK, es1) = newLbl es0 in
+    let (lSingle, es2) = newLbl es1 in
+    let (lNoMarkXs, es3) = newLbl es2 in
+    let (lNoRem0, es4) = newLbl es3 in
+    let (lPushLoop, es5) = newLbl es4 in
+    let (lNoRemJ, es6) = newLbl es5 in
+    let (lPushDone, es7) = newLbl es6 in
+    let (lJoinLoop, es8) = newLbl es7 in
+    let (lDoneDropF, es9) = newLbl es8 in
+    let es = eRtFrame (eFn es9 (symParMap ())) 102 in
+    let es = ei (ei es (AStrImm(0u32, 0u32, 31u32, rtSlot 0))) (AStrImm(0u32, 1u32, 31u32, rtSlot 1)) in
+    let es = ei (ei es (ALogicImm(true, 0u32, rT0 (), 2u32, 0xfu64))) (AStrImm(0u32, rT0 (), 31u32, rtSlot 3)) in
+    let es = ei (ei es (AShiftImm(true, 1u32, rT1 (), 2u32, 4u32))) (AStrImm(0u32, rT1 (), 31u32, rtSlot 4)) in
+    let es = ei (ei es (ALdrImm(0u32, rT2 (), 1u32, 0))) (AStrImm(0u32, rT2 (), 31u32, rtSlot 5)) in
+    let es = ei (ei (ei es (AMov(true, 0u32, rT2 ()))) (AMov(true, 1u32, rT1 ()))) (ABl(symArrayAlloc ())) in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT2 (), 31u32, rtSlot 5))) (AStrImm(0u32, rT2 (), 0u32, 0))) (AStrImm(0u32, 0u32, 31u32, rtSlot 2)) in
+    let es = ei es (ACbz(true, false, rT2 (), lDoneDropF)) in
+    let es = ei (eLoadSym es (rT0 ()) (symPoolNworkers ())) (AAddSubImm(true, false, false, rT0 (), rT0 (), 1)) in
+    let es = ei (ei es (ACmpReg(true, rT2 (), rT0 (), 0u32, 0u32))) (ABCond(cHS (), lHaveK)) in
+    let es = ei es (AMov(true, rT0 (), rT2 ())) in
+    let es = ei (el es lHaveK) (AStrImm(0u32, rT0 (), 31u32, rtSlot 6)) in
+    let es = ei (ei (eMovImm es (rT1 ()) 1) (ACmpReg(true, rT0 (), rT1 (), 0u32, 0u32))) (ABCond(cEQ (), lSingle)) in
+    -- mark f MT, and xs MT if EPtr
+    let es = ei (ei es (ALdrImm(0u32, 0u32, 31u32, rtSlot 0))) (ABl(symMarkMt ())) in
+    let es = ei (ei (ei (eMovImm (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 3))) (rT1 ()) 2) (ACmpReg(true, rT0 (), rT1 (), 0u32, 0u32))) (ABCond(cNE (), lNoMarkXs))) (ALdrImm(0u32, 0u32, 31u32, rtSlot 1)) in
+    let es = ei es (ABl(symMarkMt ())) in
+    let es = el es lNoMarkXs in
+    -- chunk = len / k, rem = len - chunk * k
+    let es = ei (ei es (ALdrImm(0u32, rT3 (), 31u32, rtSlot 5))) (ALdrImm(0u32, rT4 (), 31u32, rtSlot 6)) in
+    let es = ei (ei es (ADiv(false, rT5 (), rT3 (), rT4 ()))) (AStrImm(0u32, rT5 (), 31u32, rtSlot 7)) in
+    let es = ei (ei es (AMsub(rT1 (), rT5 (), rT4 (), rT3 ()))) (AStrImm(0u32, rT1 (), 31u32, rtSlot 8)) in
+    let es = ei (ei es (AMov(true, rT2 (), rT5 ()))) (ACbz(true, false, rT1 (), lNoRem0)) in
+    let es = ei es (AAddSubImm(true, false, false, rT2 (), rT2 (), 1)) in
+    let es = ei (el es lNoRem0) (AStrImm(0u32, rT2 (), 31u32, rtSlot 10)) in
+    -- push tasks 1..k-1
+    let es = eCCall (eAddr es (rT0 ()) (symPoolMu ())) (symPthreadMutexLock ()) (c1 (CReg(rT0 ()))) in
+    let es = ei (ei (ei es (AMovImm(true, rT0 (), 1))) (AStrImm(0u32, rT0 (), 31u32, rtSlot 9))) (ALdrImm(0u32, rT1 (), 31u32, rtSlot 10)) in
+    let es = ei es (AAddSubImm(true, false, false, rT2 (), 31u32, rtSlot 11)) in
+    let es = el es lPushLoop in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT3 (), 31u32, rtSlot 6))) (ACmpReg(true, rT0 (), rT3 (), 0u32, 0u32))) (ABCond(cHS (), lPushDone)) in
+    let es = ei (ei es (ALdrImm(0u32, rT3 (), 31u32, rtSlot 7))) (ALdrImm(0u32, rT4 (), 31u32, rtSlot 8)) in
+    let es = ei (ei es (ACmpReg(true, rT0 (), rT4 (), 0u32, 0u32))) (ABCond(cHS (), lNoRemJ)) in
+    let es = ei es (AAddSubImm(true, false, false, rT3 (), rT3 (), 1)) in
+    let es = ei (el es lNoRemJ) (AAddSubReg(true, false, false, rT4 (), rT1 (), rT3 (), 0u32, 0u32)) in
+    let es = ei (ei es (AStrImm(0u32, rT1 (), rT2 (), 8))) (AStrImm(0u32, rT4 (), rT2 (), 16)) in
+    let es = ei (ei es (AMovImm(true, rT5 (), 0))) (AStrImm(0u32, rT5 (), rT2 (), 24)) in
+    let es = ei (ei es (AAddSubImm(true, false, false, rT5 (), 31u32, rtSlot 0))) (AStrImm(0u32, rT5 (), rT2 (), 32)) in
+    let es = ei (ei (ei (eAddr es (rT5 ()) (symPoolHead ())) (ALdrImm(0u32, rT3 (), rT5 (), 0))) (AStrImm(0u32, rT3 (), rT2 (), 0))) (AStrImm(0u32, rT2 (), rT5 (), 0)) in
+    let es = ei (ei (ei (ei es (AMov(true, rT1 (), rT4 ()))) (AAddSubImm(true, false, false, rT2 (), rT2 (), 48))) (AAddSubImm(true, false, false, rT0 (), rT0 (), 1))) (AB(lPushLoop)) in
+    let es = el es lPushDone in
+    let es = eCCall (eAddr es (rT0 ()) (symPoolCv ())) (symPthreadCondBroadcast ()) (c1 (CReg(rT0 ()))) in
+    let es = eCCall (eAddr es (rT0 ()) (symPoolMu ())) (symPthreadMutexUnlock ()) (c1 (CReg(rT0 ()))) in
+    -- chunk 0 on current thread
+    let es = ei (ei (ei (ei es (AAddSubImm(true, false, false, 0u32, 31u32, rtSlot 0))) (AMovImm(true, 1u32, 0))) (ALdrImm(0u32, 2u32, 31u32, rtSlot 10))) (ABl(symParMapSlice ())) in
+    -- join tasks
+    let es = ei (ei es (AMovImm(true, rT0 (), 1))) (AStrImm(0u32, rT0 (), 31u32, rtSlot 9)) in
+    let es = ei (ei es (AAddSubImm(true, false, false, rT1 (), 31u32, rtSlot 11))) (AStrImm(0u32, rT1 (), 31u32, rtSlot 10)) in
+    let es = el es lJoinLoop in
+    let es = ei (ei (ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 9))) (ALdrImm(0u32, rT1 (), 31u32, rtSlot 6))) (ACmpReg(true, rT0 (), rT1 (), 0u32, 0u32))) (ABCond(cHS (), lDoneDropF)) in
+    let es = ei (ei es (ALdrImm(0u32, 0u32, 31u32, rtSlot 10))) (ABl(symJoinTask ())) in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 9))) (AAddSubImm(true, false, false, rT0 (), rT0 (), 1))) (AStrImm(0u32, rT0 (), 31u32, rtSlot 9)) in
+    let es = ei (ei (ei (ei es (ALdrImm(0u32, rT1 (), 31u32, rtSlot 10))) (AAddSubImm(true, false, false, rT1 (), rT1 (), 48))) (AStrImm(0u32, rT1 (), 31u32, rtSlot 10))) (AB(lJoinLoop)) in
+    -- single chunk
+    let es = el es lSingle in
+    let es = ei (ei (ei (ei es (AAddSubImm(true, false, false, 0u32, 31u32, rtSlot 0))) (AMovImm(true, 1u32, 0))) (ALdrImm(0u32, 2u32, 31u32, rtSlot 5))) (ABl(symParMapSlice ())) in
+    -- done: drop f, return out
+    let es = el es lDoneDropF in
+    let es = ei (ei (ei es (ALdrImm(0u32, 0u32, 31u32, rtSlot 0))) (ABl(symDrop ()))) (ALdrImm(0u32, 0u32, 31u32, rtSlot 2)) in
+    ei (eRtUnframe es 102) ARet
+
+private def emitParMapSlice : EmitSt -> EmitSt =
+  \es0.
+    let (lLoop, es1) = newLbl es0 in
+    let (lU32, es2) = newLbl es1 in
+    let (lI32, es3) = newLbl es2 in
+    let (lU8, es4) = newLbl es3 in
+    let (lI8, es5) = newLbl es4 in
+    let (lCall, es6) = newLbl es5 in
+    let (lOut4, es7) = newLbl es6 in
+    let (lOut1, es8) = newLbl es7 in
+    let (lNext, es9) = newLbl es8 in
+    let (lDone, es10) = newLbl es9 in
+    let es = eRtFrame (eFn es10 (symParMapSlice ())) 3 in
+    let es = ei (ei (ei es (AStrImm(0u32, 0u32, 31u32, rtSlot 0))) (AStrImm(0u32, 1u32, 31u32, rtSlot 1))) (AStrImm(0u32, 2u32, 31u32, rtSlot 2)) in
+    let es = el es lLoop in
+    let es = ei (ei (ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 1))) (ALdrImm(0u32, rT1 (), 31u32, rtSlot 2))) (ACmpReg(true, rT0 (), rT1 (), 0u32, 0u32))) (ABCond(cHS (), lDone)) in
+    let es = ei (ei es (ALdrImm(0u32, rT2 (), 31u32, rtSlot 0))) (ALdrImm(0u32, 0u32, rT2 (), 0)) in
+    let es = eIncRef es 0u32 (rT3 ()) (rT4 ()) (rT5 ()) in
+    let es = ei (ei es (ALdrImm(0u32, rT3 (), rT2 (), 8))) (ALdrImm(0u32, rT4 (), rT2 (), 24)) in
+    let es = ei es (ACbz(true, false, rT4 (), lU32)) in
+    let es = ei (ei (eMovImm es (rT5 ()) 4) (ACmpReg(true, rT4 (), rT5 (), 0u32, 0u32))) (ABCond(cEQ (), lI32)) in
+    let es = ei (ei (eMovImm es (rT5 ()) 3) (ACmpReg(true, rT4 (), rT5 (), 0u32, 0u32))) (ABCond(cEQ (), lU8)) in
+    let es = ei (ei (eMovImm es (rT5 ()) 7) (ACmpReg(true, rT4 (), rT5 (), 0u32, 0u32))) (ABCond(cEQ (), lI8)) in
+    let es = ei (ei es (AAddSubReg(true, false, false, rT5 (), rT3 (), rT0 (), 0u32, 3u32))) (ALdrImm(0u32, 1u32, rT5 (), 16)) in
+    let es = ei (ei (eMovImm es (rT5 ()) 2) (ACmpReg(true, rT4 (), rT5 (), 0u32, 0u32))) (ABCond(cNE (), lCall)) in
+    let es = ei (eIncRef es 1u32 (rT3 ()) (rT4 ()) (rT5 ())) (AB(lCall)) in
+    let es = ei (ei (ei (el es lU32) (AAddSubReg(true, false, false, rT5 (), rT3 (), rT0 (), 0u32, 2u32))) (ALdrImm(1u32, 1u32, rT5 (), 16))) (AB(lCall)) in
+    let es = ei (ei (ei (el es lI32) (AAddSubReg(true, false, false, rT5 (), rT3 (), rT0 (), 0u32, 2u32))) (ALdrImm(2u32, 1u32, rT5 (), 16))) (AB(lCall)) in
+    let es = ei (ei (ei (el es lU8) (AAddSubReg(true, false, false, rT5 (), rT3 (), rT0 (), 0u32, 0u32))) (ALdrImm(3u32, 1u32, rT5 (), 16))) (AB(lCall)) in
+    let es = ei (ei (el es lI8) (AAddSubReg(true, false, false, rT5 (), rT3 (), rT0 (), 0u32, 0u32))) (ALdrImm(4u32, 1u32, rT5 (), 16)) in
+    let es = ei (ei (el es lCall) (ALdrImm(0u32, rT0 (), 0u32, 0))) (ABr(true, rT0 ())) in
+    let es = ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 1))) (ALdrImm(0u32, rT2 (), 31u32, rtSlot 0)) in
+    let es = ei (ei es (ALdrImm(0u32, rT3 (), rT2 (), 16))) (ALdrImm(0u32, rT4 (), rT2 (), 32)) in
+    let es = ei es (ACbz(true, false, rT4 (), lOut4)) in
+    let es = ei (ei (eMovImm es (rT5 ()) 3) (ACmpReg(true, rT4 (), rT5 (), 0u32, 0u32))) (ABCond(cEQ (), lOut1)) in
+    let es = ei (ei (ei es (AAddSubReg(true, false, false, rT5 (), rT3 (), rT0 (), 0u32, 3u32))) (AStrImm(0u32, 0u32, rT5 (), 16))) (AB(lNext)) in
+    let es = ei (ei (ei (el es lOut4) (AAddSubReg(true, false, false, rT5 (), rT3 (), rT0 (), 0u32, 2u32))) (AStrImm(1u32, 0u32, rT5 (), 16))) (AB(lNext)) in
+    let es = ei (ei (el es lOut1) (AAddSubReg(true, false, false, rT5 (), rT3 (), rT0 (), 0u32, 0u32))) (AStrImm(3u32, 0u32, rT5 (), 16)) in
+    let es = ei (ei (ei (el es lNext) (AAddSubImm(true, false, false, rT0 (), rT0 (), 1))) (AStrImm(0u32, rT0 (), 31u32, rtSlot 1))) (AB(lLoop)) in
+    ei (eRtUnframe (el es lDone) 3) ARet
+
+private def emitSpawnFn : EmitSt -> EmitSt =
+  \es0.
+    let es = eRtFrame (eFn es0 (symSpawn ())) 10 in
+    let es = ei (ei es (AStrImm(0u32, 0u32, 31u32, rtSlot 0))) (ABl(symMarkMt ())) in
+    let es = ei (eCCall es (symCalloc ()) (c2 (CImm(1)) (CImm(640)))) (ACbz(true, false, 0u32, symPanicOom ())) in
+    let es = ei es (AStrImm(0u32, 0u32, 31u32, rtSlot 1)) in
+    let es = ei (eMovImm es (rT0 ()) (-1)) (AStrImm(0u32, rT0 (), 0u32, 16)) in
+    let es = ei (ei es (AAddSubImm(true, false, false, rT0 (), 0u32, 80))) (AStrImm(0u32, rT0 (), 0u32, 32)) in
+    let es = ei (ei es (ALdrImm(0u32, rT1 (), 31u32, rtSlot 0))) (AStrImm(0u32, rT1 (), 0u32, 616)) in
+    let es = eCCall (ei es (AAddSubImm(true, false, false, rT0 (), 31u32, rtSlot 2))) (symPthreadAttrInit ()) (c1 (CReg(rT0 ()))) in
+    let es = eCCall (ei es (AAddSubImm(true, false, false, rT0 (), 31u32, rtSlot 2))) (symPthreadAttrSetStack ()) (c2 (CReg(rT0 ())) (CImm(8388608))) in
+    let es = ei es (ALdrImm(0u32, 0u32, 31u32, rtSlot 1)) in
+    let es = ei (ei es (AAddSubImm(true, false, false, rT2 (), 0u32, 608))) (AAddSubImm(true, false, false, rT1 (), 31u32, rtSlot 2)) in
+    let es = eCCall (eAddr es (rT3 ()) (symSpawnEntry ())) (symPthreadCreate ()) (c4 (CReg(rT2 ())) (CReg(rT1 ())) (CReg(rT3 ())) (CReg(0u32))) in
+    let es = eCCall (ei es (AAddSubImm(true, false, false, rT0 (), 31u32, rtSlot 2))) (symPthreadAttrDestroy ()) (c1 (CReg(rT0 ()))) in
+    ei (eRtUnframe (ei es (ALdrImm(0u32, 0u32, 31u32, rtSlot 1))) 10) ARet
+
+private def emitSpawnBody : EmitSt -> EmitSt =
+  \es0.
+    let es = eRtFrame (eFn es0 (symSpawnBody ())) 0 in
+    let es = ei (ei (ei (eRtAddr es (symHeapPtr ()) 0 (rT0 ())) (ALdrImm(0u32, 0u32, rT0 (), 616))) (AMovImm(true, 1u32, 0))) (ALdrImm(0u32, rT1 (), 0u32, 0)) in
+    let es = ei (ei (eRtAddr (ei es (ABr(true, rT1 ()))) (symHeapPtr ()) 0 (rT0 ())) (AStrImm(0u32, 0u32, rT0 (), 624))) (ABl(symMergeStats ())) in
+    ei (eRtUnframe es 0) ARet
+
+private def emitJoinFn : EmitSt -> EmitSt =
+  \es0.
+    let es = eRtFrame (eFn es0 (symJoin ())) 2 in
+    let es = ei (ei es (AStrImm(0u32, 0u32, 31u32, rtSlot 0))) (ALdrImm(0u32, rT0 (), 0u32, 608)) in
+    let es = eCCall es (symPthreadJoin ()) (c2 (CReg(rT0 ())) (CImm(0))) in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 0))) (ALdrImm(0u32, rT1 (), rT0 (), 624))) (AStrImm(0u32, rT1 (), 31u32, rtSlot 1)) in
+    let es = ei (eCCall es (symFree ()) (c1 (CReg(rT0 ())))) (ALdrImm(0u32, 0u32, 31u32, rtSlot 1)) in
+    ei (eRtUnframe es 2) ARet
+
+private def emitChanNew : EmitSt -> EmitSt =
+  \es0.
+    let es = ei (eRtFrame (eFn es0 (symChanNew ())) 2) (AStrImm(0u32, 0u32, 31u32, rtSlot 0)) in
+    let es = ei (eCCall es (symCalloc ()) (c2 (CImm(1)) (CImm(176)))) (ACbz(true, false, 0u32, symPanicOom ())) in
+    let es = eCCall (ei es (AStrImm(0u32, 0u32, 31u32, rtSlot 1))) (symPthreadMutexInit ()) (c2 (CReg(0u32)) (CImm(0))) in
+    let es = eCCall (ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 1))) (AAddSubImm(true, false, false, rT0 (), rT0 (), 64))) (symPthreadCondInit ()) (c2 (CReg(rT0 ())) (CImm(0))) in
+    let es = ei (eCCall es (symMalloc ()) (c1 (CImm(128)))) (ACbz(true, false, 0u32, symPanicOom ())) in
+    let es = ei (ei (ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 1))) (AStrImm(0u32, 0u32, rT0 (), 128))) (AMovImm(true, rT1 (), 16))) (AStrImm(0u32, rT1 (), rT0 (), 136)) in
+    let es = ei (ei (ei es (AMovImm(true, 0u32, 2))) (ALdrImm(0u32, 1u32, 31u32, rtSlot 0))) (ABl(symAlloc ())) in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 1))) (AStrImm(0u32, rT0 (), 0u32, 0))) (AStrImm(0u32, rT0 (), 0u32, 8)) in
+    ei (eRtUnframe es 2) ARet
+
+private def emitChanSend : EmitSt -> EmitSt =
+  \es0.
+    let (lNoMark, es1) = newLbl es0 in
+    let (lCopy, es2) = newLbl es1 in
+    let (lCopied, es3) = newLbl es2 in
+    let (lRoom, es4) = newLbl es3 in
+    let es = eRtFrame (eFn es4 (symChanSend ())) 4 in
+    let es = ei (ei es (AStrImm(0u32, 0u32, 31u32, rtSlot 0))) (AStrImm(0u32, 1u32, 31u32, rtSlot 1)) in
+    let es = ei (ei (ei es (ACbz(true, false, 2u32, lNoMark))) (AMov(true, 0u32, 1u32))) (ABl(symMarkMt ())) in
+    let es = eCCall (ei (el es lNoMark) (ALdrImm(0u32, rT0 (), 31u32, rtSlot 0))) (symPthreadMutexLock ()) (c1 (CReg(rT0 ()))) in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 0))) (ALdrImm(0u32, rT1 (), rT0 (), 136))) (ALdrImm(0u32, rT2 (), rT0 (), 152)) in
+    let es = ei (ei es (ACmpReg(true, rT2 (), rT1 (), 0u32, 0u32))) (ABCond(cLO (), lRoom)) in
+    let es = ei (ei (ei es (AShiftImm(true, 0u32, rT3 (), rT1 (), 1u32))) (AStrImm(0u32, rT3 (), 31u32, rtSlot 2))) (AShiftImm(true, 0u32, rT4 (), rT3 (), 3u32)) in
+    let es = ei (eCCall es (symMalloc ()) (c1 (CReg(rT4 ())))) (ACbz(true, false, 0u32, symPanicOom ())) in
+    let es = ei (ei es (AStrImm(0u32, 0u32, 31u32, rtSlot 3))) (ALdrImm(0u32, rT0 (), 31u32, rtSlot 0)) in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT1 (), rT0 (), 128))) (ALdrImm(0u32, rT2 (), rT0 (), 136))) (AAddSubImm(true, true, false, rT2 (), rT2 (), 1)) in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT3 (), rT0 (), 144))) (ALdrImm(0u32, rT4 (), rT0 (), 152))) (AMovImm(true, rT5 (), 0)) in
+    let es = el es lCopy in
+    let es = ei (ei es (ACmpReg(true, rT5 (), rT4 (), 0u32, 0u32))) (ABCond(cHS (), lCopied)) in
+    let es = ei (ei es (AAddSubReg(true, false, false, 1u32, rT3 (), rT5 (), 0u32, 0u32))) (ALogicReg(true, 0u32, 1u32, 1u32, rT2 ())) in
+    let es = ei (ei es (ALdStReg(true, 2u32, rT1 (), 1u32, true))) (ALdStReg(false, 2u32, 0u32, rT5 (), true)) in
+    let es = ei (ei es (AAddSubImm(true, false, false, rT5 (), rT5 (), 1))) (AB(lCopy)) in
+    let es = eCCall (el es lCopied) (symFree ()) (c1 (CReg(rT1 ()))) in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 0))) (ALdrImm(0u32, rT1 (), 31u32, rtSlot 3))) (ALdrImm(0u32, rT2 (), 31u32, rtSlot 2)) in
+    let es = ei (ei (ei (ei es (AStrImm(0u32, rT1 (), rT0 (), 128))) (AStrImm(0u32, rT2 (), rT0 (), 136))) (AMovImm(true, rT3 (), 0))) (AStrImm(0u32, rT3 (), rT0 (), 144)) in
+    let es = el es lRoom in
+    let es = ei (ei (ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 0))) (ALdrImm(0u32, rT1 (), rT0 (), 128))) (ALdrImm(0u32, rT2 (), rT0 (), 136))) (AAddSubImm(true, true, false, rT2 (), rT2 (), 1)) in
+    let es = ei (ei es (ALdrImm(0u32, rT3 (), rT0 (), 144))) (ALdrImm(0u32, rT4 (), rT0 (), 152)) in
+    let es = ei (ei es (AAddSubReg(true, false, false, rT3 (), rT3 (), rT4 (), 0u32, 0u32))) (ALogicReg(true, 0u32, rT3 (), rT3 (), rT2 ())) in
+    let es = ei (ei es (ALdrImm(0u32, rT5 (), 31u32, rtSlot 1))) (ALdStReg(false, rT5 (), rT1 (), rT3 (), true)) in
+    let es = ei (ei es (AAddSubImm(true, false, false, rT4 (), rT4 (), 1))) (AStrImm(0u32, rT4 (), rT0 (), 152)) in
+    let es = eCCall (ei es (AAddSubImm(true, false, false, rT1 (), rT0 (), 64))) (symPthreadCondSignal ()) (c1 (CReg(rT1 ()))) in
+    let es = eCCall (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 0))) (symPthreadMutexUnlock ()) (c1 (CReg(rT0 ()))) in
+    ei (eRtUnframe (ei es (ALdrImm(0u32, 0u32, 31u32, rtSlot 0))) 4) ARet
+
+private def emitChanClose : EmitSt -> EmitSt =
+  \es0.
+    let es = ei (eRtFrame (eFn es0 (symChanClose ())) 1) (AStrImm(0u32, 0u32, 31u32, rtSlot 0)) in
+    let es = eCCall es (symPthreadMutexLock ()) (c1 (CReg(0u32))) in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 0))) (AMovImm(true, rT1 (), 1))) (AStrImm(0u32, rT1 (), rT0 (), 160)) in
+    let es = eCCall (ei es (AAddSubImm(true, false, false, rT1 (), rT0 (), 64))) (symPthreadCondBroadcast ()) (c1 (CReg(rT1 ()))) in
+    let es = eCCall (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 0))) (symPthreadMutexUnlock ()) (c1 (CReg(rT0 ()))) in
+    ei (eRtUnframe (ei es (AMovImm(true, 0u32, 0))) 1) ARet
+
+private def emitChanRecv : EmitSt -> EmitSt =
+  \es0.
+    let (lLoop, es1) = newLbl es0 in
+    let (lGot, es2) = newLbl es1 in
+    let (lClosed, es3) = newLbl es2 in
+    let es = eRtFrame (eFn es3 (symChanRecv ())) 5 in
+    let es = ei (ei (ei (ei es (AStrImm(0u32, 0u32, 31u32, rtSlot 0))) (AStrImm(0u32, 1u32, 31u32, rtSlot 1))) (AStrImm(0u32, 2u32, 31u32, rtSlot 2))) (AStrImm(0u32, rT4 (), 31u32, rtSlot 3)) in
+    let es = eCCall es (symPthreadMutexLock ()) (c1 (CReg(0u32))) in
+    let es = el es lLoop in
+    let es = ei (ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 0))) (ALdrImm(0u32, rT1 (), rT0 (), 152))) (ACbz(true, true, rT1 (), lGot)) in
+    let es = ei (ei es (ALdrImm(0u32, rT2 (), rT0 (), 160))) (ACbz(true, true, rT2 (), lClosed)) in
+    let es = ei (eCCall (ei es (AAddSubImm(true, false, false, rT1 (), rT0 (), 64))) (symPthreadCondWait ()) (c2 (CReg(rT1 ())) (CReg(rT0 ())))) (AB(lLoop)) in
+    let es = el es lGot in
+    let es = ei (ei es (ALdrImm(0u32, rT2 (), rT0 (), 128))) (ALdrImm(0u32, rT3 (), rT0 (), 144)) in
+    let es = ei (ei es (ALdStReg(true, rT4 (), rT2 (), rT3 (), true))) (AStrImm(0u32, rT4 (), 31u32, rtSlot 4)) in
+    let es = ei (ei (ei (ei es (ALdrImm(0u32, rT5 (), rT0 (), 136))) (AAddSubImm(true, true, false, rT5 (), rT5 (), 1))) (AAddSubImm(true, false, false, rT3 (), rT3 (), 1))) (ALogicReg(true, 0u32, rT3 (), rT3 (), rT5 ())) in
+    let es = ei (ei (ei es (AStrImm(0u32, rT3 (), rT0 (), 144))) (AAddSubImm(true, true, false, rT1 (), rT1 (), 1))) (AStrImm(0u32, rT1 (), rT0 (), 152)) in
+    let es = eCCall es (symPthreadMutexUnlock ()) (c1 (CReg(rT0 ()))) in
+    let es = ei (ei (ei es (AMovImm(true, 0u32, 2))) (ALdrImm(0u32, 1u32, 31u32, rtSlot 3))) (ABl(symAlloc ())) in
+    let es = ei (ei (ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 4))) (AStrImm(0u32, rT0 (), 0u32, 0))) (ALdrImm(0u32, rT1 (), 31u32, rtSlot 0))) (AStrImm(0u32, rT1 (), 0u32, 8)) in
+    let es = ei (ei (ei (ei es (AStrImm(0u32, 0u32, 31u32, rtSlot 4))) (AMovImm(true, 0u32, 1))) (ALdrImm(0u32, 1u32, 31u32, rtSlot 2))) (ABl(symAlloc ())) in
+    let es = ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 4))) (AStrImm(0u32, rT0 (), 0u32, 0)) in
+    let es = ei (eRtUnframe es 5) ARet in
+    let es = el es lClosed in
+    let es = eCCall es (symPthreadMutexUnlock ()) (c1 (CReg(rT0 ()))) in
+    let es = eCCall (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 0))) (symPthreadMutexDestroy ()) (c1 (CReg(rT0 ()))) in
+    let es = eCCall (ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 0))) (AAddSubImm(true, false, false, rT1 (), rT0 (), 64))) (symPthreadCondDestroy ()) (c1 (CReg(rT1 ()))) in
+    let es = eCCall (ei (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 0))) (ALdrImm(0u32, rT1 (), rT0 (), 128))) (symFree ()) (c1 (CReg(rT1 ()))) in
+    let es = eCCall (ei es (ALdrImm(0u32, rT0 (), 31u32, rtSlot 0))) (symFree ()) (c1 (CReg(rT0 ()))) in
+    let es = ei (ei (ei es (AMovImm(true, 0u32, 0))) (ALdrImm(0u32, 1u32, 31u32, rtSlot 1))) (ABl(symAlloc ())) in
+    ei (eRtUnframe es 5) ARet
+
+-- Effect dispatch (_keel_perform: handlers, IO, Input, Files) & panics ------------------------
+-- Operation numbers (from checker.builtinEffects):
+--   0=out, 1=putc, 2=getc, 3..6=MMIO, 7..9=Hart, 10..11=cells,
+--   12=openFile, 13=readByte, 14=closeFile, 15=createFile, 16=appendFile, 17=writeBytes, 18=readAllBytes,
+--   19..27=Net (tcpListen..clockMs)
+
+private def emitPerform : EmitSt ->{Diverge} EmitSt =
+  \es0.
+    let (lFrame, es1) = newLbl es0 in
+    let (lScan, es2) = newLbl es1 in
+    let (lNext, es3) = newLbl es2 in
+    let (lFound, es4) = newLbl es3 in
+    let (lCall, es5) = newLbl es4 in
+    let (lMachine, es6) = newLbl es5 in
+    let (lPutc, es7) = newLbl es6 in
+    let (lGetc, es8) = newLbl es7 in
+    let (lOpen, es9) = newLbl es8 in
+    let (lCreate, es10) = newLbl es9 in
+    let (lAppend, es11) = newLbl es10 in
+    let (lOpenPath, es12) = newLbl es11 in
+    let (lOpenCopy, es13) = newLbl es12 in
+    let (lOpenCopied, es14) = newLbl es13 in
+    let (lRead, es15) = newLbl es14 in
+    let (lReadAll, es16) = newLbl es15 in
+    let (lReadAllDone, es17) = newLbl es16 in
+    let (lClose, es18) = newLbl es17 in
+    let (lWrite, es19) = newLbl es18 in
+    let (lWriteDone, es20) = newLbl es19 in
+    let (lNet, es20b) = newLbl es20 in
+    let (sFmtOut, es21) = internLit es20b "%lld\n" in
+    let (sRb, es22) = internLit es21 "rb" in
+    let (sWb, es23) = internLit es22 "wb" in
+    let (sAb, es24) = internLit es23 "ab" in
+    let es = eFn es24 (symPerform ()) in
+    let es = ei (ei es (ALdpStp(false, 1u32, 29u32, 30u32, 31u32, -32))) (AMovSp(29u32, 31u32)) in
+    let es = if esPar es then ei es (ALdrImm(0u32, 10u32, 28u32, 40))
+             else ei (eAddr es 9u32 (symHandlers ())) (ALdrImm(0u32, 10u32, 9u32, 0)) in
+    let es = ei es (AStrImm(0u32, 10u32, 31u32, 16)) in
+    let es = ei (el es lFrame) (ACbz(true, false, 10u32, lMachine)) in
+    let es = ei (ei es (ALdrImm(0u32, 11u32, 10u32, 8))) (AAddSubImm(true, false, false, 12u32, 10u32, 16)) in
+    let es = ei (el es lScan) (ACbz(true, false, 11u32, lNext)) in
+    let es = ei (ei (ei es (ALdrImm(0u32, 13u32, 12u32, 0))) (ACmpReg(true, 13u32, 0u32, 0u32, 0u32))) (ABCond(cEQ (), lFound)) in
+    let es = ei (ei (ei es (AAddSubImm(true, false, false, 12u32, 12u32, 16))) (AAddSubImm(true, true, false, 11u32, 11u32, 1))) (AB(lScan)) in
+    let es = ei (ei (el es lNext) (ALdrImm(0u32, 10u32, 10u32, 0))) (AB(lFrame)) in
+    let es = ei (el es lFound) (ALdrImm(0u32, 14u32, 10u32, 0)) in
+    let es = if esPar es then ei es (AStrImm(0u32, 14u32, 28u32, 40)) else ei es (AStrImm(0u32, 14u32, 9u32, 0)) in
+    let es = ei (ei (ei es (ALdrImm(0u32, 0u32, 12u32, 8))) (ALdrImm(1u32, 15u32, 0u32, -8))) (ATbz(true, 15u32, 31u32, lCall)) in
+    let es = if esPar es then
+        let (lMt, esA) = newLbl es in
+        let esB = ei esA (ATbz(true, 15u32, 30u32, lMt)) in
+        let esC = ei (ei (ei esB (AAddSubImm(false, false, false, 15u32, 15u32, 1024))) (AStrImm(1u32, 15u32, 0u32, -8))) (AB(lCall)) in
+        ei (ei (el esC lMt) (AMov(true, 16u32, 0u32))) (ABl(symDupMt ()))
+      else ei (ei es (AAddSubImm(false, false, false, 15u32, 15u32, 1024))) (AStrImm(1u32, 15u32, 0u32, -8)) in
+    let es = ei (ei (el es lCall) (ALdrImm(0u32, 16u32, 0u32, 0))) (ABr(true, 16u32)) in
+    let es = ei es (ALdrImm(0u32, 10u32, 31u32, 16)) in
+    let es = if esPar es then ei es (AStrImm(0u32, 10u32, 28u32, 40)) else ei (eAddr es 9u32 (symHandlers ())) (AStrImm(0u32, 10u32, 9u32, 0)) in
+    let es = ei (ei es (ALdpStp(true, 2u32, 29u32, 30u32, 31u32, 32))) ARet in
+    -- machine dispatch
+    let es = el es lMachine in
+    let es = ei (ei es (ACmpImm(true, false, 0u32, 1))) (ABCond(cEQ (), lPutc)) in
+    let es = ei (ei es (ACmpImm(true, false, 0u32, 2))) (ABCond(cEQ (), lGetc)) in
+    let es = ei (ei es (ACmpImm(true, false, 0u32, 12))) (ABCond(cEQ (), lOpen)) in
+    let es = ei (ei es (ACmpImm(true, false, 0u32, 13))) (ABCond(cEQ (), lRead)) in
+    let es = ei (ei es (ACmpImm(true, false, 0u32, 14))) (ABCond(cEQ (), lClose)) in
+    let es = ei (ei es (ACmpImm(true, false, 0u32, 15))) (ABCond(cEQ (), lCreate)) in
+    let es = ei (ei es (ACmpImm(true, false, 0u32, 16))) (ABCond(cEQ (), lAppend)) in
+    let es = ei (ei es (ACmpImm(true, false, 0u32, 17))) (ABCond(cEQ (), lWrite)) in
+    let es = ei (ei es (ACmpImm(true, false, 0u32, 18))) (ABCond(cEQ (), lReadAll)) in
+    let es = ei (ei es (ACmpImm(true, false, 0u32, 19))) (ABCond(cHS (), lNet)) in
+    let es = ei es (ACbz(true, true, 0u32, symPanicUnhandled ())) in
+    -- out (op 0)
+    let es = ei (ei es (AAddSubImm(true, true, false, 31u32, 31u32, 16))) (AStrImm(0u32, 1u32, 31u32, 0)) in
+    let es = ei (eAddr es 0u32 sFmtOut) (ABl(symPrintf ())) in
+    let es = ei (ei (ei (ei es (AAddSubImm(true, false, false, 31u32, 31u32, 16))) (AMovImm(true, 0u32, 0))) (ALdpStp(true, 2u32, 29u32, 30u32, 31u32, 32))) ARet in
+    -- putc (op 1)
+    let es = ei (ei (el es lPutc) (AMov(true, 0u32, 1u32))) (ABl(symPutchar ())) in
+    let es = ei (ei (ei es (AMovImm(true, 0u32, 0))) (ALdpStp(true, 2u32, 29u32, 30u32, 31u32, 32))) ARet in
+    -- getc (op 2)
+    let es = ei (ei (el es lGetc) (ABl(symGetchar ()))) (ASxt(31u32, 0u32, 0u32)) in
+    let es = ei (ei es (ALdpStp(true, 2u32, 29u32, 30u32, 31u32, 32))) ARet in
+    -- openFile / createFile / appendFile
+    let es = ei (eAddr (el es lOpen) 15u32 sRb) (AB(lOpenPath)) in
+    let es = ei (eAddr (el es lCreate) 15u32 sWb) (AB(lOpenPath)) in
+    let es = ei (eAddr (el es lAppend) 15u32 sAb) (AB(lOpenPath)) in
+    let es = el es lOpenPath in
+    let es = ei (ei es (AStrImm(0u32, 1u32, 29u32, 16))) (ALdrImm(0u32, 9u32, 1u32, 0)) in
+    let es = ei (ei (ei es (AAddSubImm(true, false, false, 10u32, 9u32, 16))) (ALogicImm(true, 0u32, 10u32, 10u32, 0xfffffffffffffff0u64))) (ASubSpReg(10u32)) in
+    let es = ei es (AMovImm(true, 11u32, 0)) in
+    let es = el es lOpenCopy in
+    let es = ei (ei es (ACmpReg(true, 11u32, 9u32, 0u32, 0u32))) (ABCond(cHS (), lOpenCopied)) in
+    let es = ei (ei (ei es (AAddSubReg(true, false, false, 12u32, 1u32, 11u32, 0u32, 0u32))) (ALdrImm(3u32, 12u32, 12u32, 16))) (ALdStByteReg(false, 12u32, 31u32, 11u32)) in
+    let es = ei (ei es (AAddSubImm(true, false, false, 11u32, 11u32, 1))) (AB(lOpenCopy)) in
+    let es = el es lOpenCopied in
+    let es = ei (ei (ei (ei es (ALdStByteReg(false, 31u32, 31u32, 9u32))) (AMovSp(0u32, 31u32))) (AMov(true, 1u32, 15u32))) (ABl(symFopen ())) in
+    let es = ei (ei (ei es (AMovSp(31u32, 29u32))) (ACmpImm(true, false, 0u32, 0))) (ACsinv(0u32, 0u32, 31u32, cNE ())) in
+    let es = ei (ei (ei (ei es (AStrImm(0u32, 0u32, 29u32, 24))) (ALdrImm(0u32, 0u32, 29u32, 16))) (ABl(symDrop ()))) (ALdrImm(0u32, 0u32, 29u32, 24)) in
+    let es = ei (ei es (ALdpStp(true, 2u32, 29u32, 30u32, 31u32, 32))) ARet in
+    -- readByte
+    let es = ei (ei (ei (el es lRead) (AMov(true, 0u32, 1u32))) (ABl(symGetcUnlocked ()))) (ASxt(31u32, 0u32, 0u32)) in
+    let es = ei (ei es (ALdpStp(true, 2u32, 29u32, 30u32, 31u32, 32))) ARet in
+    -- readAllBytes
+    let es = el es lReadAll in
+    let es = ei (ei (ei (ei es (AAddSubImm(true, true, false, 31u32, 31u32, 16))) (AStrImm(0u32, 1u32, 31u32, 0))) (AMov(true, 0u32, 1u32))) (ABl(symFtell ())) in
+    let es = ei (ei (ei (ei (ei es (AStrImm(0u32, 0u32, 29u32, 16))) (ALdrImm(0u32, 0u32, 31u32, 0))) (AMovImm(true, 1u32, 0))) (AMovImm(true, 2u32, 2))) (ABl(symFseek ())) in
+    let es = ei (ei (ei es (ALdrImm(0u32, 0u32, 31u32, 0))) (ABl(symFtell ()))) (ALdrImm(0u32, 9u32, 29u32, 16)) in
+    let es = ei (ei (ei es (AAddSubReg(true, true, true, 0u32, 0u32, 9u32, 0u32, 0u32))) (ACsel(0u32, 31u32, 0u32, cLT ()))) (AStrImm(0u32, 0u32, 31u32, 8)) in
+    let es = ei (ei (ei (ei es (ALdrImm(0u32, 0u32, 31u32, 0))) (ALdrImm(0u32, 1u32, 29u32, 16))) (AMovImm(true, 2u32, 0))) (ABl(symFseek ())) in
+    let es = ei (ei (ei es (ALdrImm(0u32, 0u32, 31u32, 8))) (AMovImm(true, 1u32, 3))) (ABl(symArrayAlloc ())) in
+    let es = ei (ei (ei es (AStrImm(0u32, 0u32, 29u32, 16))) (ALdrImm(0u32, 2u32, 31u32, 8))) (ACbz(true, false, 2u32, lReadAllDone)) in
+    let es = ei (ei (ei (ei es (AAddSubImm(true, false, false, 0u32, 0u32, 16))) (AMovImm(true, 1u32, 1))) (ALdrImm(0u32, 3u32, 31u32, 0))) (ABl(symFread ())) in
+    let es = ei (ei es (ALdrImm(0u32, 9u32, 29u32, 16))) (AStrImm(0u32, 0u32, 9u32, 0)) in
+    let es = ei (ei (ei (ei (el es lReadAllDone) (ALdrImm(0u32, 0u32, 29u32, 16))) (AAddSubImm(true, false, false, 31u32, 31u32, 16))) (ALdpStp(true, 2u32, 29u32, 30u32, 31u32, 32))) ARet in
+    -- closeFile
+    let es = ei (ei (ei (el es lClose) (AMov(true, 0u32, 1u32))) (ABl(symFclose ()))) (AMovImm(true, 0u32, 0)) in
+    let es = ei (ei es (ALdpStp(true, 2u32, 29u32, 30u32, 31u32, 32))) ARet in
+    -- writeBytes (handle, bytes) via fast _fwrite(arr+16, 1, len, fp)!
+    let es = el es lWrite in
+    let es = ei (ei es (AStrImm(0u32, 1u32, 29u32, 16))) (ALdrImm(0u32, 3u32, 1u32, 0)) in -- fp in x3
+    let es = ei (ei es (ALdrImm(0u32, 9u32, 1u32, 8))) (ALdrImm(0u32, 2u32, 9u32, 0)) in -- len in x2
+    let es = ei (ei es (AMovImm(true, 0u32, 0))) (ACbz(true, false, 2u32, lWriteDone)) in
+    let es = ei (ei (ei es (AAddSubImm(true, false, false, 0u32, 9u32, 16))) (AMovImm(true, 1u32, 1))) (ABl(symFwrite ())) in
+    let es = ei (el es lWriteDone) (AStrImm(0u32, 0u32, 29u32, 24)) in
+    let es = ei (ei (ei es (ALdrImm(0u32, 0u32, 29u32, 16))) (ABl(symDrop ()))) (ALdrImm(0u32, 0u32, 29u32, 24)) in
+    let es = ei (ei es (ALdpStp(true, 2u32, 29u32, 30u32, 31u32, 32))) ARet in
+    emitNetOps es lNet
+
+private def eNonblocking : EmitSt -> Bool -> EmitSt =
+  \es on.
+    let es1 = ei (ei es (AMovImm(true, 9u32, if on then 4 else 0))) (AStrImm(0u32, 9u32, 31u32, 0)) in
+    ei (ei (ei es1 (ALdrImm(0u32, 0u32, 29u32, -8))) (AMovImm(true, 1u32, 4))) (ABl(symFcntl ()))
+
+private def emitNetListenConnect : EmitSt -> Bool -> i64 -> i64 -> i64 -> EmitSt =
+  \es listening lCloseFail lFail lDrop.
+    let es = ei (ei (ei (ei es (ALdrImm(0u32, 9u32, 1u32, 0))) (AStrImm(0u32, 9u32, 29u32, -40))) (ALdrImm(0u32, 9u32, 1u32, 8))) (AStrImm(0u32, 9u32, 29u32, -48)) in
+    let es = ei (ei (ei es (AMovImm(true, 0u32, 13))) (AMovImm(true, 1u32, 1))) (ABl(symSignal ())) in
+    let es = ei (ei (ei (ei es (AMovImm(true, 0u32, 2))) (AMovImm(true, 1u32, 1))) (AMovImm(true, 2u32, 0))) (ABl(symSocket ())) in
+    let es = ei (ei (ei es (ASxt(31u32, 0u32, 0u32))) (AStrImm(0u32, 0u32, 29u32, -8))) (ATbz(true, 0u32, 63u32, lFail)) in
+    let es = ei (ei es (AMovImm(false, 9u32, 0x0210))) (AStrImm(5u32, 9u32, 29u32, -32)) in
+    let es = ei (ei (ei es (ALdrImm(0u32, 9u32, 29u32, -48))) (ARev(false, 9u32, 9u32))) (AStrImm(5u32, 9u32, 29u32, -30)) in
+    let es = ei (ei (ei es (ALdrImm(0u32, 9u32, 29u32, -40))) (ARev(true, 9u32, 9u32))) (AStrImm(1u32, 9u32, 29u32, -28)) in
+    let es = ei es (AStrImm(0u32, 31u32, 29u32, -24)) in
+    let es = if listening then
+        let es1 = ei (ei es (AMovImm(false, 9u32, 1))) (AStrImm(1u32, 9u32, 29u32, -56)) in
+        let es2 = ei (eMovImm (ei es1 (ALdrImm(0u32, 0u32, 29u32, -8))) 1u32 0xffff) (AMovImm(true, 2u32, 4)) in
+        let es3 = ei (ei (ei es2 (AAddSubImm(true, true, false, 3u32, 29u32, 56))) (AMovImm(true, 4u32, 4))) (ABl(symSetsockopt ())) in
+        let es4 = ei (ei (ei (ei es3 (ALdrImm(0u32, 0u32, 29u32, -8))) (AAddSubImm(true, true, false, 1u32, 29u32, 32))) (AMovImm(true, 2u32, 16))) (ABl(symBind ())) in
+        let es5 = ei es4 (ACbz(false, true, 0u32, lCloseFail)) in
+        let es6 = ei (ei (ei es5 (ALdrImm(0u32, 0u32, 29u32, -8))) (AMovImm(true, 1u32, 128))) (ABl(symListen ())) in
+        let es7 = ei es6 (ACbz(false, true, 0u32, lCloseFail)) in
+        eNonblocking es7 true
+      else
+        let es1 = ei (ei (ei (ei es (ALdrImm(0u32, 0u32, 29u32, -8))) (AAddSubImm(true, true, false, 1u32, 29u32, 32))) (AMovImm(true, 2u32, 16))) (ABl(symConnect ())) in
+        ei es1 (ACbz(false, true, 0u32, lCloseFail)) in
+    ei (ei es (ALdrImm(0u32, 0u32, 29u32, -8))) (AB(lDrop))
+
+private def emitNetOps : EmitSt -> i64 -> EmitSt =
+  \es0 lNet.
+    let (lListen, es1) = newLbl es0 in
+    let (lPort, es2) = newLbl es1 in
+    let (lAccept, es3) = newLbl es2 in
+    let (lConnect, es4) = newLbl es3 in
+    let (lSend, es5) = newLbl es4 in
+    let (lRecv, es6) = newLbl es5 in
+    let (lClose, es7) = newLbl es6 in
+    let (lPoll, es8) = newLbl es7 in
+    let (lClock, es9) = newLbl es8 in
+    let (lCloseFail, es10) = newLbl es9 in
+    let (lFail, es11) = newLbl es10 in
+    let (lPortDone, es12) = newLbl es11 in
+    let (lSendChunk, es13) = newLbl es12 in
+    let (lSendCopy, es14) = newLbl es13 in
+    let (lSendCopied, es15) = newLbl es14 in
+    let (lSendErr, es16) = newLbl es15 in
+    let (lSendDone, es17) = newLbl es16 in
+    let (lRecvCopy, es18) = newLbl es17 in
+    let (lPollFill, es19) = newLbl es18 in
+    let (lPollFilled, es20) = newLbl es19 in
+    let (lPollScan, es21) = newLbl es20 in
+    let (lPollFound, es22) = newLbl es21 in
+    let (lDrop, es23) = newLbl es22 in
+    let (lRet, es24) = newLbl es23 in
+    let es = ei (ei (el es24 lNet) (AAddSubImm(true, true, false, 31u32, 31u32, 64))) (AStrImm(0u32, 1u32, 29u32, 16)) in
+    let es = ei (ei es (ACmpImm(true, false, 0u32, 19))) (ABCond(cEQ (), lListen)) in
+    let es = ei (ei es (ACmpImm(true, false, 0u32, 20))) (ABCond(cEQ (), lPort)) in
+    let es = ei (ei es (ACmpImm(true, false, 0u32, 21))) (ABCond(cEQ (), lAccept)) in
+    let es = ei (ei es (ACmpImm(true, false, 0u32, 22))) (ABCond(cEQ (), lConnect)) in
+    let es = ei (ei es (ACmpImm(true, false, 0u32, 23))) (ABCond(cEQ (), lSend)) in
+    let es = ei (ei es (ACmpImm(true, false, 0u32, 24))) (ABCond(cEQ (), lRecv)) in
+    let es = ei (ei es (ACmpImm(true, false, 0u32, 25))) (ABCond(cEQ (), lClose)) in
+    let es = ei (ei es (ACmpImm(true, false, 0u32, 26))) (ABCond(cEQ (), lPoll)) in
+    let es = ei (ei es (ACmpImm(true, false, 0u32, 27))) (ABCond(cEQ (), lClock)) in
+    let es = ei es (AB(symPanicUnhandled ())) in
+    -- listen & connect
+    let es = emitNetListenConnect (el es lListen) true lCloseFail lFail lDrop in
+    let es = emitNetListenConnect (el es lConnect) false lCloseFail lFail lDrop in
+    let es = ei (ei (el es lCloseFail) (ALdrImm(0u32, 0u32, 29u32, -8))) (ABl(symClose ())) in
+    let es = ei (ei (el es lFail) (AMovImm(true, 0u32, -1))) (AB(lDrop)) in
+    -- sockPort
+    let es = el es lPort in
+    let es = ei (ei es (AMovImm(false, 9u32, 16))) (AStrImm(1u32, 9u32, 29u32, -40)) in
+    let es = ei (ei (ei (ei es (AMov(true, 0u32, 1u32))) (AAddSubImm(true, true, false, 1u32, 29u32, 32))) (AAddSubImm(true, true, false, 2u32, 29u32, 40))) (ABl(symGetsockname ())) in
+    let es = ei (ei es (AMovImm(true, 9u32, -1))) (ACbz(false, true, 0u32, lPortDone)) in
+    let es = ei (ei es (ALdrImm(5u32, 9u32, 29u32, -30))) (ARev(false, 9u32, 9u32)) in
+    let es = ei (ei (el es lPortDone) (AMov(true, 0u32, 9u32))) (AB(lRet)) in
+    -- tcpAccept
+    let es = ei (ei (ei (ei (el es lAccept) (AMov(true, 0u32, 1u32))) (AMovImm(true, 1u32, 0))) (AMovImm(true, 2u32, 0))) (ABl(symAccept ())) in
+    let es = ei (ei es (ASxt(31u32, 0u32, 0u32))) (AB(lRet)) in
+    -- sockSend (fd, (bytes, from))
+    let es = el es lSend in
+    let es = ei (ei (ei es (ALdrImm(0u32, 9u32, 1u32, 0))) (AStrImm(0u32, 9u32, 29u32, -8))) (ALdrImm(0u32, 9u32, 1u32, 8)) in
+    let es = ei (ei (ei (ei es (ALdrImm(0u32, 10u32, 9u32, 0))) (AStrImm(0u32, 10u32, 29u32, -16))) (ALdrImm(0u32, 11u32, 10u32, 0))) (AStrImm(0u32, 11u32, 29u32, -24)) in
+    let es = ei (ei (ei es (ALdrImm(0u32, 9u32, 9u32, 8))) (AStrImm(0u32, 9u32, 29u32, -40))) (AStrImm(0u32, 31u32, 29u32, -56)) in
+    let es = ei (eNonblocking es true) (AAddSubImm12(true, true, 31u32, 31u32, 16)) in
+    let es = el es lSendChunk in
+    let es = ei (ei (ei (ei es (ALdrImm(0u32, 9u32, 29u32, -40))) (ALdrImm(0u32, 11u32, 29u32, -24))) (AAddSubReg(true, true, true, 12u32, 11u32, 9u32, 0u32, 0u32))) (ABCond(cLE (), lSendDone)) in
+    let es = ei (ei (ei (eMovImm es 13u32 65536) (ACmpReg(true, 12u32, 13u32, 0u32, 0u32))) (ACsel(12u32, 12u32, 13u32, cLO ()))) (AStrImm(0u32, 12u32, 29u32, -48)) in
+    let es = ei (ei (ei (ei es (ALdrImm(0u32, 10u32, 29u32, -16))) (AAddSubImm(true, false, false, 10u32, 10u32, 16))) (AAddSubReg(true, false, false, 10u32, 10u32, 9u32, 0u32, 0u32))) (AMovImm(true, 14u32, 0)) in
+    let es = el es lSendCopy in
+    let es = ei (ei es (ACmpReg(true, 14u32, 12u32, 0u32, 0u32))) (ABCond(cHS (), lSendCopied)) in
+    let es = ei (ei (ei (ei es (ALdStByteReg(true, 15u32, 10u32, 14u32))) (ALdStByteReg(false, 15u32, 31u32, 14u32))) (AAddSubImm(true, false, false, 14u32, 14u32, 1))) (AB(lSendCopy)) in
+    let es = el es lSendCopied in
+    let es = ei (ei (ei (ei (ei es (ALdrImm(0u32, 0u32, 29u32, -8))) (AMovSp(1u32, 31u32))) (AMov(true, 2u32, 12u32))) (AMovImm(true, 3u32, 0))) (ABl(symSend ())) in
+    let es = ei es (ATbz(true, 0u32, 63u32, lSendErr)) in
+    let es = ei (ei (ei es (ALdrImm(0u32, 9u32, 29u32, -56))) (AAddSubReg(true, false, false, 9u32, 9u32, 0u32, 0u32, 0u32))) (AStrImm(0u32, 9u32, 29u32, -56)) in
+    let es = ei (ei (ei es (ALdrImm(0u32, 9u32, 29u32, -40))) (AAddSubReg(true, false, false, 9u32, 9u32, 0u32, 0u32, 0u32))) (AStrImm(0u32, 9u32, 29u32, -40)) in
+    let es = ei (ei (ei (ei es (ALdrImm(0u32, 12u32, 29u32, -48))) (ACmpReg(true, 0u32, 12u32, 0u32, 0u32))) (ABCond(cEQ (), lSendChunk))) (AB(lSendDone)) in
+    let es = ei (ei (ei (ei (el es lSendErr) (ABl(symErrorPtr ()))) (ALdrImm(1u32, 9u32, 0u32, 0))) (ACmpImm(false, false, 9u32, 35))) (ABCond(cEQ (), lSendDone)) in
+    let es = ei (ei (ei (ei es (ALdrImm(0u32, 9u32, 29u32, -56))) (ACbz(true, true, 9u32, lSendDone))) (AMovImm(true, 9u32, -1))) (AStrImm(0u32, 9u32, 29u32, -56)) in
+    let es = eNonblocking (ei (el es lSendDone) (AAddSubImm(true, true, false, 31u32, 29u32, 64))) false in
+    let es = ei (ei es (ALdrImm(0u32, 0u32, 29u32, -56))) (AB(lDrop)) in
+    -- sockRecv
+    let es = el es lRecv in
+    let es = ei (ei es (AStrImm(0u32, 1u32, 29u32, -8))) (AAddSubImm12(true, true, 31u32, 31u32, 16)) in
+    let es = ei (ei (eMovImm (ei (ei es (AMov(true, 0u32, 1u32))) (AMovSp(1u32, 31u32))) 2u32 65536) (AMovImm(true, 3u32, 0))) (ABl(symRecv ())) in
+    let es = ei (ei (ei (ei (ei es (ACmpImm(true, false, 0u32, 0))) (ACsel(0u32, 0u32, 31u32, cGT ()))) (AStrImm(0u32, 0u32, 29u32, -16))) (AMovImm(true, 1u32, 3))) (ABl(symArrayAlloc ())) in
+    let es = ei (ei (ei es (ALdrImm(0u32, 9u32, 29u32, -16))) (AStrImm(0u32, 9u32, 0u32, 0))) (AMovImm(true, 10u32, 0)) in
+    let es = el es lRecvCopy in
+    let es = ei (ei es (ACmpReg(true, 10u32, 9u32, 0u32, 0u32))) (ABCond(cHS (), lRet)) in
+    let es = ei (ei (ei (ei (ei es (ALdStByteReg(true, 11u32, 31u32, 10u32))) (AAddSubReg(true, false, false, 12u32, 0u32, 10u32, 0u32, 0u32))) (AStrImm(3u32, 11u32, 12u32, 16))) (AAddSubImm(true, false, false, 10u32, 10u32, 1))) (AB(lRecvCopy)) in
+    -- sockClose
+    let es = ei (ei (ei (ei (el es lClose) (AMov(true, 0u32, 1u32))) (ABl(symClose ()))) (AMovImm(true, 0u32, 0))) (AB(lRet)) in
+    -- pollWait (fds, timeout)
+    let es = el es lPoll in
+    let es = ei (ei (ei (ei (ei es (ALdrImm(0u32, 9u32, 1u32, 0))) (AStrImm(0u32, 9u32, 29u32, -8))) (ALdrImm(0u32, 2u32, 1u32, 8))) (ALdrImm(0u32, 10u32, 9u32, 0))) (AStrImm(0u32, 10u32, 29u32, -16)) in
+    let es = ei (ei (ei (ei (ei (ei es (AShiftImm(true, 0u32, 11u32, 10u32, 3u32))) (AAddSubImm(true, false, false, 11u32, 11u32, 15))) (ALogicImm(true, 0u32, 11u32, 11u32, 0xfffffffffffffff0u64))) (ASubSpReg(11u32))) (AMovSp(12u32, 31u32))) (AMovImm(true, 13u32, 0)) in
+    let es = el es lPollFill in
+    let es = ei (ei es (ACmpReg(true, 13u32, 10u32, 0u32, 0u32))) (ABCond(cHS (), lPollFilled)) in
+    let es = ei (ei es (AAddSubReg(true, false, false, 14u32, 9u32, 13u32, 0u32, 2u32))) (ALdrImm(1u32, 15u32, 14u32, 16)) in
+    let es = ei (ei (ei es (AAddSubReg(true, false, false, 14u32, 12u32, 13u32, 0u32, 3u32))) (AShiftImm(false, 2u32, 16u32, 15u32, 2u32))) (AStrImm(1u32, 16u32, 14u32, 0)) in
+    let es = ei (ei es (ALogicImm(false, 0u32, 16u32, 15u32, 1u64))) (ALogicImm(false, 0u32, 15u32, 15u32, 2u64)) in
+    let es = ei (ei (ei (ei (ei es (AShiftImm(false, 0u32, 15u32, 15u32, 1u32))) (ALogicReg(false, 1u32, 15u32, 16u32, 15u32))) (AStrImm(1u32, 15u32, 14u32, 4))) (AAddSubImm(true, false, false, 13u32, 13u32, 1))) (AB(lPollFill)) in
+    let es = el es lPollFilled in
+    let es = ei (ei (ei es (AMovSp(0u32, 31u32))) (AMov(true, 1u32, 10u32))) (ABl(symPoll ())) in
+    let es = ei (ei (ei (ei es (ACmpImm(false, false, 0u32, 0))) (ABCond(cEQ (), lFail))) (AMovImm(true, 0u32, -2))) (ABCond(cLT (), lDrop)) in
+    let es = ei (ei (ei es (ALdrImm(0u32, 10u32, 29u32, -16))) (AMovSp(12u32, 31u32))) (AMovImm(true, 13u32, 0)) in
+    let es = el es lPollScan in
+    let es = ei (ei es (ACmpReg(true, 13u32, 10u32, 0u32, 0u32))) (ABCond(cHS (), lFail)) in
+    let es = ei (ei (ei (ei (ei es (AAddSubReg(true, false, false, 14u32, 12u32, 13u32, 0u32, 3u32))) (ALdrImm(5u32, 15u32, 14u32, 6))) (ACbz(false, true, 15u32, lPollFound))) (AAddSubImm(true, false, false, 13u32, 13u32, 1))) (AB(lPollScan)) in
+    let es = el es lPollFound in
+    let es = ei (ei (ei es (AMovImm(false, 9u32, 0x39))) (ATstReg(false, 15u32, 9u32))) (ACset(0u32, cNE ())) in
+    let es = ei (ei es (ATstImm(false, 15u32, 4u64))) (ACset(9u32, cNE ())) in
+    let es = ei (ei (ei es (AAddSubReg(true, false, false, 0u32, 0u32, 9u32, 0u32, 1u32))) (AAddSubReg(true, false, false, 0u32, 0u32, 13u32, 0u32, 2u32))) (AB(lDrop)) in
+    -- clockMs
+    let es = el es lClock in
+    let es = ei (ei (ei es (AMovImm(true, 0u32, 6))) (AAddSubImm(true, true, false, 1u32, 29u32, 32))) (ABl(symClockGettime ())) in
+    let es = ei (ei (ei (ei es (ALdrImm(0u32, 9u32, 29u32, -32))) (ALdrImm(0u32, 10u32, 29u32, -24))) (AMovImm(true, 11u32, 1000))) (AMul(9u32, 9u32, 11u32)) in
+    let es = ei (ei (ei (eMovImm es 11u32 1000000) (ADiv(false, 10u32, 10u32, 11u32))) (AAddSubReg(true, false, false, 0u32, 9u32, 10u32, 0u32, 0u32))) (AB(lRet)) in
+    -- drop & ret
+    let es = ei (ei (ei (ei (el es lDrop) (AStrImm(0u32, 0u32, 29u32, 24))) (ALdrImm(0u32, 0u32, 29u32, 16))) (ABl(symDrop ()))) (ALdrImm(0u32, 0u32, 29u32, 24)) in
+    ei (ei (ei (el es lRet) (AMovSp(31u32, 29u32))) (ALdpStp(true, 2u32, 29u32, 30u32, 31u32, 32))) ARet
+
+private def emitPanic : EmitSt -> i64 -> List u8 ->{Diverge, Panic} EmitSt =
+  \es sym msg.
+    let (sLbl, es1) = internLit es msg in
+    let es2 = eFn es1 sym in
+    let es3 = ei (eAddr (ei es2 (AMovImm(true, 0u32, 2))) 1u32 sLbl) (AMovImm(true, 2u32, length msg)) in
+    ei (ei (ei es3 (ABl(symWrite ()))) (AMovImm(true, 0u32, 101))) (ABl(symExit ()))
+
+-- Emit the complete runtime into EmitSt.
+def emitRuntime : EmitSt ->{Diverge, Panic} EmitSt =
+  \es0.
+    let es = emitAlloc es0 in
+    let es = emitArenaOpen es in
+    let es = emitArenaClose es in
+    let es = emitDropBlock es in
+    let es = emitDropFields es in
+    let es = emitFreeBlock es in
+    let es = emitDropReuse es in
+    let es = emitArrayAlloc es in
+    let es = emitArrayNew es in
+    let es = emitArrayClone es in
+    let es = emitArraySet es in
+    let es = emitArrayPush es in
+    let es = emitArrayPop es in
+    let es = emitBytesCompare es in
+    let es = if esPar es then emitParRuntime es else es in
+    let es = emitPerform es in
+    let es = emitPanic es (symPanicUnhandled ()) "panic: unhandled operation\n" in
+    let es = emitPanic es (symPanicDiv ()) "panic: division by zero\n" in
+    let es = emitPanic es (symPanicBounds ()) "panic: array index out of bounds\n" in
+    let es = emitPanic es (symPanicOverflow ()) "panic: arithmetic overflow\n" in
+    let es = emitPanic es (symPanicOom ()) "panic: out of memory\n" in
+    emitPanic es (symPanicRc ()) "panic: reference count error\n"
