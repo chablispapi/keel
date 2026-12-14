@@ -1,13 +1,19 @@
 # Packed strings: proposal (draft, 2026-11-25)
 
-Status: option A, steps 1–3 done: `Array u8` is byte-packed, `std.bytes` has `compare` and
-`equal` through the `arrayCompare` built-in, a word at a time (2026-11-25), and build-time
-evaluation now folds constant calls returning arrays (such as `bytes.fromList "…"` and
-`map bytes.fromList (string.split …)`) into immortal static array blocks (2026-12-09). On 2,000
-identifier-like keys looked up 500 times each in a `std.map`, `bytes.compare` takes 0.09 s
+Status: option A, steps 1–4 done: `Array u8` is byte-packed, `std.bytes` has `compare` and
+`equal` through the `arrayCompare` built-in, a word at a time (2026-11-25, plus pointer-equality
+short-circuit in `_keel_bytes_compare`, 2026-12-14), build-time evaluation folds constant calls
+returning arrays (such as `bytes.fromList "…"` and `map bytes.fromList (string.split …)`) into
+immortal static array blocks (2026-12-09), and the self-hosted front end and evaluator
+(`ref/selfhost/{name,lexer,lex,parser,sexp,load,checker,ints,eval,repl}.kl`) now keep all
+identifier, type, constructor, effect, operator, and module names as `Array u8` (2026-12-14). On
+2,000 identifier-like keys looked up 500 times each in a `std.map`, `bytes.compare` takes 0.09 s
 against `string.compare`'s 0.21 s. A byte-at-a-time loop in Keel was slower than the list walk
-(0.46 s against 0.33 s): packing pays only with word compares. Next: moving the self-hosted
-front end's names onto `Array u8` (step 4).
+(0.46 s against 0.33 s): packing pays only with word compares. Interleaved A/B across the
+self-hosted benchmarks (7 runs, median, combined with Kosaraju O(V+E) SCCs in `recursiveGroups`):
+`parse` 47.6 → 42.9 ms (1.11×), `check` 226.8 → 180.8 ms (1.25×), `selfcheck` 239.2 → 192.3 ms
+(1.24×), `interp` 1378.3 → 1193.8 ms (1.15×), `repl` 496.9 → 419.3 ms (1.19×), all `live=0` and
+byte-identical output.
 
 ## The problem
 
@@ -52,9 +58,12 @@ like every narrow array. Changes:
    static array blocks (`lConsts`) across all back ends; `_keel_array_clone` leaves immortal
    headers untouched so mutating a static array clones cleanly without modifying static memory.
    Tested in `test/opt/constant-calls.kl` (`allocs=0`) and `test/memory/static-arrays.kl`.
-4. **Using it:** opt-in. The self-hosted front end would keep names as `Array u8` from the
-   parser on: a mechanical but large edit (`eval.kl` alone calls a string comparison 64 times),
-   and the parser's printed tree must not change.
+4. **Using it (done 2026-12-14):** opt-in. The self-hosted front end and evaluator now keep names
+   as `Array u8` from the lexer on via `selfhost/name.kl` (avoiding `std.bytes` / `prelude`
+   collisions), printing the exact same AST/core/verdict/eval output; `bytes.slice` pre-allocates
+   exact length (`arrayNew n 0u8`), and `_keel_bytes_compare` short-circuits pointer-identical
+   arrays. Time Profiler on `selfcheck` shows `_keel_bytes_compare` down from 24% (`string.compare`)
+   to 10.1%.
 
 Expected: an identifier compare becomes one or two word compares. Cost: about a week. Risk:
 moderate, because the byte element kind runs through every back end and the array routines.

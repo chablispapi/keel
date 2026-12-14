@@ -5,23 +5,19 @@
 --   import ints
 --   ints.showInt (ints.widthOf "u8") 255
 
-import std.string
+import name
 
 -- W(signed, bits): bits is 8, 16, 32 or 64.
 data W = W(Bool, i64)
 
 -- "i8" "i16" "i32" "i64" "u8" "u16" "u32" "u64", and "usize" as u64.
-def widthOf : List u8 -> W =
-  \n. if string.equal n "usize" then W(false, 64)
-      else case n of
-        { Cons(c, rest) -> W(c == 'i', bitsOf (unbox rest))
-        | Nil -> W(false, 64) }
-
-private def bitsOf : List u8 -> i64 =
-  \s. if string.equal s "8" then 8
-      else if string.equal s "16" then 16
-      else if string.equal s "32" then 32
-      else 64
+def widthOf : Array u8 ->{Panic} W =
+  \n. if nEqL n "usize" || nIsEmpty n then W(false, 64)
+      else
+        let bits = if nLen n == 2 then 8
+          else if nLen n == 3 then (let c = nAt n 1 in if c == '1' then 16 else if c == '3' then 32 else 64)
+          else 64 in
+        W(nAt n 0 == 'i', bits)
 
 -- The canonical bit pattern of x at width w: the low bits, sign- or zero-extended.
 def norm : W -> i64 -> i64 =

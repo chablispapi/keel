@@ -16,39 +16,40 @@ import parser
 import checker
 import ints
 import floatlit
+import name
 
 data Value =
     VUnit | VInt(W, i64) | VFloat(f64) | VBool(Bool)
-  | VCon(List u8, Box (List Value)) | VBox(Box Value) | VPair(Box Value, Box Value)
-  | VClo(Box (List (List u8, Value)), List u8, Term)
-  | VCodata(Box (List (List u8, Value)), List Alt)
+  | VCon(Array u8, Box (List Value)) | VBox(Box Value) | VPair(Box Value, Box Value)
+  | VClo(Box (List (Array u8, Value)), Array u8, Term)
+  | VCodata(Box (List (Array u8, Value)), List Alt)
   | VArray(Box (Array Value))
   | VHandle(i64)
   | VTx(i64)
   | VRx(i64)
 
 -- A handler frame: the clauses Alt(operation, (parameter), body) and the env at the handle.
-data H = H(List Alt, List (List u8, Value))
+data H = H(List Alt, List (Array u8, Value))
 
 -- A value, or a panic of the interpreted program; either way the world as it is then.
 data Out = Val(Value, World) | Bad(List u8, World)
 
 -- Globals: every definition's body by name.
-data G = G(map.Map (List u8) Term)
+data G = G(map.Map (Array u8) Term)
 
-def lookupEnv : List u8 -> List (List u8, Value) -> Option Value =
+def lookupEnv : Array u8 -> List (Array u8, Value) -> Option Value =
   \x env. case env of
     { Nil -> None
-    | Cons(kv, rest) -> let (k, v) = kv in if string.equal k x then Some(v) else lookupEnv x (unbox rest) }
+    | Cons(kv, rest) -> let (k, v) = kv in if nEq k x then Some(v) else lookupEnv x (unbox rest) }
 
-def global : G -> List u8 -> Option Term = \g x. case g of { G(m) -> map.lookup string.compare x m }
+def global : G -> Array u8 -> Option Term = \g x. case g of { G(m) -> map.lookup nCmp x m }
 
-def isLocal : List u8 -> List (List u8, Value) -> Bool =
+def isLocal : Array u8 -> List (Array u8, Value) -> Bool =
   \x env. case lookupEnv x env of { Some(v) -> true | None -> false }
 
-def isGlobal : G -> List u8 -> Bool = \g x. case global g x of { Some(e) -> true | None -> false }
+def isGlobal : G -> Array u8 -> Bool = \g x. case global g x of { Some(e) -> true | None -> false }
 
-def bindAll : List (List u8) -> List Value -> List (List u8, Value) -> List (List u8, Value) =
+def bindAll : List (Array u8) -> List Value -> List (Array u8, Value) -> List (Array u8, Value) =
   \xs vs env. case xs of
     { Nil -> env
     | Cons(x, xr) -> case vs of
@@ -60,25 +61,25 @@ def i64W : Unit -> W = \u. W(true, 64)
 
 -- The evaluator ------------------------------------------------------------------------------
 
-def eval : G -> List H -> List (List u8, Value) -> Term -> World ->{Diverge, Panic, IO, Input} Out =
+def eval : G -> List H -> List (Array u8, Value) -> Term -> World ->{Diverge, Panic, IO, Input} Out =
   \g hs env tm cells. case tm of
     { EAt(f, l, c, e) -> eval g hs env (unbox e) cells -- tail
     | EVar(x) -> (case lookupEnv x env of
         { Some(v) -> Val(v, cells)
         | None -> case global g x of
             { Some(e) -> eval g Nil Nil e cells -- tail
-            | None -> Bad(append "stuck: unbound " x, cells) } })
+            | None -> Bad(append "stuck: unbound " (nToList x), cells) } })
     | ETyApp(f, tys) ->
         if isLocal f env || isGlobal g f then eval g hs env (EVar(f)) cells
-        else if string.equal f "arrayEmpty" then Val(VArray(box array.empty), cells)
-        else Bad(append "stuck: unbound " f, cells)
+        else if nEqL f "arrayEmpty" then Val(VArray(box array.empty), cells)
+        else Bad(append "stuck: unbound " (nToList f), cells)
     | EUnit -> Val(VUnit, cells)
     | EBool(b) -> Val(VBool(b), cells)
     | ENum(neg, mag, it) -> let w = widthOf it in Val(VInt(w, norm w (if neg then 0 -% (mag as i64) else mag as i64)), cells)
     | EFloat(neg, m, e) -> Val(VFloat(floatFromBits (literalBits neg m e)), cells)
     | EConvert(to, e) -> (case eval g hs env (unbox e) cells of
         { Val(v, cells) -> (case v of
-            { VInt(w, x) -> if string.equal to "f64" then Val(VFloat(intToFloat w x), cells) else (let tw = widthOf to in Val(VInt(tw, norm tw x), cells))
+            { VInt(w, x) -> if nEqL to "f64" then Val(VFloat(intToFloat w x), cells) else (let tw = widthOf to in Val(VInt(tw, norm tw x), cells))
             | VFloat(d) -> Val(VInt(widthOf to, floatToInt (widthOf to) d), cells)
             | _ -> Bad("stuck: conversion of a non-number", cells) })
         | bad -> bad })
@@ -112,7 +113,7 @@ def eval : G -> List H -> List (List u8, Value) -> Term -> World ->{Diverge, Pan
         { Val(v, cells) -> (case v of
             { VCon(c, vs) -> (case pick c (unbox alts) of
                 { Some(al) -> (case al of { Alt(k, xs, body) -> eval g hs (bindAll xs (unbox vs) env) body cells }) -- tail
-                | None -> Bad(append "stuck: no alternative for " c, cells) })
+                | None -> Bad(append "stuck: no alternative for " (nToList c), cells) })
             | _ -> Bad("stuck: case on a non-constructor", cells) })
         | bad -> bad })
     | EBox(e) -> (case eval g hs env (unbox e) cells of { Val(v, cells) -> Val(VBox(box v), cells) | bad -> bad })
@@ -135,23 +136,23 @@ def eval : G -> List H -> List (List u8, Value) -> Term -> World ->{Diverge, Pan
         { Val(v, cells) -> (case v of
             { VCodata(cenv, bs) -> (case pick o bs of
                 { Some(al) -> (case al of { Alt(k, xs, body) -> eval g hs (unbox cenv) body cells }) -- tail
-                | None -> Bad(append "stuck: no observation " o, cells) })
+                | None -> Bad(append "stuck: no observation " (nToList o), cells) })
             | _ -> Bad("stuck: observation of a non-codata value", cells) })
         | bad -> bad })
     | _ -> Bad("stuck: surface construct in core", cells) }
 
 -- The alternative for constructor c, else the _ one, in source order.
-def pick : List u8 -> List Alt -> Option Alt =
-  \c alts. case firstAlt c alts of { Some(a) -> Some(a) | None -> firstAlt "_" alts }
+def pick : Array u8 -> List Alt -> Option Alt =
+  \c alts. case firstAlt c alts of { Some(a) -> Some(a) | None -> firstAlt (nb "_") alts }
 
-def firstAlt : List u8 -> List Alt -> Option Alt =
+def firstAlt : Array u8 -> List Alt -> Option Alt =
   \c alts. case alts of
     { Nil -> None
-    | Cons(al, rest) -> case al of { Alt(k, xs, b) -> if string.equal k c then Some(al) else firstAlt c (unbox rest) } }
+    | Cons(al, rest) -> case al of { Alt(k, xs, b) -> if nEq k c then Some(al) else firstAlt c (unbox rest) } }
 
 data Vs = Vals(List Value, World) | Stop(List u8, World)
 
-def evalAll : G -> List H -> List (List u8, Value) -> List Term -> World ->{Diverge, Panic, IO, Input} Vs =
+def evalAll : G -> List H -> List (Array u8, Value) -> List Term -> World ->{Diverge, Panic, IO, Input} Vs =
   \g hs env ts cells. case ts of
     { Nil -> Vals(Nil, cells)
     | Cons(t, rest) -> case eval g hs env t cells of
@@ -161,7 +162,7 @@ def evalAll : G -> List H -> List (List u8, Value) -> List Term -> World ->{Dive
         | Bad(m, cells) -> Stop(m, cells) } }
 
 -- f a: an operation when f names one (not a local or a global), else a closure call.
-def apply : G -> List H -> List (List u8, Value) -> Term -> Term -> World ->{Diverge, Panic, IO, Input} Out =
+def apply : G -> List H -> List (Array u8, Value) -> Term -> Term -> World ->{Diverge, Panic, IO, Input} Out =
   \g hs env f a cells. case opName g env f of
     { Some(op) -> (case eval g hs env a cells of
         { Val(v, cells) -> perform g hs op v cells -- tail
@@ -175,7 +176,7 @@ def apply : G -> List H -> List (List u8, Value) -> Term -> Term -> World ->{Div
             | bad -> bad })
         | bad -> bad } }
 
-def opName : G -> List (List u8, Value) -> Term -> Option (List u8) =
+def opName : G -> List (Array u8, Value) -> Term -> Option (Array u8) =
   \g env f. case f of
     { EAt(p, l, c, e) -> opName g env (unbox e)
     | EVar(x) -> if isLocal x env || isGlobal g x then None else Some(x)
@@ -183,7 +184,7 @@ def opName : G -> List (List u8, Value) -> Term -> Option (List u8) =
 
 -- The innermost handler for op runs its clause with the handlers outside it, in the env at
 -- its handle plus the parameter; the clause's value is the operation's result.
-def perform : G -> List H -> List u8 -> Value -> World ->{Diverge, Panic, IO, Input} Out =
+def perform : G -> List H -> Array u8 -> Value -> World ->{Diverge, Panic, IO, Input} Out =
   \g hs op v cells. case hs of
     { Nil -> machine op v cells
     | Cons(h, outer) -> case h of
@@ -192,30 +193,30 @@ def perform : G -> List H -> List u8 -> Value -> World ->{Diverge, Panic, IO, In
             | None -> perform g (unbox outer) op v cells } } }
 
 -- Operations no handler caught.
-def machine : List u8 -> Value -> World ->{Diverge, Panic, IO, Input} Out =
+def machine : Array u8 -> Value -> World ->{Diverge, Panic, IO, Input} Out =
   \op v cells.
-    if string.equal op "out" then (case v of { VInt(w, x) -> print (showInt w x); putc('\n'); Val(VUnit, cells) | _ -> Bad("stuck: out", cells) })
-    else if string.equal op "putc" then (case v of { VInt(w, x) -> putc(x as u8); Val(VUnit, cells) | _ -> Bad("stuck: putc", cells) })
-    else if string.equal op "getc" then Val(VInt(i64W (), getc ()), cells)
-    else if string.equal op "%cellLoad" then (case v of
+    if nEqL op "out" then (case v of { VInt(w, x) -> print (showInt w x); putc('\n'); Val(VUnit, cells) | _ -> Bad("stuck: out", cells) })
+    else if nEqL op "putc" then (case v of { VInt(w, x) -> putc(x as u8); Val(VUnit, cells) | _ -> Bad("stuck: putc", cells) })
+    else if nEqL op "getc" then Val(VInt(i64W (), getc ()), cells)
+    else if nEqL op "%cellLoad" then (case v of
       { VInt(w, k) -> Val(VInt(W(false, 64), array.get (cellsOf cells) k), cells)
       | _ -> Bad("stuck: %cellLoad", cells) })
-    else if string.equal op "%cellStore" then (case v of
+    else if nEqL op "%cellStore" then (case v of
       { VPair(k, x) -> (case (unbox k, unbox x) of
           { (VInt(wk, i), VInt(wx, y)) -> Val(VUnit, withCells cells (array.set (cellsOf cells) i y))
           | _ -> Bad("stuck: %cellStore", cells) })
       | _ -> Bad("stuck: %cellStore", cells) })
     else if checker.elem op (fileOps ()) then fileOp op v cells
     else if checker.elem op (netOps ()) then netOp op v cells
-    else Bad(append "unhandled operation " (append op " (no device memory in the evaluator)"), cells)
+    else Bad(append "unhandled operation " (append (nToList op) " (no device memory in the evaluator)"), cells)
 
 -- Builtins: array operations, float functions and arena, applied to all their arguments ----
 
-def builtinNames : Unit ->{Diverge} List (List u8) =
-  \u. string.split ' ' "arrayNew arrayLength arrayGet arraySet arrayPush arrayPop arrayCompare arena par parMap threadSpawn threadJoin chanNew chanSend chanClose chanRecv floatSqrt floatToBits floatFromBits floatExp floatLog floatSin floatCos floatPow floatFloor"
+def builtinNames : Unit ->{Diverge} List (Array u8) =
+  \u. nSplit "arrayNew arrayLength arrayGet arraySet arrayPush arrayPop arrayCompare arena par parMap threadSpawn threadJoin chanNew chanSend chanClose chanRecv floatSqrt floatToBits floatFromBits floatExp floatLog floatSin floatCos floatPow floatFloor"
 
 -- An application whose head names a builtin (not shadowed): the name and the arguments.
-def builtinHead : G -> List (List u8, Value) -> Term -> List Term ->{Diverge} Option (List u8, List Term) =
+def builtinHead : G -> List (Array u8, Value) -> Term -> List Term ->{Diverge} Option (Array u8, List Term) =
   \g env tm args. case tm of
     { EAt(p, l, c, e) -> builtinHead g env (unbox e) args
     | EApp(f, a) -> builtinHead g env (unbox f) (Cons(unbox a, box args))
@@ -223,7 +224,7 @@ def builtinHead : G -> List (List u8, Value) -> Term -> List Term ->{Diverge} Op
     | ETyApp(x, tys) -> builtinNamed g env x args
     | _ -> None }
 
-def builtinNamed : G -> List (List u8, Value) -> List u8 -> List Term ->{Diverge} Option (List u8, List Term) =
+def builtinNamed : G -> List (Array u8, Value) -> Array u8 -> List Term ->{Diverge} Option (Array u8, List Term) =
   \g env x args.
     if isNil args || isLocal x env || isGlobal g x || not (checker.elem x (builtinNames ())) then None else Some((x, args))
 
@@ -231,7 +232,7 @@ def isNil : List Term -> Bool = \ts. case ts of { Nil -> true | Cons(t, r) -> fa
 
 def outOfBounds : World -> Out = \cells. Bad("array index out of bounds", cells)
 
-def builtin : G -> List H -> List u8 -> List Value -> World ->{Diverge, Panic, IO, Input} Out =
+def builtin : G -> List H -> Array u8 -> List Value -> World ->{Diverge, Panic, IO, Input} Out =
   \g hs name vs cells. case vs of
     { Cons(a, r1) -> (case unbox r1 of
         { Nil -> builtin1 g hs name a cells -- tail
@@ -240,51 +241,51 @@ def builtin : G -> List H -> List u8 -> List Value -> World ->{Diverge, Panic, I
             | Cons(c, r3) -> builtin3 name a b c cells }) })
     | Nil -> Bad("stuck: builtin without arguments", cells) }
 
-def builtin1 : G -> List H -> List u8 -> Value -> World ->{Diverge, Panic, IO, Input} Out =
+def builtin1 : G -> List H -> Array u8 -> Value -> World ->{Diverge, Panic, IO, Input} Out =
   \g hs name a cells.
-    if string.equal name "arena" then (case a of
+    if nEqL name "arena" then (case a of
       { VClo(cenv, x, body) -> eval g hs (Cons((x, VUnit), cenv)) body cells -- tail
       | _ -> Bad("stuck: arena of a non-closure", cells) })
-    else if string.equal name "threadSpawn" then
+    else if nEqL name "threadSpawn" then
       (let (tid, w2) = spawnThread a cells in Val(VHandle(tid), w2))
-    else if string.equal name "threadJoin" then (case a of
+    else if nEqL name "threadJoin" then (case a of
       { VHandle(tid) -> joinThread g tid cells
       | _ -> Bad("stuck: threadJoin of non-handle", cells) })
-    else if string.equal name "chanNew" then
+    else if nEqL name "chanNew" then
       (let (cid, w2) = newChan cells in Val(VPair(box VTx(cid), box VRx(cid)), w2))
-    else if string.equal name "chanClose" then (case a of
+    else if nEqL name "chanClose" then (case a of
       { VTx(cid) -> Val(VUnit, closeChan cid cells)
       | _ -> Bad("stuck: chanClose of non-Tx", cells) })
-    else if string.equal name "chanRecv" then (case a of
+    else if nEqL name "chanRecv" then (case a of
       { VRx(cid) -> recvChan g cid cells
       | _ -> Bad("stuck: chanRecv of non-Rx", cells) })
     else case a of
       { VArray(xs) ->
-          if string.equal name "arrayLength" then Val(VInt(i64W (), array.length (unbox xs)), cells)
-          else if string.equal name "arrayPop" then (if array.length (unbox xs) == 0 then outOfBounds cells else Val(VArray(box (array.pop (unbox xs))), cells))
+          if nEqL name "arrayLength" then Val(VInt(i64W (), array.length (unbox xs)), cells)
+          else if nEqL name "arrayPop" then (if array.length (unbox xs) == 0 then outOfBounds cells else Val(VArray(box (array.pop (unbox xs))), cells))
           else Bad("stuck: array builtin", cells)
       | VFloat(d) ->
-          if string.equal name "floatSqrt" then Val(VFloat(floatSqrt d), cells)
-          else if string.equal name "floatToBits" then Val(VInt(W(false, 64), (floatToBits d) as i64), cells)
-          else if string.equal name "floatExp" then Val(VFloat(floatExp d), cells)
-          else if string.equal name "floatLog" then Val(VFloat(floatLog d), cells)
-          else if string.equal name "floatSin" then Val(VFloat(floatSin d), cells)
-          else if string.equal name "floatCos" then Val(VFloat(floatCos d), cells)
-          else if string.equal name "floatFloor" then Val(VFloat(floatFloor d), cells)
+          if nEqL name "floatSqrt" then Val(VFloat(floatSqrt d), cells)
+          else if nEqL name "floatToBits" then Val(VInt(W(false, 64), (floatToBits d) as i64), cells)
+          else if nEqL name "floatExp" then Val(VFloat(floatExp d), cells)
+          else if nEqL name "floatLog" then Val(VFloat(floatLog d), cells)
+          else if nEqL name "floatSin" then Val(VFloat(floatSin d), cells)
+          else if nEqL name "floatCos" then Val(VFloat(floatCos d), cells)
+          else if nEqL name "floatFloor" then Val(VFloat(floatFloor d), cells)
           else Bad("stuck: float builtin", cells)
-      | VInt(w, x) -> if string.equal name "floatFromBits" then Val(VFloat(floatFromBits (x as u64)), cells) else Bad("stuck: builtin", cells)
+      | VInt(w, x) -> if nEqL name "floatFromBits" then Val(VFloat(floatFromBits (x as u64)), cells) else Bad("stuck: builtin", cells)
       | _ -> Bad("stuck: builtin", cells) }
 
-def evalParMap : G -> List H -> Box (List (List u8, Value)) -> List u8 -> Term -> Array Value -> i64 -> Array Value -> World ->{Diverge, Panic, IO, Input} Out =
+def evalParMap : G -> List H -> Box (List (Array u8, Value)) -> Array u8 -> Term -> Array Value -> i64 -> Array Value -> World ->{Diverge, Panic, IO, Input} Out =
   \g hs cenv x body xs i acc cells.
     if i >= array.length xs then Val(VArray(box acc), cells)
     else case eval g hs (Cons((x, array.get xs i), cenv)) body cells of
       { Val(v, c2) -> evalParMap g hs cenv x body xs (i + 1) (array.push acc v) c2
       | Bad(m, c2) -> Bad(m, c2) }
 
-def builtin2 : G -> List H -> List u8 -> Value -> Value -> World ->{Diverge, Panic, IO, Input} Out =
+def builtin2 : G -> List H -> Array u8 -> Value -> Value -> World ->{Diverge, Panic, IO, Input} Out =
   \g hs name a b cells.
-    if string.equal name "par" then (case (a, b) of
+    if nEqL name "par" then (case (a, b) of
       { (VClo(cenv1, x1, body1), VClo(cenv2, x2, body2)) ->
           (case eval g hs (Cons((x1, VUnit), cenv1)) body1 cells of
             { Val(v1, c2) -> case eval g hs (Cons((x2, VUnit), cenv2)) body2 c2 of
@@ -292,24 +293,24 @@ def builtin2 : G -> List H -> List u8 -> Value -> Value -> World ->{Diverge, Pan
                 | Bad(m, c3) -> Bad(m, c3) }
             | Bad(m, c2) -> Bad(m, c2) })
       | _ -> Bad("stuck: par of a non-closure", cells) })
-    else if string.equal name "parMap" then (case (a, b) of
+    else if nEqL name "parMap" then (case (a, b) of
       { (VClo(cenv, x, body), VArray(xs)) -> evalParMap g hs cenv x body (unbox xs) 0 arrayEmpty cells
       | _ -> Bad("stuck: parMap of wrong arguments", cells) })
-    else if string.equal name "chanSend" then (case a of
+    else if nEqL name "chanSend" then (case a of
       { VTx(cid) -> Val(VTx(cid), sendChan cid b cells)
       | _ -> Bad("stuck: chanSend of non-Tx", cells) })
     else case (a, b) of
-    { (VFloat(x), VFloat(y)) -> if string.equal name "floatPow" then Val(VFloat(floatPow x y), cells) else Bad("stuck: float builtin", cells)
-    | (VInt(w, n), x) -> if string.equal name "arrayNew" then (if n < 0 then outOfBounds cells else Val(VArray(box (array.make n x)), cells)) else Bad("stuck: builtin", cells)
+    { (VFloat(x), VFloat(y)) -> if nEqL name "floatPow" then Val(VFloat(floatPow x y), cells) else Bad("stuck: float builtin", cells)
+    | (VInt(w, n), x) -> if nEqL name "arrayNew" then (if n < 0 then outOfBounds cells else Val(VArray(box (array.make n x)), cells)) else Bad("stuck: builtin", cells)
     | (VArray(xs), VInt(w, i)) ->
-        if string.equal name "arrayGet" then (if i < 0 || i >= array.length (unbox xs) then outOfBounds cells else Val(array.get (unbox xs) i, cells))
-        else if string.equal name "arrayPush" then Val(VArray(box (array.push (unbox xs) b)), cells)
+        if nEqL name "arrayGet" then (if i < 0 || i >= array.length (unbox xs) then outOfBounds cells else Val(array.get (unbox xs) i, cells))
+        else if nEqL name "arrayPush" then Val(VArray(box (array.push (unbox xs) b)), cells)
         else Bad("stuck: array builtin", cells)
     | (VArray(xs), VArray(ys)) ->
-        if string.equal name "arrayCompare" then Val(VInt(i64W (), compareFrom (unbox xs) (unbox ys) 0), cells)
-        else if string.equal name "arrayPush" then Val(VArray(box (array.push (unbox xs) b)), cells)
+        if nEqL name "arrayCompare" then Val(VInt(i64W (), compareFrom (unbox xs) (unbox ys) 0), cells)
+        else if nEqL name "arrayPush" then Val(VArray(box (array.push (unbox xs) b)), cells)
         else Bad("stuck: array builtin", cells)
-    | (VArray(xs), x) -> if string.equal name "arrayPush" then Val(VArray(box (array.push (unbox xs) x)), cells) else Bad("stuck: array builtin", cells)
+    | (VArray(xs), x) -> if nEqL name "arrayPush" then Val(VArray(box (array.push (unbox xs) x)), cells) else Bad("stuck: array builtin", cells)
     | _ -> Bad("stuck: builtin", cells) }
 
 -- arrayCompare: two arrays of integers in element order, -1, 0 or 1.
@@ -321,37 +322,36 @@ def compareFrom : Array Value -> Array Value -> i64 ->{Diverge, Panic} i64 =
       { (VInt(w, x), VInt(w2, y)) -> if x < y then -1 else if y < x then 1 else compareFrom xs ys (i + 1)
       | _ -> 0 }
 
-def builtin3 : List u8 -> Value -> Value -> Value -> World ->{Diverge, Panic} Out =
+def builtin3 : Array u8 -> Value -> Value -> Value -> World ->{Diverge, Panic} Out =
   \name a b c cells. case (a, (b, c)) of
     { (VArray(xs), (VInt(w, i), x)) ->
-        if string.equal name "arraySet" then (if i < 0 || i >= array.length (unbox xs) then outOfBounds cells else Val(VArray(box (array.set (unbox xs) i x)), cells))
+        if nEqL name "arraySet" then (if i < 0 || i >= array.length (unbox xs) then outOfBounds cells else Val(VArray(box (array.set (unbox xs) i x)), cells))
         else Bad("stuck: array builtin", cells)
     | _ -> Bad("stuck: builtin", cells) }
 
 -- Primitives ----------------------------------------------------------------------------------
 
-def prim : List u8 -> Value -> Value -> World ->{Diverge, Panic} Out =
+def prim : Array u8 -> Value -> Value -> World ->{Diverge, Panic} Out =
   \op a b cells. case (a, b) of
     { (VInt(w, x), VInt(w2, y)) ->
-        if string.equal op "==" then Val(VBool(x == y), cells)
-        else if string.equal op "<" then Val(VBool(ltInt w x y), cells)
-        else if string.equal op "land" then Val(VInt(w, x land y), cells)
-        else if string.equal op "lor" then Val(VInt(w, x lor y), cells)
-        else if string.equal op "lxor" then Val(VInt(w, x lxor y), cells)
-        else if string.equal op "lsl" then Val(VInt(w, shl w x y), cells)
-        else if string.equal op "lsr" then Val(VInt(w, shr w x y), cells)
-        else (case op of
-          { Cons(base, suffix) -> arith base (unbox suffix) w x y cells
-          | Nil -> Bad("stuck: primitive", cells) })
-    | (VBool(x), VBool(y)) -> if string.equal op "==" then Val(VBool(x == y), cells) else Bad("stuck: primitive on Bool", cells)
+        if nEqL op "==" then Val(VBool(x == y), cells)
+        else if nEqL op "<" then Val(VBool(ltInt w x y), cells)
+        else if nEqL op "land" then Val(VInt(w, x land y), cells)
+        else if nEqL op "lor" then Val(VInt(w, x lor y), cells)
+        else if nEqL op "lxor" then Val(VInt(w, x lxor y), cells)
+        else if nEqL op "lsl" then Val(VInt(w, shl w x y), cells)
+        else if nEqL op "lsr" then Val(VInt(w, shr w x y), cells)
+        else if nIsEmpty op then Bad("stuck: primitive", cells)
+        else arith (nAt op 0) (if nLen op > 1 then nAt op 1 else 0u8) w x y cells
+    | (VBool(x), VBool(y)) -> if nEqL op "==" then Val(VBool(x == y), cells) else Bad("stuck: primitive on Bool", cells)
     | (VFloat(x), VFloat(y)) ->
-        if string.equal op "+" then Val(VFloat(x + y), cells)
-        else if string.equal op "-" then Val(VFloat(x - y), cells)
-        else if string.equal op "*" then Val(VFloat(x * y), cells)
-        else if string.equal op "/" then Val(VFloat(x / y), cells)
-        else if string.equal op "==" then Val(VBool(x == y), cells)
-        else if string.equal op "<" then Val(VBool(x < y), cells)
-        else if string.equal op ">=" then Val(VBool(x >= y), cells)
+        if nEqL op "+" then Val(VFloat(x + y), cells)
+        else if nEqL op "-" then Val(VFloat(x - y), cells)
+        else if nEqL op "*" then Val(VFloat(x * y), cells)
+        else if nEqL op "/" then Val(VFloat(x / y), cells)
+        else if nEqL op "==" then Val(VBool(x == y), cells)
+        else if nEqL op "<" then Val(VBool(x < y), cells)
+        else if nEqL op ">=" then Val(VBool(x >= y), cells)
         else Bad("stuck: float primitive", cells)
     | _ -> Bad("stuck: primitive on mixed values", cells) }
 
@@ -361,7 +361,7 @@ def intToFloat : W -> i64 -> f64 =
 
 -- Integer arithmetic, as Eval.hs: the exact result, range-checked against the width, then the
 -- operator's mode: checked (panic), % (wrap), | (saturate) or ? (Option).
-def arith : u8 -> List u8 -> W -> i64 -> i64 -> World ->{Diverge, Panic} Out =
+def arith : u8 -> u8 -> W -> i64 -> i64 -> World ->{Diverge, Panic} Out =
   \base suffix w x y cells.
     if (base == '/' || base == '%') && y == 0 then Bad("division by zero", cells)
     else
@@ -369,10 +369,10 @@ def arith : u8 -> List u8 -> W -> i64 -> i64 -> World ->{Diverge, Panic} Out =
       let fits = case exact of { Some(r) -> inRange w r | None -> false } in
       if fits then
         (let r = case exact of { Some(r) -> r | None -> 0 } in
-         if string.equal suffix "?" then Val(VCon("Some", box Cons(VInt(w, r), box Nil)), cells) else Val(VInt(w, r), cells))
-      else if string.equal suffix "?" then Val(VCon("None", box Nil), cells)
-      else if string.equal suffix "%" then Val(VInt(w, norm w (wrapOf base x y)), cells)
-      else if string.equal suffix "|" then Val(VInt(w, saturate base w x y exact), cells)
+         if suffix == '?' then Val(VCon(nb "Some", box Cons(VInt(w, r), box Nil)), cells) else Val(VInt(w, r), cells))
+      else if suffix == '?' then Val(VCon(nb "None", box Nil), cells)
+      else if suffix == '%' then Val(VInt(w, norm w (wrapOf base x y)), cells)
+      else if suffix == '|' then Val(VInt(w, saturate base w x y exact), cells)
       else Bad(append "arithmetic overflow: " (append (showInt w x) (append (symOf base) (append (showInt w y) (append " in " (wName w))))), cells)
 
 -- The result in the 64-bit domain (signed for every width but u64), or None when it doesn't
@@ -436,8 +436,8 @@ def show : Value ->{Diverge, Panic} List u8 =
     | VBool(b) -> if b then "true" else "false"
     | VClo(e, x, b) -> "<closure>"
     | VCon(c, vs) -> (case unbox vs of
-        { Nil -> c
-        | more -> append c (append "(" (append (string.join ", " (map show more)) ")")) })
+        { Nil -> nToList c
+        | more -> append (nToList c) (append "(" (append (string.join ", " (map show more)) ")")) })
     | VBox(a) -> append "box " (show (unbox a))
     | VPair(a, b) -> append "(" (append (show (unbox a)) (append ", " (append (show (unbox b)) ")")))
     | VCodata(e, bs) -> "<codata>"
@@ -458,7 +458,7 @@ def pushN : Array i64 -> i64 -> i64 ->{Diverge} Array i64 =
   \arr n v. if n <= 0 then arr else pushN (array.push arr v) (n -% 1) v
 
 def globalsOf : List Decl -> G =
-  \ds. G(prelude.foldl (\m d. case d of { DDef(f, t, e) -> map.insert string.compare f e m | _ -> m }) map.Tip ds)
+  \ds. G(prelude.foldl (\m d. case d of { DDef(f, t, e) -> map.insert nCmp f e m | _ -> m }) map.Tip ds)
 
 -- main's value, or the panic message.
 def runMain : List (List u8, List u8) -> List Decl -> Term ->{Diverge, Panic, IO, Input} Out =
@@ -533,7 +533,7 @@ def i64V : i64 -> Value = \n. VInt(i64W (), n)
 
 -- Files (Eval.hs's machine) ----------------------------------------------------------------
 
-def fileOps : Unit ->{Diverge} List (List u8) = \u. string.split ' ' "openFile createFile appendFile readByte readAllBytes writeBytes closeFile"
+def fileOps : Unit ->{Diverge} List (Array u8) = \u. nSplit "openFile createFile appendFile readByte readAllBytes writeBytes closeFile"
 
 -- Handles count up from 3. A file the program wrote is read as it wrote it.
 def nextHandle : Fs -> i64 =
@@ -542,18 +542,18 @@ def nextHandle : Fs -> i64 =
 def contentsOf : Fs -> List u8 -> Option (List u8) =
   \f name. case f of { Fs(disk, open, written, writing) -> case lookupS name written of { Some(t) -> Some(t) | None -> lookupS name disk } }
 
-def fileOp : List u8 -> Value -> World ->{Diverge, Panic} Out =
+def fileOp : Array u8 -> Value -> World ->{Diverge, Panic} Out =
   \op v w. case w of { World(c, f, n, th) -> case f of { Fs(disk, open, written, writing) ->
     let h = nextHandle f in
-    if string.equal op "openFile" then
+    if nEqL op "openFile" then
       (case contentsOf f (bytesOf v) of
         { Some(bytes) -> Val(i64V h, World(c, Fs(disk, putI h bytes open, written, writing), n, th))
         | None -> Val(i64V (0 -% 1), w) })
-    else if string.equal op "createFile" || string.equal op "appendFile" then
+    else if nEqL op "createFile" || nEqL op "appendFile" then
       (let name = bytesOf v in
-       let start = if string.equal op "createFile" then Nil else (case contentsOf f name of { Some(t) -> t | None -> Nil }) in
+       let start = if nEqL op "createFile" then Nil else (case contentsOf f name of { Some(t) -> t | None -> Nil }) in
        Val(i64V h, World(c, Fs(disk, open, putS name start written, putI h name writing), n, th)))
-    else if string.equal op "writeBytes" then
+    else if nEqL op "writeBytes" then
       (case v of
         { VPair(hv, bv) -> (case unbox hv of
             { VInt(hw, k) -> (case lookupI k writing of
@@ -564,7 +564,7 @@ def fileOp : List u8 -> Value -> World ->{Diverge, Panic} Out =
                 | None -> Bad("writeBytes on a handle that isn't open for writing", w) })
             | _ -> Bad("stuck: writeBytes", w) })
         | _ -> Bad("stuck: writeBytes", w) })
-    else if string.equal op "readByte" then
+    else if nEqL op "readByte" then
       (case v of
         { VInt(hw, k) -> (case lookupI k open of
             { Some(bytes) -> (case bytes of
@@ -572,7 +572,7 @@ def fileOp : List u8 -> Value -> World ->{Diverge, Panic} Out =
                 | Nil -> Val(i64V (0 -% 1), w) })
             | None -> Bad("readByte on a handle that isn't open", w) })
         | _ -> Bad("stuck: readByte", w) })
-    else if string.equal op "readAllBytes" then
+    else if nEqL op "readAllBytes" then
       (case v of
         { VInt(hw, k) -> (case lookupI k open of
             { Some(bytes) -> Val(VArray(box (array.fromList (map (\b. VInt(W(false, 8), b as i64)) bytes))), World(c, Fs(disk, putI k Nil open, written, writing), n, th))
@@ -584,17 +584,17 @@ def fileOp : List u8 -> Value -> World ->{Diverge, Panic} Out =
 
 -- The loopback network (Eval.hs's network) -------------------------------------------------
 
-def netOps : Unit ->{Diverge} List (List u8) =
-  \u. string.split ' ' "tcpListen tcpAccept tcpConnect sockPort sockSend sockRecv sockClose pollWait clockMs"
+def netOps : Unit ->{Diverge} List (Array u8) =
+  \u. nSplit "tcpListen tcpAccept tcpConnect sockPort sockSend sockRecv sockClose pollWait clockMs"
 
 -- Each socket receives into a buffer this size: a sender to a full one waits.
 def buffer : Unit -> i64 = \u. 65536
 
-def netOp : List u8 -> Value -> World ->{Diverge, Panic} Out =
+def netOp : Array u8 -> Value -> World ->{Diverge, Panic} Out =
   \op v w. case w of { World(c, f, n, th) -> case n of { Net(ls, socks, next, port, clock) ->
     let ok = \r n2. Val(i64V r, World(c, f, n2, th)) in
-    let bad = Bad(append "bad Net operation " op, w) in
-    if string.equal op "tcpListen" then
+    let bad = Bad(append "bad Net operation " (nToList op), w) in
+    if nEqL op "tcpListen" then
       (case v of
         { VPair(a, pv) -> (case unbox pv of
             { VInt(pw, p) ->
@@ -602,9 +602,9 @@ def netOp : List u8 -> Value -> World ->{Diverge, Panic} Out =
                 else ok next (Net(putI next ((if p == 0 then port else p), Nil) ls, socks, next + 1, (if p == 0 then port + 1 else port), clock))
             | _ -> bad })
         | _ -> bad })
-    else if string.equal op "sockPort" then
+    else if nEqL op "sockPort" then
       (case v of { VInt(fw, fd) -> ok (case lookupI fd ls of { Some(pw2) -> let (lp, wt) = pw2 in lp | None -> 0 -% 1 }) n | _ -> bad })
-    else if string.equal op "tcpAccept" then
+    else if nEqL op "tcpAccept" then
       (case v of
         { VInt(fw, fd) -> (case lookupI fd ls of
             { Some(pw2) -> let (lp, wt) = pw2 in (case wt of
@@ -612,7 +612,7 @@ def netOp : List u8 -> Value -> World ->{Diverge, Panic} Out =
                 | Nil -> ok (0 -% 1) n })
             | None -> ok (0 -% 1) n })
         | _ -> bad })
-    else if string.equal op "tcpConnect" then
+    else if nEqL op "tcpConnect" then
       (case v of
         { VPair(a, pv) -> (case unbox pv of
             { VInt(pw, p) -> (case listenerOn p ls of
@@ -624,7 +624,7 @@ def netOp : List u8 -> Value -> World ->{Diverge, Panic} Out =
                 | None -> ok (0 -% 1) n })
             | _ -> bad })
         | _ -> bad })
-    else if string.equal op "sockSend" then
+    else if nEqL op "sockSend" then
       (case v of
         { VPair(fv, rest) -> (case (unbox fv, unbox rest) of
             { (VInt(fw, fd), VPair(bv, fromv)) -> (case unbox fromv of
@@ -641,13 +641,13 @@ def netOp : List u8 -> Value -> World ->{Diverge, Panic} Out =
                 | _ -> bad })
             | _ -> bad })
         | _ -> bad })
-    else if string.equal op "sockRecv" then
+    else if nEqL op "sockRecv" then
       (case v of
         { VInt(fw, fd) -> (case lookupI fd socks of
             { Some(s) -> (case s of { Sock(peer, inbox, closed) -> Val(byteArray inbox, World(c, f, Net(ls, putI fd (Sock(peer, Nil, closed)) socks, next, port, clock), th)) })
             | None -> Val(byteArray Nil, w) })
         | _ -> bad })
-    else if string.equal op "sockClose" then
+    else if nEqL op "sockClose" then
       (case v of
         { VInt(fw, fd) ->
             let socks2 = case lookupI fd socks of
@@ -657,7 +657,7 @@ def netOp : List u8 -> Value -> World ->{Diverge, Panic} Out =
               | None -> socks } in
             Val(VUnit, World(c, f, Net(delI fd ls, socks2, next, port, clock), th))
         | _ -> bad })
-    else if string.equal op "pollWait" then
+    else if nEqL op "pollWait" then
       (case v of
         { VPair(fv, tv) -> (case unbox tv of
             { VInt(tw, timeout) ->
@@ -668,7 +668,7 @@ def netOp : List u8 -> Value -> World ->{Diverge, Panic} Out =
                             else ok (0 -% 1) (Net(ls, socks, next, port, clock + timeout)) })
             | _ -> bad })
         | _ -> bad })
-    else if string.equal op "clockMs" then ok clock n
+    else if nEqL op "clockMs" then ok clock n
     else bad } }
 
 def listenerOn : i64 -> List (i64, (i64, List i64)) -> Option i64 =
@@ -759,8 +759,8 @@ def recvChan : G -> i64 -> World ->{Diverge, Panic, IO, Input} Out =
   \g cid w. case w of { World(c, f, n, th) -> case th of { Th(ts, cs, nxt) ->
     case lookupI cid cs of
       { Some(qc) -> let (q, cl) = qc in case q of
-          { Cons(v, rest) -> Val(VCon("Some", box Cons(VPair(box v, box VRx(cid)), box Nil)), World(c, f, n, Th(ts, putI cid (unbox rest, cl) cs, nxt)))
-          | Nil -> if cl then Val(VCon("None", box Nil), World(c, f, n, Th(ts, delI cid cs, nxt)))
+          { Cons(v, rest) -> Val(VCon(nb "Some", box Cons(VPair(box v, box VRx(cid)), box Nil)), World(c, f, n, Th(ts, putI cid (unbox rest, cl) cs, nxt)))
+          | Nil -> if cl then Val(VCon(nb "None", box Nil), World(c, f, n, Th(ts, delI cid cs, nxt)))
                    else case firstPending ts of
                      { Some(tv) -> let (tid, clo) = tv in
                          let w2 = World(c, f, n, Th(delI tid ts, cs, nxt)) in

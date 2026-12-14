@@ -8,15 +8,15 @@ import lexer
 
 def showTok : Tok ->{IO, Diverge, Panic} Unit =
   \t. case t of
-    { Ident(w) -> print "ident "; print w
-    | Upper(w) -> print "upper "; print w
-    | Keyword(w) -> print "keyword "; print w
-    | EffVar(w) -> print "effvar "; print w
-    | Num(v, w) -> print "num "; printU64 v; print w
+    { Ident(w) -> print "ident "; printB w
+    | Upper(w) -> print "upper "; printB w
+    | Keyword(w) -> print "keyword "; printB w
+    | EffVar(w) -> print "effvar "; printB w
+    | Num(v, w) -> print "num "; printU64 v; printB w
     | Flt(v, e) -> print "float "; printU64 v; putc('e'); printInt e
     | Char(c) -> print "char "; printU64 (c as u64)
     | Str(s) -> print "str \""; quoted s; putc('"')
-    | Sym(w) -> print "sym "; print w
+    | Sym(w) -> print "sym "; printB w
     | Error(msg) -> print "error "; print msg
     | End -> print "end" }
 

@@ -416,6 +416,7 @@ arrayPop a = do
 bytesCompare :: Monad m => Asm m -> m ()
 bytesCompare a = do
   fn a "_keel_bytes_compare"
+  branch a Eq (A 0) (R (A 1)) same
   load a Word (T 0) (A 0) 0
   load a Word (T 1) (A 1) 0
   mov a (T 2) (R (T 0)) -- the shorter length
@@ -459,6 +460,7 @@ bytesCompare a = do
   label a lengths
   branch a Ltu (T 0) (R (T 1)) less
   branch a Ne (T 0) (R (T 1)) greater
+  label a same
   mov a (A 0) (I 0)
   ret a
   label a greater
@@ -466,6 +468,7 @@ bytesCompare a = do
   ret a
   where
     elems = 2 * wordBytes a
+    same = local a "bcmp_same"
     shorter = local a "bcmp_shorter"
     wordLoop = local a "bcmp_words"
     differ = local a "bcmp_differ"

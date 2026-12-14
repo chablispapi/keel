@@ -6,14 +6,20 @@ import std.string
 import std.bytes
 
 data Tok =
-    Ident(List u8) | Upper(List u8) | Keyword(List u8) | EffVar(List u8)
-  | Num(u64, List u8) | Flt(u64, i64) | Char(u8) | Str(List u8) | Sym(List u8) | Error(List u8) | End
+    Ident(Array u8) | Upper(Array u8) | Keyword(Array u8) | EffVar(Array u8)
+  | Num(u64, Array u8) | Flt(u64, i64) | Char(u8) | Str(List u8) | Sym(Array u8) | Error(List u8) | End
 
 -- A token and where it starts: line and column, both from 1, columns in bytes.
 data Token = At(i64, i64, Tok)
 
 -- An escape after a backslash: the byte, the next buffer index, and how many bytes it took.
 private data Escape = Esc(u8, i64, i64) | BadEscape
+
+-- Print a byte array directly without allocating a List u8.
+def printB : Array u8 ->{IO, Diverge, Panic} Unit = \bs. printBFrom bs 0 (arrayLength bs)
+
+private def printBFrom : Array u8 -> i64 -> i64 ->{IO, Diverge, Panic} Unit =
+  \bs i n. if i >= n then () else (putc(arrayGet bs i); printBFrom bs (i + 1) n)
 
 def lex : List u8 -> i64 -> i64 ->{Diverge, Panic} List Token =
   \s line col. lexBytes (bytes.fromList s) line col
@@ -33,7 +39,7 @@ private def lexAt : Array u8 -> i64 -> i64 -> i64 -> i64 ->{Diverge, Panic} List
       else if c == '{' && byteIs buf n next '-' then blockB buf n (i + 2) 1 line (col + 2) line col
       else if string.isAlpha c then
         (let end = scanIdent buf n next in
-         let w = sliceList buf i end in
+         let w = bytes.slice buf i end in
          let kind = if isKeyword w then Keyword(w) else if isUpper c then Upper(w) else Ident(w) in
          emitB buf n line col kind end (end - i))
       else if c == '0' && byteIs buf n next 'x' then numberB buf n 16 0 0 (i + 2) line col 2
@@ -42,9 +48,9 @@ private def lexAt : Array u8 -> i64 -> i64 -> i64 -> i64 ->{Diverge, Panic} List
       else if c == '\'' then quoteB buf n next line col
       else if isOpChar c then
         (let end = scanOp buf n next in
-         emitB buf n line col (Sym(sliceList buf i end)) end (end - i))
-      else if c == '.' && byteIs buf n next '.' then emitB buf n line col (Sym("..")) (i + 2) 2
-      else if isPunct c then emitB buf n line col (Sym(Cons(c, box Nil))) next 1
+         emitB buf n line col (Sym(bytes.slice buf i end)) end (end - i))
+      else if c == '.' && byteIs buf n next '.' then emitB buf n line col (Sym(bytes.fromList "..")) (i + 2) 2
+      else if isPunct c then emitB buf n line col (Sym(arrayNew 1 c)) next 1
       else stop line col "unexpected character"
 
 private def emitB : Array u8 -> i64 -> i64 -> i64 -> Tok -> i64 -> i64 ->{Diverge, Panic} List Token =
@@ -87,10 +93,10 @@ private def suffixB : Array u8 -> i64 -> u64 -> i64 -> i64 -> i64 -> i64 -> i64 
     if cnt == 0 then stop line col "expected digits"
     else
       let end = scanIdent buf n i in
-      if end == i then emitB buf n line col (Num(v, Nil)) i width
+      if end == i then emitB buf n line col (Num(v, arrayEmpty)) i width
       else
-        let w = sliceList buf i end in
-        if member w (string.split ' ' "i8 i16 i32 i64 u8 u16 u32 u64 usize")
+        let w = bytes.slice buf i end in
+        if memberB w (map bytes.fromList (string.split ' ' "i8 i16 i32 i64 u8 u16 u32 u64 usize"))
         then emitB buf n line col (Num(v, w)) end (width + (end - i))
         else stop line (col + width) "unexpected letter after a number"
 
@@ -209,7 +215,7 @@ private def quoteB : Array u8 -> i64 -> i64 -> i64 -> i64 ->{Diverge, Panic} Lis
       else if byteIs buf n next '\'' then emitB buf n line col (Char(c)) (i + 2) 3
       else if isIdentChar c then
         (let end = scanIdent buf n next in
-         emitB buf n line col (EffVar(sliceList buf i end)) end (1 + (end - i)))
+         emitB buf n line col (EffVar(bytes.slice buf i end)) end (1 + (end - i)))
       else stop line col "unexpected '"
 
 -- Byte helpers -----------------------------------------------------------------------------
@@ -226,17 +232,11 @@ private def scanIdent : Array u8 -> i64 -> i64 ->{Diverge, Panic} i64 =
 private def scanOp : Array u8 -> i64 -> i64 ->{Diverge, Panic} i64 =
   \buf n i. if i < n && isOpChar (arrayGet buf i) then scanOp buf n (i + 1) else i
 
-private def sliceListGo : Array u8 -> i64 -> i64 -> List u8 ->{Diverge, Panic} List u8 =
-  \buf lo hi acc. if hi <= lo then acc else sliceListGo buf lo (hi - 1) (Cons(arrayGet buf (hi - 1), box acc))
+private def memberB : Array u8 -> List (Array u8) ->{Diverge} Bool =
+  \w ws. case ws of { Nil -> false | Cons(k, rest) -> bytes.equal w k || memberB w (unbox rest) }
 
-private def sliceList : Array u8 -> i64 -> i64 ->{Diverge, Panic} List u8 =
-  \buf lo hi. sliceListGo buf lo hi Nil
-
-private def member : List u8 -> List (List u8) ->{Diverge} Bool =
-  \w ws. case ws of { Nil -> false | Cons(k, rest) -> string.equal w k || member w (unbox rest) }
-
-private def isKeyword : List u8 ->{Diverge} Bool =
-  \w. member w (string.split ' ' "data linear codata effect def main forall let in var if then else case of cocase handle with box unbox true false mut Box Unit Bool Free Lin bitdata land lor lxor lsl lsr as import private cell")
+private def isKeyword : Array u8 ->{Diverge} Bool =
+  \w. memberB w (map bytes.fromList (string.split ' ' "data linear codata effect def main forall let in var if then else case of cocase handle with box unbox true false mut Box Unit Bool Free Lin bitdata land lor lxor lsl lsr as import private cell"))
 
 private def isUpper : u8 -> Bool = \c. c >= 'A' && c <= 'Z'
 

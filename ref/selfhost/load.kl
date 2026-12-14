@@ -8,6 +8,7 @@ import std.file
 import lexer
 import parser
 import checker
+import name
 
 data Result a e = Ok(a) | Err(e)
 
@@ -27,11 +28,13 @@ def dropToSlash : List u8 -> List u8 =
 
 -- The file of an import, as Keel.Modules.importPath: `a.b` is ROOT/a/b.kl, `std.m` is
 -- std/m.kl (relative to ref/, where keelc's std lives).
-def importPath : List u8 -> List u8 ->{Diverge} List u8 =
-  \root imp. case imp of
-    { Cons(s, Cons(t, Cons(d, Cons(dot, m)))) ->
-        if s == 's' && t == 't' && d == 'd' && dot == '.' then append "std/" (file (unbox m)) else append root (file imp)
-    | _ -> append root (file imp) }
+def importPath : List u8 -> Array u8 ->{Diverge, Panic} List u8 =
+  \root impA.
+    let imp = nToList impA in
+    case imp of
+      { Cons(s, Cons(t, Cons(d, Cons(dot, m)))) ->
+          if s == 's' && t == 't' && d == 'd' && dot == '.' then append "std/" (file (unbox m)) else append root (file imp)
+      | _ -> append root (file imp) }
 
 def file : List u8 ->{Diverge} List u8 =
   \m. append (map (\c. if c == '.' then '/' else c) m) ".kl"
@@ -46,18 +49,18 @@ def load : List u8 ->{Files, Diverge, Panic} Result Module (List u8) =
 
 -- Every module the entry imports, transitively, then the entry, each loaded once and after
 -- the modules it imports (Keel.Modules.visit): (module name, module).
-def visit : List u8 -> List (List u8) -> List u8 -> List u8 -> List (List u8, (List u8, Module)) ->{Files, Diverge, Panic} Result (List (List u8, (List u8, Module))) (List u8) =
+def visit : List u8 -> List (Array u8) -> Array u8 -> List u8 -> List (Array u8, (Array u8, Module)) ->{Files, Diverge, Panic} Result (List (Array u8, (Array u8, Module))) (List u8) =
   \root stack name path done.
-    if checker.elem name stack then Err(append "import cycle at " name)
-    else if any (\d. let (n, pm) = d in string.equal n name) done then Ok(done)
+    if checker.elem name stack then Err(append "import cycle at " (nToList name))
+    else if any (\d. let (n, pm) = d in nEq n name) done then Ok(done)
     else case load path of
       { Err(e) -> Err(e)
       | Ok(m) -> case m of
           { Module(imps, ds, entry) -> case visitAll root (Cons(name, box stack)) imps done of
               { Err(e) -> Err(e)
-              | Ok(done) -> Ok(append done (Cons((name, (path, Module(imps, ds, entry))), box Nil))) } } }
+              | Ok(done) -> Ok(append done (Cons((name, (nb path, Module(imps, ds, entry))), box Nil))) } } }
 
-def visitAll : List u8 -> List (List u8) -> List (List u8, List u8) -> List (List u8, (List u8, Module)) ->{Files, Diverge, Panic} Result (List (List u8, (List u8, Module))) (List u8) =
+def visitAll : List u8 -> List (Array u8) -> List (Array u8, Array u8) -> List (Array u8, (Array u8, Module)) ->{Files, Diverge, Panic} Result (List (Array u8, (Array u8, Module))) (List u8) =
   \root stack imps done. case imps of
     { Nil -> Ok(done)
     | Cons(iq, rest) -> let (imp, q) = iq in
@@ -72,47 +75,50 @@ def visitAll : List u8 -> List (List u8) -> List (List u8, List u8) -> List (Lis
 -- while loading, and the test skips files that don't load. Such a name stays as written.
 --
 -- Scope(public names by module, duplicated public names, the prelude's names, entry module).
-data Scope = Scope(map.Map (List u8) (List (List u8)), map.Map (List u8) Bool, map.Map (List u8) Bool, List u8)
+data Scope = Scope(map.Map (Array u8) (List (Array u8)), map.Map (Array u8) Bool, map.Map (Array u8) Bool, Array u8)
 
 -- A module's resolver: Res(scope, plain name → internal, qualifier → module, its file).
-data Res = Res(Scope, map.Map (List u8) (List u8), map.Map (List u8) (List u8), List u8)
+data Res = Res(Scope, map.Map (Array u8) (Array u8), map.Map (Array u8) (Array u8), Array u8)
 
-def mapGet : forall (v : Free). List u8 -> map.Map (List u8) v ->{Diverge} Option v =
-  \k m. map.lookup string.compare k m
+def mapGet : forall (v : Free). Array u8 -> map.Map (Array u8) v ->{Diverge} Option v =
+  \k m. map.lookup nCmp k m
 
-def mapPut : forall (v : Free). List u8 -> v -> map.Map (List u8) v ->{Diverge} map.Map (List u8) v =
-  \k v m. map.insert string.compare k v m
+def mapPut : forall (v : Free). Array u8 -> v -> map.Map (Array u8) v ->{Diverge} map.Map (Array u8) v =
+  \k v m. map.insert nCmp k v m
 
-def mapHas : forall (v : Free). List u8 -> map.Map (List u8) v ->{Diverge} Bool =
+def mapHas : forall (v : Free). Array u8 -> map.Map (Array u8) v ->{Diverge} Bool =
   \k m. case mapGet k m of { Some(v) -> true | None -> false }
 
-def namesOf : List u8 -> map.Map (List u8) (List (List u8)) ->{Diverge} List (List u8) =
+def namesOf : Array u8 -> map.Map (Array u8) (List (Array u8)) ->{Diverge} List (Array u8) =
   \m pubs. case mapGet m pubs of { Some(xs) -> xs | None -> Nil }
 
-def dupPubsOf : List (List u8, List (List u8)) ->{Diverge} map.Map (List u8) Bool =
+def dupPubsOf : List (Array u8, List (Array u8)) ->{Diverge} map.Map (Array u8) Bool =
   \ms.
     let counts = foldl (\acc mn. let (m, xs) = mn in
       foldl (\a n. mapPut n (case mapGet n a of { Some(k) -> k +% 1 | None -> 1 }) a) acc xs) map.Tip ms in
     foldl (\acc kv. let (n, k) = kv in if k > 1 then mapPut n true acc else acc) map.Tip (map.toList counts)
 
-def internal : Scope -> List u8 -> Bool -> List u8 ->{Diverge} List u8 =
+def internal : Scope -> Array u8 -> Bool -> Array u8 ->{Diverge, Panic} Array u8 =
   \sc m priv n. case sc of
     { Scope(pubs, dupPubs, pre, entry) ->
-        if priv || mapHas n dupPubs || (not (string.equal m entry) && mapHas n pre) then append n (Cons('@', box m)) else n }
+        if priv || mapHas n dupPubs || (not (nEq m entry) && mapHas n pre) then nApp n (nCons '@' m) else n }
 
-def plain : Res -> List u8 ->{Diverge} List u8 =
+def plain : Res -> Array u8 ->{Diverge} Array u8 =
   \r n. case r of
     { Res(sc, plainMap, quals, file) -> case mapGet n plainMap of { Some(i) -> i | None -> n } }
 
 -- A name as written, maybe qualified: q.f, q.Type, q.Con, prelude.f.
-def name : Res -> List u8 ->{Diverge} List u8 =
+def name : Res -> Array u8 ->{Diverge, Panic} Array u8 =
   \r n. case r of
     { Res(sc, plainMap, quals, file) ->
-        let q = takeTo '.' n in let f = dropTo '.' n in
-        if checker.isNil f then plain r n
-        else case mapGet q quals of
-          { Some(m) -> internal sc m false f
-          | None -> if string.equal q "prelude" then f else plain r n } }
+        let i = nFindByte '.' n in
+        if i < 0 then plain r n
+        else
+          let q = nSlice n 0 i in
+          let f = nSlice n (i +% 1) (nLen n) in
+          case mapGet q quals of
+            { Some(m) -> internal sc m false f
+            | None -> if nEqL q "prelude" then f else plain r n } }
 
 def takeTo : u8 -> List u8 -> List u8 =
   \c s. case s of { Nil -> Nil | Cons(x, rest) -> if x == c then Nil else Cons(x, box (takeTo c (unbox rest))) }
@@ -120,7 +126,7 @@ def takeTo : u8 -> List u8 -> List u8 =
 def dropTo : u8 -> List u8 -> List u8 =
   \c s. case s of { Nil -> Nil | Cons(x, rest) -> if x == c then unbox rest else dropTo c (unbox rest) }
 
-def ty : Res -> Ty ->{Diverge} Ty =
+def ty : Res -> Ty ->{Diverge, Panic} Ty =
   \r t. case t of
     { TData(n, args) -> TData(name r n, box (map (\a. ty r a) (unbox args)))
     | TFun(a, e, b) -> TFun(box (ty r (unbox a)), effs r e, box (ty r (unbox b)))
@@ -132,17 +138,17 @@ def ty : Res -> Ty ->{Diverge} Ty =
     | TForall(vs, es, b) -> TForall(vs, es, box (ty r (unbox b)))
     | _ -> t }
 
-def effs : Res -> List (List u8) ->{Diverge} List (List u8) =
-  \r e. checker.sFrom (map (\l. case l of { Cons(c, rest) -> if c == '\'' then Cons(c, rest) else name r (Cons(c, rest)) | Nil -> Nil }) e)
+def effs : Res -> List (Array u8) ->{Diverge, Panic} List (Array u8) =
+  \r e. checker.sFrom (map (\l. if nStartsWith '\'' l then l else name r l) e)
 
 -- Global names in a term; local variables (bound) may shadow them.
-def term : Res -> List (List u8) -> Term ->{Diverge} Term =
+def term : Res -> List (Array u8) -> Term ->{Diverge, Panic} Term =
   \r bound tm. case tm of
     { EVar(x) -> if checker.elem x bound then EVar(x) else EVar(plain r x)
     | EProj(e, o) -> (case unbox e of
         { EVar(q) -> (case r of
             { Res(sc, plainMap, quals, file) ->
-                if not (checker.elem q bound) && (mapHas q quals || string.equal q "prelude") then EVar(name r (append q (Cons('.', box o))))
+                if not (checker.elem q bound) && (mapHas q quals || nEqL q "prelude") then EVar(name r (nApp q (nCons '.' o)))
                 else EProj(box (EVar(q)), o) })
         | e2 -> EProj(box (term r bound e2), o) })
     | EAt(f, l, c, b) -> (case r of { Res(sc, plainMap, quals, file) -> EAt(file, l, c, box (term r bound (unbox b))) })
@@ -161,7 +167,7 @@ def term : Res -> List (List u8) -> Term ->{Diverge} Term =
     | EPair(a, b) -> EPair(box (term r bound (unbox a)), box (term r bound (unbox b)))
     | ECon(c, tys, args) -> ECon(name r c, box (map (\t. ty r t) (unbox tys)), box (map (\a. term r bound a) (unbox args)))
     | ECase(e, alts) -> ECase(box (term r bound (unbox e)),
-        box (map (\al. case al of { Alt(c, xs, b) -> Alt(if string.equal c "_" then c else name r c, xs, term r (append xs bound) b) }) (unbox alts)))
+        box (map (\al. case al of { Alt(c, xs, b) -> Alt(if nEqL c "_" then c else name r c, xs, term r (append xs bound) b) }) (unbox alts)))
     | EHandle(l, e, cs) -> EHandle(name r l, box (term r bound (unbox e)),
         box (map (\al. case al of { Alt(op, xs, b) -> Alt(plain r op, xs, term r (append xs bound) b) }) (unbox cs)))
     | ECocase(d, tys, bs) -> ECocase(name r d, box (map (\t. ty r t) (unbox tys)),
@@ -170,10 +176,10 @@ def term : Res -> List (List u8) -> Term ->{Diverge} Term =
     | EBits(b, fs) -> EBits(name r b, box (map (\al. case al of { Alt(f, xs, e) -> Alt(f, xs, term r bound e) }) (unbox fs)))
     | _ -> tm }
 
-def ctors : Res -> Bool -> List Ctor ->{Diverge} List Ctor =
+def ctors : Res -> Bool -> List Ctor ->{Diverge, Panic} List Ctor =
   \r rename cs. map (\c. case c of { Ctor(n, ts) -> Ctor(if rename then plain r n else n, map (\t. ty r t) ts) }) cs
 
-def decl : Res -> Decl ->{Diverge} Decl =
+def decl : Res -> Decl ->{Diverge, Panic} Decl =
   \r d. case d of
     { DData(lin, n, ps, cs) -> DData(lin, plain r n, ps, ctors r true cs)
     | DCodata(n, ps, os) -> DCodata(plain r n, ps, ctors r false os)
@@ -184,11 +190,11 @@ def decl : Res -> Decl ->{Diverge} Decl =
     | DQueue(n, dn, len) -> DQueue(plain r n, name r dn, len)
     | DRange(n, it, loNeg, lo, hiNeg, hi) -> DRange(plain r n, it, loNeg, lo, hiNeg, hi) }
 
-def isPrimConv : List u8 ->{Diverge} Bool =
-  \t. checker.elem t (string.split ' ' "i8 i16 i32 i64 u8 u16 u32 u64 usize f64")
+def isPrimConv : Array u8 ->{Diverge} Bool =
+  \t. checker.elem t (nSplit "i8 i16 i32 i64 u8 u16 u32 u64 usize f64")
 
 -- A module's declarations and main, under program-wide names.
-def resolve : Scope -> (List u8, (List u8, Module)) ->{Diverge, Panic} (List Decl, Option Term) =
+def resolve : Scope -> (Array u8, (Array u8, Module)) ->{Diverge, Panic} (List Decl, Option Term) =
   \sc nm. let (self, pm) = nm in let (path, m) = pm in case m of
     { Module(imps, ds, entry) ->
         let imported = map (\iq. let (i, q) = iq in i) imps in
@@ -207,7 +213,7 @@ def resolve : Scope -> (List u8, (List u8, Module)) ->{Diverge, Panic} (List Dec
         let r = Res(sc, plainMap, quals, path) in
         (checker.parMapList (\pd. let (p, d) = pd in decl r d) ds, case entry of { Some(e) -> Some(term r Nil e) | None -> None }) }
 
-def namesBy : Bool -> List (List u8, (List u8, Module)) ->{Diverge} List (List u8, List (List u8)) =
+def namesBy : Bool -> List (Array u8, (Array u8, Module)) ->{Diverge} List (Array u8, List (Array u8)) =
   \priv ms. map (\nm. let (n, pm) = nm in let (path, m) = pm in case m of
     { Module(imps, ds, entry) -> (n, checker.sFrom (checker.concatMap (\pd. let (p, d) = pd in if p == priv then checker.declared d else Nil) ds)) }) ms
 
@@ -230,13 +236,13 @@ def programWith : List u8 -> List (Bool, Decl) -> Option Term ->{Files, Diverge,
     { Err(e) -> Err(e)
     | Ok(pre) -> case pre of
         { Module(pimps, pds, pentry) ->
-            let entry = if checker.isNil path then "repl" else baseName path in
-            let found = if checker.isNil path then Ok(Cons(("repl", ("repl.kl", Module(Nil, Nil, None))), box Nil)) else visit (dirOf path) Nil entry path Nil in
+            let entry = nb (if checker.isNil path then "repl" else baseName path) in
+            let found = if checker.isNil path then Ok(Cons((nb "repl", (nb "repl.kl", Module(Nil, Nil, None))), box Nil)) else visit (dirOf path) Nil entry path Nil in
             case found of
             { Err(e) -> Err(e)
             | Ok(ms0) ->
                 let ms = map (\nm. let (n, pm) = nm in let (fp, m) = pm in
-                  if string.equal n entry then (case m of { Module(imps, ds, own) -> (n, (fp, Module(imps, append ds extra, case main2 of { Some(e) -> Some(e) | None -> own }))) })
+                  if nEq n entry then (case m of { Module(imps, ds, own) -> (n, (fp, Module(imps, append ds extra, case main2 of { Some(e) -> Some(e) | None -> own }))) })
                   else nm) ms0 in
                 let lib = map (\pd. let (priv, d) = pd in d) pds in
                 let pubList = namesBy false ms in

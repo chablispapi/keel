@@ -423,7 +423,7 @@ lspChecks = do
         , (h == Just "printInt : i64 →{Diverge, IO, Panic} Unit", "hover", show h)
         , (hc == Just "Node(Box T, i64, Box T) : T", "hover on a constructor", show hc)
         , (null lib, "a module without main, checked on its own", show lib)
-        , (hl == Just "widthOf : List[u8] → W", "hover in a module without main", show hl)
+        , (hl == Just "widthOf : Array[u8] →{Panic} W", "hover in a module without main", show hl)
         , (fmap renderJson (parseJson json) == Just "{\"a\":[1,-2.5,true,null,\"x\\n\233\"],\"b\":{}}", "json", show (parseJson json))
         ]
     , not ok

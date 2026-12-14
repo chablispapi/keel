@@ -17,6 +17,7 @@ import load
 import checker
 import parser
 import eval
+import name
 
 -- The file loaded ("" for none), the declarations entered at the prompt, and the world (cells
 -- and the mocked devices), all kept between commands.
@@ -44,7 +45,7 @@ def firstWord : List u8 -> List u8 =
   \s. case s of { Nil -> Nil | Cons(c, rest) -> if c == ' ' then Nil else Cons(c, box (firstWord (unbox rest))) }
 
 def isDecl : List u8 ->{Diverge} Bool =
-  \line. checker.elem (firstWord line) (string.split ' ' "def data linear codata effect cell queue bitdata private")
+  \line. checker.elem (nb (firstWord line)) (nSplit "def data linear codata effect cell queue bitdata private")
 
 def help : Unit ->{Diverge} List u8 = \u. string.join "\n" (Cons(
   "  EXPR          check and evaluate an expression", box Cons(
@@ -80,7 +81,7 @@ def here : Session -> List u8 ->{Diverge, Panic} List u8 =
 def dropN : i64 -> List u8 ->{Diverge} List u8 =
   \n xs. if n <= 0 then xs else (case xs of { Nil -> Nil | Cons(x, rest) -> dropN (n -% 1) (unbox rest) })
 
-def effText : List (List u8) ->{Diverge} List u8 =
+def effText : List (Array u8) ->{Diverge, Panic} List u8 =
   \eff. if checker.isNil eff then "" else append " ! " (checker.showSet eff)
 
 def runExpr : Session -> List u8 ->{Files, IO, Input, Diverge, Panic} Session =
@@ -107,7 +108,7 @@ def typeOf : Session -> List u8 ->{Files, IO, Diverge, Panic} Unit =
 def declaredType : List u8 -> List Decl -> Option Ty =
   \x ds. case ds of
     { Nil -> None
-    | Cons(d, rest) -> case d of { DDef(f, t, e) -> if string.equal f x then Some(t) else declaredType x (unbox rest) | _ -> declaredType x (unbox rest) } }
+    | Cons(d, rest) -> case d of { DDef(f, t, e) -> if nEqL f x then Some(t) else declaredType x (unbox rest) | _ -> declaredType x (unbox rest) } }
 
 def declare : Session -> List u8 ->{Files, IO, Diverge, Panic} Session =
   \s text. case parseText text of
@@ -132,14 +133,14 @@ def letBind : Session -> List u8 ->{Files, IO, Diverge, Panic} Session =
       | Ok(e) -> case checkWith s Nil e of
           { Rejected(msg) -> println (here s msg); s
           | Core(ds, m, t, eff) ->
-              let effs = checker.sDelete "Alloc" eff in
+              let effs = checker.sDelete (nb "Alloc") eff in
               if not (checker.isNil effs) then (print "let needs an effect-free expression, and this one has "; print (checker.showSet effs); println "; use def"; s)
-              else case checkWith s (Cons((false, DDef(x, t, e)), box Nil)) EUnit of
+              else case checkWith s (Cons((false, DDef(nb x, t, e)), box Nil)) EUnit of
                 { Rejected(msg) -> println (here s msg); s
                 | Core(core, m2, t2, eff2) -> case s of
                     { Session(path, decls, w) ->
                         print x; print " : "; println (checker.showTy t);
-                        Session(path, append decls (Cons((false, DDef(x, t, e)), box Nil)), growCells w core) } } } }
+                        Session(path, append decls (Cons((false, DDef(nb x, t, e)), box Nil)), growCells w core) } } } }
 
 def takeTo : u8 -> List u8 -> List u8 =
   \c s. case s of { Nil -> Nil | Cons(x, rest) -> if x == c then Nil else Cons(x, box (takeTo c (unbox rest))) }

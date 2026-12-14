@@ -33,10 +33,13 @@ private def appendFrom : Array u8 -> Array u8 -> i64 ->{Diverge, Panic} Array u8
   \a b i. if i == arrayLength b then a else appendFrom (arrayPush a (arrayGet b i)) b (i + 1)
 
 -- The bytes from index from up to (not including) to.
-def slice : Array u8 -> i64 -> i64 ->{Diverge, Panic} Array u8 = \xs from to. sliceFrom xs from to arrayEmpty
+def slice : Array u8 -> i64 -> i64 ->{Diverge, Panic} Array u8 =
+  \xs from to.
+    let n = to - from in
+    if n <= 0 then arrayEmpty else sliceCopy xs from 0 n (arrayNew n 0u8)
 
-private def sliceFrom : Array u8 -> i64 -> i64 -> Array u8 ->{Diverge, Panic} Array u8 =
-  \xs i to acc. if i >= to then acc else sliceFrom xs (i + 1) to (arrayPush acc (arrayGet xs i))
+private def sliceCopy : Array u8 -> i64 -> i64 -> i64 -> Array u8 ->{Diverge, Panic} Array u8 =
+  \xs from i n acc. if i >= n then acc else sliceCopy xs from (i + 1) n (arraySet acc i (arrayGet xs (from + i)))
 
 -- FNV-1a, 64 bits.
 def hash : Array u8 ->{Diverge, Panic} i64 = \xs. hashFrom xs 0 (-3750763034362895579)
