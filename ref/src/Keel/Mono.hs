@@ -3,7 +3,7 @@
 --
 -- The output has no ∀, no type application, and no type variables outside data and codata
 -- declarations, which stay as layout templates instantiated at closed types.
-module Keel.Mono (monomorphize, isClosed, typecheck, typecheckWithInfo, compile, compileWith, compileFromMono) where
+module Keel.Mono (monomorphize, isClosed, typecheck, typecheckWithInfo, typecheckWithOpts, compile, compileWith, compileFromMono, compileFromMonoWith) where
 
 import Control.Monad (forM_, unless)
 import Data.List (intercalate)
@@ -11,25 +11,42 @@ import Data.Map.Strict qualified as M
 import Data.Set qualified as S
 import Keel.Check (ErrKind (..), TypeError (..), checkProgram, localTypes, recursiveGroups)
 import Keel.Elab (checkRefs, elaborate)
-import Keel.Opt (optimizeWith)
+import Keel.Opt (optimizeFast, optimizeWith)
 import Keel.Syntax
 
 -- | Every error a program can have: place rules, elaboration, type checking and
--- monomorphization (which rejects polymorphic recursion and accidental handling). The
--- monomorphic program, checked, along with @main@'s type and effects. keelc check and the
--- language server stop here: the optimizer is most of compile's time and finds no errors in
--- a correct compiler.
-typecheckWithInfo :: Program -> Either TypeError (Program, Ty, Eff)
-typecheckWithInfo p = do
+-- monomorphization (which rejects polymorphic recursion and accidental handling).
+-- When @verifyIR@ is @True@, also re-checks the monomorphic program as a compiler self-check.
+typecheckWithOpts :: Bool -> Program -> Either TypeError (Program, Ty, Eff)
+typecheckWithOpts verifyIR p = do
   checkRefs p
   let core = elaborate p
-  _ <- checkProgram core
+  (t0, eff0) <- checkProgram core
   mono <- monomorphize core
-  (t, eff) <- checkProgram mono
-  pure (mono, t, eff)
+  if verifyIR
+    then do
+      (t, eff) <- checkProgram mono
+      pure (mono, t, eff)
+    else pure (mono, t0, eff0)
+
+-- | Full verification variant used by the test suite.
+typecheckWithInfo :: Program -> Either TypeError (Program, Ty, Eff)
+typecheckWithInfo = typecheckWithOpts True
 
 typecheck :: Program -> Either TypeError Program
 typecheck p = (\(mono, _, _) -> mono) <$> typecheckWithInfo p
+
+-- | Optimize an already-typechecked monomorphic program. When @opt@ is @False@ (@-O0@), only
+-- minimal lowering-required cleanup runs. When @verifyIR@ is @True@, re-checks the optimized
+-- program as a compiler self-check.
+compileFromMonoWith :: Bool -> Bool -> Bool -> Program -> Ty -> Eff -> Either TypeError (Program, Ty, Eff)
+compileFromMonoWith debug opt verifyIR mono t0 eff0 = do
+  let out = if opt then optimizeWith debug mono else optimizeFast debug mono
+  if verifyIR
+    then do
+      (t, eff) <- checkProgram out
+      pure (out, t, eff)
+    else pure (out, t0, eff0)
 
 -- | Optimize an already-typechecked monomorphic program and check the result once, returning
 -- it together with @main@'s type and effects.

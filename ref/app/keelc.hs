@@ -25,7 +25,7 @@ module Main (main) where
 import Control.Monad (forM_)
 import Data.Char (isSpace)
 import Data.Map.Strict qualified as M
-import Keel.AArch64 (compileNativeMonoWith)
+import Keel.AArch64 (compileNativeMonoObjOpts, compileNativeMonoOpts)
 import Keel.Check (TypeError (..))
 import Control.Exception (IOException, try)
 import Data.ByteString qualified as B
@@ -35,12 +35,12 @@ import System.IO.Unsafe (unsafePerformIO)
 import Keel.Infer (inferProgram)
 import Keel.Lsp (serve)
 import Keel.Modules (loadModules)
-import Keel.Mono (compileFromMono, typecheckWithInfo)
+import Keel.Mono (compileFromMonoWith, typecheckWithOpts)
 import Keel.X86 (compileX86Mono, linkCommand)
 import System.Info qualified as Info
 import Keel.RiscV (Board (..), compileRiscVMonoFor)
 import Keel.Syntax (Eff, Program, Ty, prettyEff, prettyTy)
-import Keel.Toolchain (buildNative, buildRiscV, findRiscVTools, qemuArgs, qemuFor, RiscVTools)
+import Keel.Toolchain (buildNative, buildNativeObj, buildRiscV, findRiscVTools, qemuArgs, qemuFor, RiscVTools)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, findExecutable, makeAbsolute)
 import System.Environment (getArgs)
 import System.Exit (ExitCode (..), exitWith)
@@ -52,8 +52,8 @@ usage :: String
 usage =
   unlines
     [ "usage: keelc new NAME"
-    , "       keelc (check | run | asm | qemu | flash) [FILE.kl]"
-    , "       keelc build [FILE.kl] [-o OUT] [--target native|riscv64|riscv32|rp2350|x86_64] [-g]"
+    , "       keelc (check | run | asm | qemu | flash) [FILE.kl] [-O0] [--verify-ir]"
+    , "       keelc build [FILE.kl] [-o OUT] [--target native|riscv64|riscv32|rp2350|x86_64] [-g] [-O0] [--verify-ir]"
     , "       keelc lsp"
     , "Without FILE.kl, keelc uses keel.project in the current directory."
     ]
@@ -61,8 +61,8 @@ usage =
 data Target = Native | RiscV64 | RiscV32 | RP2350 | X86_64
   deriving (Eq)
 
--- | What to build: the entry file, the target, the output path, and whether to add debug info.
-data Job = Job {jobEntry :: FilePath, jobTarget :: Target, jobOut :: FilePath, jobDebug :: Bool}
+-- | What to build: entry file, target, output path, debug info, optimize (@-O0@ disables), IR self-check.
+data Job = Job {jobEntry :: FilePath, jobTarget :: Target, jobOut :: FilePath, jobDebug :: Bool, jobOpt :: Bool, jobVerify :: Bool}
 
 main :: IO ()
 main = do
@@ -74,11 +74,11 @@ main = do
       job <- jobFor rest
       case cmd of
         "check" -> do
-          (_, _, t, eff) <- loadChecked (jobEntry job)
+          (_, _, t, eff) <- loadChecked (jobVerify job) (jobEntry job)
           putStrLn ("ok: main : " ++ prettyTy t ++ (if null (prettyEff eff) then "" else " ! " ++ prettyEff eff))
         "run" -> do
-          (sources, mono, _, _) <- loadChecked (jobEntry job)
-          (opt, _, _) <- orDie (showErr sources (compileFromMono False mono))
+          (sources, mono, t0, eff0) <- loadChecked (jobVerify job) (jobEntry job)
+          (opt, _, _) <- orDie (showErr sources (compileFromMonoWith False (jobOpt job) (jobVerify job) mono t0 eff0))
           -- getc reads stdin's bytes, lazily: a program that reads nothing doesn't wait for input.
           -- putc writes bytes.
           hSetBinaryMode stdin True
@@ -92,23 +92,23 @@ main = do
             Done v -> putStrLn ("result: " ++ show v)
             Panicked msg -> hPutStrLn stderr ("panic: " ++ msg) >> exitWith (ExitFailure 101)
         "asm" -> do
-          (opt, t) <- loadOptimized (jobDebug job) (jobEntry job)
-          putStr =<< orDie (compileNativeMonoWith (jobDebug job) True opt t)
+          (opt, t) <- loadOptimized (jobDebug job) (jobOpt job) (jobVerify job) (jobEntry job)
+          putStr =<< orDie (compileNativeMonoOpts (jobDebug job) (jobOpt job) True opt t)
         "qemu" -> do
           let xlen = if jobTarget job == RiscV32 then 32 else 64
-          (tools, elf) <- buildRv (Virt xlen) (jobEntry job) (jobOut job)
+          (tools, elf) <- buildRv (Virt xlen) (jobOpt job) (jobVerify job) (jobEntry job) (jobOut job)
           -- The terminal is the UART, both ways: firmware can read what you type (Ctrl-A x quits).
           exitWith =<< rawSystem (qemuFor tools xlen) (qemuArgs elf)
         "flash" -> do
-          (_, elf) <- buildRv Pico2 (jobEntry job) (jobOut job)
+          (_, elf) <- buildRv Pico2 (jobOpt job) (jobVerify job) (jobEntry job) (jobOut job)
           picotool <- maybe (die "flashing needs picotool: brew install picotool") pure =<< findExecutable "picotool"
           -- -x: run it once loaded.
           exitWith =<< rawSystem picotool ["load", "-x", "-t", "elf", elf]
         _ -> case jobTarget job of
           Native -> build job
-          RiscV64 -> () <$ buildRv (Virt 64) (jobEntry job) (jobOut job)
-          RiscV32 -> () <$ buildRv (Virt 32) (jobEntry job) (jobOut job)
-          RP2350 -> () <$ buildRv Pico2 (jobEntry job) (jobOut job)
+          RiscV64 -> () <$ buildRv (Virt 64) (jobOpt job) (jobVerify job) (jobEntry job) (jobOut job)
+          RiscV32 -> () <$ buildRv (Virt 32) (jobOpt job) (jobVerify job) (jobEntry job) (jobOut job)
+          RP2350 -> () <$ buildRv Pico2 (jobOpt job) (jobVerify job) (jobEntry job) (jobOut job)
           X86_64 -> buildX86 job
     _ -> die usage
 
@@ -116,9 +116,13 @@ main = do
 -- project in the current directory provides the defaults.
 jobFor :: [String] -> IO Job
 jobFor args = do
-  let (file, out, target) = parseArgs (filter (/= "-g") args) (Nothing, Nothing, Nothing)
+  let flags = ["-g", "-O0", "--verify-ir"]
+      (file, out, target) = parseArgs (filter (`notElem` flags) args) (Nothing, Nothing, Nothing)
+      debug = "-g" `elem` args
+      opt = "-O0" `notElem` args
+      verify = "--verify-ir" `elem` args
   base <- case file of
-    Just f -> pure (Job f Native (dropExtension f) ("-g" `elem` args))
+    Just f -> pure (Job f Native (dropExtension f) debug opt verify)
     Nothing -> do
       hasProject <- doesFileExist "keel.project"
       if not hasProject
@@ -132,7 +136,7 @@ jobFor args = do
                 Just "rp2350" -> RP2350
                 Just "x86_64" -> X86_64
                 _ -> Native
-          pure (Job (M.findWithDefault "src/main.kl" "main" m) target' ("build" </> name) ("-g" `elem` args))
+          pure (Job (M.findWithDefault "src/main.kl" "main" m) target' ("build" </> name) debug opt verify)
   t <- case target of
     Nothing -> pure (jobTarget base)
     Just "native" -> pure Native
@@ -180,19 +184,19 @@ newProject name = do
 
 -- | Load the entry file with its imports, infer, and typecheck once (returning sources for
 -- error messages, the checked monomorphic program, and @main@'s type and effects).
-loadChecked :: FilePath -> IO (M.Map FilePath String, Program, Ty, Eff)
-loadChecked f = do
+loadChecked :: Bool -> FilePath -> IO (M.Map FilePath String, Program, Ty, Eff)
+loadChecked verify f = do
   (surface, sources) <- orDie =<< loadModules f
   core <- orDie (showErr sources (inferProgram surface))
-  (mono, t, eff) <- orDie (showErr sources (typecheckWithInfo core))
+  (mono, t, eff) <- orDie (showErr sources (typecheckWithOpts verify core))
   pure (sources, mono, t, eff)
 
 -- | Load, typecheck, and optimize once, returning the checked optimized program and @main@'s type.
-loadOptimized :: Bool -> FilePath -> IO (Program, Ty)
-loadOptimized debug f = do
-  (sources, mono, _, _) <- loadChecked f
-  (opt, t, _) <- orDie (showErr sources (compileFromMono debug mono))
-  pure (opt, t)
+loadOptimized :: Bool -> Bool -> Bool -> FilePath -> IO (Program, Ty)
+loadOptimized debug opt verify f = do
+  (sources, mono, t0, eff0) <- loadChecked verify f
+  (out, t, _) <- orDie (showErr sources (compileFromMonoWith debug opt verify mono t0 eff0))
+  pure (out, t)
 
 -- | With -g, cc turns the line table into DWARF and runs dsymutil (OUT.dSYM), so lldb can
 -- break on and step through .kl lines.
@@ -201,11 +205,17 @@ build job = do
   let out = jobOut job
   -- Debug info names files by absolute path, so lldb finds them from anywhere.
   entry <- if jobDebug job then makeAbsolute (jobEntry job) else pure (jobEntry job)
-  (opt, t) <- loadOptimized (jobDebug job) entry
-  asm <- orDie (compileNativeMonoWith (jobDebug job) True opt t)
-  let s = out <.> "s"
-  writeFile s asm
-  built <- buildNative (jobDebug job) s out
+  (opt, t) <- loadOptimized (jobDebug job) (jobOpt job) (jobVerify job) entry
+  built <-
+    if jobDebug job
+      then do
+        asm <- orDie (compileNativeMonoOpts True (jobOpt job) True opt t)
+        let s = out <.> "s"
+        writeFile s asm
+        buildNative True s out
+      else do
+        obj <- orDie (compileNativeMonoObjOpts False (jobOpt job) True opt t)
+        buildNativeObj False obj out
   case built of
     Right () -> putStrLn ("built " ++ out)
     Left err -> hPutStr stderr err >> die "assembling or linking failed"
@@ -213,7 +223,7 @@ build job = do
 -- | x86-64 Linux: write OUT.s; on such a machine, link it with gcc as well.
 buildX86 :: Job -> IO ()
 buildX86 job = do
-  (opt, t) <- loadOptimized False (jobEntry job)
+  (opt, t) <- loadOptimized False (jobOpt job) (jobVerify job) (jobEntry job)
   asm <- orDie (compileX86Mono opt t)
   let out = jobOut job
       s = out <.> "s"
@@ -231,10 +241,10 @@ buildX86 job = do
 wordOf :: Target -> Int
 wordOf t = if t `elem` [RiscV32, RP2350] then 32 else 64
 
-buildRv :: Board -> FilePath -> FilePath -> IO (RiscVTools, FilePath)
-buildRv board f out = do
-  (opt, t) <- loadOptimized False f
-  asm <- orDie (compileRiscVMonoFor board opt t)
+buildRv :: Board -> Bool -> Bool -> FilePath -> FilePath -> IO (RiscVTools, FilePath)
+buildRv board opt verify f out = do
+  (optProg, t) <- loadOptimized False opt verify f
+  asm <- orDie (compileRiscVMonoFor board optProg t)
   tools <- maybe (die "RISC-V needs Homebrew's llvm, lld and qemu: brew install llvm lld qemu") pure =<< findRiscVTools
   elf <- orDie =<< buildRiscV tools board out asm
   hPutStrLn stderr ("built " ++ elf ++ (case board of Virt n -> " (RV" ++ show n ++ ", QEMU virt)"; Pico2 -> " (RP2350, RISC-V)"))

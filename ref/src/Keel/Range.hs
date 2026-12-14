@@ -19,6 +19,7 @@ import Data.Map.Strict qualified as M
 import Data.Maybe (fromMaybe)
 import Data.Set qualified as S
 import Keel.Lower
+import Keel.Par (parMapChunks)
 import Keel.Syntax
 
 -- | An integer: a constant, a variable or the length of the array a variable holds.
@@ -40,7 +41,11 @@ maxLen :: Integer
 maxLen = 2 ^ (61 :: Int)
 
 ranges :: LProg -> LProg
-ranges lp = lp {lFuns = M.mapWithKey (\i f -> f {funBody = fst (walk (entry i f) (funBody f))}) (lFuns lp), lMain = (lMain lp) {funBody = fst (walk none (funBody (lMain lp)))}}
+ranges lp =
+  lp
+    { lFuns = M.fromAscList (parMapChunks (\(_, f) -> funBody f `seq` ()) (\(i, f) -> let b = fst (walk (entry i f) (funBody f)) in b `seq` (i, f {funBody = b})) (M.toAscList (lFuns lp)))
+    , lMain = (lMain lp) {funBody = fst (walk none (funBody (lMain lp)))}
+    }
   where
     funs = lFuns lp
     referenced = S.fromList (concatMap (closureRefs . funBody) (lMain lp : M.elems funs))

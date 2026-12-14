@@ -2,9 +2,11 @@
 -- QEMU (Apple's clang only targets ARM and x86, so these come from Homebrew: @brew install llvm
 -- lld qemu@); for native builds, the system cc, with that LLVM clang as the assembler when it
 -- is there.
-module Keel.Toolchain (RiscVTools (..), findRiscVTools, buildRiscV, runQemu, qemuFor, qemuArgs, buildNative) where
+module Keel.Toolchain (RiscVTools (..), findRiscVTools, buildRiscV, runQemu, qemuFor, qemuArgs, buildNative, buildNativeObj, buildNativeAsm) where
 
 import Control.Monad (filterM)
+import Data.ByteString qualified as B
+import Keel.MachO (assembleMachO)
 import Keel.RiscV (Board, boardXlen, linkerScript)
 import Control.Exception (IOException, catch)
 import System.Directory (doesFileExist, findExecutable, removeFile)
@@ -38,6 +40,28 @@ firstExisting ps = do
   pure (case found of
     p : _ -> Just p
     [] -> Nothing)
+
+-- | Link a directly-assembled Mach-O @.o@ payload into a native macOS executable, skipping
+-- @clang -c@ entirely.
+buildNativeObj :: Bool -> B.ByteString -> FilePath -> IO (Either String ())
+buildNativeObj debug obj out = do
+  let o = out <.> "o"
+      linkFlags = if debug then [] else ["-Wl,-x", "-Wl,-dead_strip"]
+  B.writeFile o obj
+  (code, _, err) <- readProcessWithExitCode "cc" (linkFlags ++ ["-o", out, o]) ""
+  removeFile o `catch` \(_ :: IOException) -> pure ()
+  pure (if code == ExitSuccess then Right () else Left err)
+
+-- | Assemble and link native ARM64 assembly text: uses the direct Mach-O writer for non-debug
+-- builds and @clang -g@ + @dsymutil@ when @debug@ is True.
+buildNativeAsm :: Bool -> String -> FilePath -> IO (Either String ())
+buildNativeAsm True asm out = do
+  let s = out <.> "s"
+  writeFile s asm
+  buildNative True s out
+buildNativeAsm False asm out = case assembleMachO (lines asm) of
+  Left err -> pure (Left err)
+  Right obj -> buildNativeObj False obj out
 
 -- | Assemble and link a native (macOS) program: @s@ → @out@, with debug information if asked.
 -- Homebrew's LLVM clang assembles about 3× faster than Apple's (spec/perf.md), so it does when

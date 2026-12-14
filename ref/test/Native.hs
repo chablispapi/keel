@@ -34,7 +34,7 @@ import Keel.Parser (parseModule)
 import Keel.Prelude (preludeSource)
 import Keel.RiscV (Board (..), compileRiscVFor, compileRiscVMonoFor)
 import Keel.X86 (compileX86Mono)
-import Keel.Toolchain (RiscVTools, buildNative, buildRiscV, findRiscVTools, runQemu)
+import Keel.Toolchain (RiscVTools, buildNativeAsm, buildRiscV, findRiscVTools, runQemu)
 import Keel.Mono (compileFromMono, typecheck, typecheckWithInfo)
 import Keel.Syntax
 import Numeric (showFFloat)
@@ -437,8 +437,7 @@ selfhostChecks dir = do
     Left e -> pure ["FAIL selfhost/parse.kl: " ++ e]
     Right asm -> do
       let exe = dir </> "selfhost-parse"
-      writeFile (exe ++ ".s") asm
-      _ <- buildNative False (exe ++ ".s") exe
+      _ <- buildNativeAsm False asm exe
       files <- concat <$> mapM klFiles ["examples", "std", "test", "selfhost"]
       fmap concat $ forM files $ \f -> do
         text <- readFile' f
@@ -465,8 +464,7 @@ selfhostCheckChecks dir = do
     Left e -> pure ["FAIL selfhost/check.kl: " ++ e]
     Right asm -> do
       let exe = dir </> "selfhost-check"
-      writeFile (exe ++ ".s") asm
-      _ <- buildNative False (exe ++ ".s") exe
+      _ <- buildNativeAsm False asm exe
       files <- concat <$> mapM klFiles ["examples", "std", "test", "selfhost"]
       results <- fmap concat $ forM files $ \f ->
         keelcVerdict f >>= \case
@@ -527,8 +525,7 @@ selfhostEvalChecks dir precompiled = do
     Left e -> pure ["FAIL selfhost/run.kl: " ++ e]
     Right asm -> do
       let exe = dir </> "selfhost-run"
-      writeFile (exe ++ ".s") asm
-      built <- buildNative False (exe ++ ".s") exe
+      built <- buildNativeAsm False asm exe
       case built of
         Left err -> pure ["FAIL selfhost/run.kl: " ++ err]
         Right () -> do
@@ -606,8 +603,7 @@ selfhostReplChecks dir = do
     Left e -> pure ["FAIL selfhost/repl.kl: " ++ e]
     Right asm -> do
       let exe = dir </> "selfhost-repl"
-      writeFile (exe ++ ".s") asm
-      built <- buildNative False (exe ++ ".s") exe
+      built <- buildNativeAsm False asm exe
       case built of
         Left err -> pure ["FAIL selfhost/repl.kl: " ++ err]
         Right () -> do
@@ -1032,8 +1028,7 @@ reuseChecks dir = do
   pure (assemblyFailures ++ dropTransferFailures ++ comparisons ++ headers)
   where
     runAsm base asm = do
-      writeFile (base ++ ".s") asm
-      built <- buildNative False (base ++ ".s") base
+      built <- buildNativeAsm False asm base
       case built of
         Left err -> pure (Left err)
         Right () -> do
@@ -1098,10 +1093,8 @@ runCase dir debug i pc = case compiled of
   Right asm | debug, mainCalls asm, not (".loc " `isInfixOf` asm) -> pure [failMsg "no line table"]
   Right asm -> do
     let base = (if debug then "dcase" else "case") ++ show i
-        src = dir </> (base ++ ".s")
         exe = dir </> base
-    writeFile src asm
-    built <- buildNative debug src exe
+    built <- buildNativeAsm debug asm exe
     case built of
       Left ccErr -> pure [failMsg ("assembling or linking failed:\n" ++ ccErr)]
       Right () -> do

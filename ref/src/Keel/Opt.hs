@@ -27,7 +27,7 @@
 --
 -- Inlined code is renamed apart, since the core forbids shadowing. The result is checked
 -- again by the core checker ("Keel.Mono".compile).
-module Keel.Opt (foldConstants, optimize, optimizeWith) where
+module Keel.Opt (foldConstants, optimize, optimizeWith, optimizeFast) where
 
 import Control.Monad (forM)
 import Control.Monad.Trans.State.Strict (State, evalState, get, gets, modify, put, runState, state)
@@ -49,6 +49,29 @@ optimizeWith :: Bool -> Program -> Program
 optimizeWith debug = removeDead . simplify . specialize . liftClosed . positions
   where
     positions = if debug then thinPositions else stripPositions
+
+-- | Fast @-O0@ pipeline: only strips/thins positions, inlines top-level literal/nullary
+-- constants (required by "Keel.Lower"), and removes dead definitions.
+optimizeFast :: Bool -> Program -> Program
+optimizeFast debug = removeDead . inlineConstants . positions
+  where
+    positions = if debug then thinPositions else stripPositions
+    inlineConstants (Program decls main) =
+      let constants = M.fromList [(f, e') | Def f _ e <- decls, let e' = stripAt e, isValConst e']
+          isValConst e = case e of
+            UnitLit -> True
+            BoolLit _ -> True
+            IntLit _ _ -> True
+            FloatLit _ _ -> True
+            FloatPrim FFromBits [b] | IntLit _ _ <- stripAt b -> True
+            Con _ _ [] -> True
+            ArrayPrim AEmpty _ [] -> True
+            _ -> False
+          go (Var x) | Just v <- M.lookup x constants = v
+          go tm = descend go tm
+       in if M.null constants
+            then Program decls main
+            else Program [case d of Def f t e -> Def f t (go e); _ -> d | d <- decls] (go main)
 
 stripPositions :: Program -> Program
 stripPositions (Program decls main) = Program [strip d | d <- decls] (stripAt main)

@@ -26,6 +26,7 @@ import Data.Map.Strict qualified as M
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set qualified as S
 import GHC.Float (castDoubleToWord64)
+import Keel.Par (parMapChunks)
 import Keel.Syntax
 
 data Atom
@@ -414,7 +415,11 @@ lower word (Program userDecls0 main0) = do
           (m, _) <- expr info M.empty main (\a _ -> pure (Ret a, ()))
           let mainF' = Fun "main" [] 1 [] [] False m
           funsSoFar <- gets lsFuns
-          let usedGlobals = S.fromList [g | fn <- mainF' : M.elems funsSoFar, AGlobal g <- exprAtoms (funBody fn)]
+          let usedGlobals =
+                S.fromList
+                  ( [g | fn <- mainF' : M.elems funsSoFar, AGlobal g <- exprAtoms (funBody fn)]
+                      ++ [j | fn <- mainF' : M.elems funsSoFar, RCallKnown j _ <- rhss (funBody fn)]
+                  )
           curriedStatics <- fmap concat . forM (zip [0 ..] defs) $ \(i, (f, t, _)) ->
             case M.lookup f uncurriedByDef of
               Just (iUnc, ps) | i `S.member` usedGlobals ->
@@ -431,7 +436,8 @@ lower word (Program userDecls0 main0) = do
       blockWords lid as = M.findWithDefault (length as) lid wordsOf
       sigs = borrowSigs blockWords ptrs funs1 statics1 mainF1
   let counted sig f = let f' = refcount blockWords ptrs sigs sig f in f' {funBody = fuseFields (funBody f')}
-  pure (LProg (M.mapWithKey (\i -> counted (M.lookup i sigs)) funs1) statics1 (counted Nothing mainF1) (lsLocs s) (lsLayouts s) consts1 (lsWide s))
+      funs2 = M.fromAscList (parMapChunks (\(_, f) -> funBody f `seq` ()) (\(i, f) -> let f' = counted (M.lookup i sigs) f in funBody f' `seq` (i, f')) (M.toAscList funs1))
+  pure (LProg funs2 statics1 (counted Nothing mainF1) (lsLocs s) (lsLayouts s) consts1 (lsWide s))
   where
     isLam e = case e of
       Lam {} -> True

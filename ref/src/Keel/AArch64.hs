@@ -10,7 +10,7 @@
 -- argument in x1, both owned, and returns an owned result in x0. Heap blocks carry a header
 -- word at offset -8 (reference count, size, tag, pointer map) and are recycled through free lists
 -- (spec/memory.md). Panics exit with status 101 after flushing stdout.
-module Keel.AArch64 (compileNative, constData, compileNativeWith, compileNativeWithReuse, compileNativeMonoWith, emitProgram, prepare, prepareAt, prepareMonoAt, LayoutIndex, layoutIndex, keyOf, keyOfIdx, performedOps, pruneRuntime, runtimeBegin, runtimeEnd, bound, uses, printerTypes, dataOf, header, heapSize, maxSmall, Loc (..), allocate, template, templateIdx, tailRetCount, Reduction (..), reduction) where
+module Keel.AArch64 (compileNative, constData, compileNativeWith, compileNativeWithReuse, compileNativeMonoWith, compileNativeMonoOpts, compileNativeMonoObjOpts, emitProgram, emitProgramLines, prepare, prepareAt, prepareMonoAt, prepareMonoOpts, LayoutIndex, layoutIndex, keyOf, keyOfIdx, performedOps, pruneRuntime, runtimeBegin, runtimeEnd, bound, uses, printerTypes, dataOf, header, heapSize, maxSmall, Loc (..), allocate, template, templateIdx, tailRetCount, Reduction (..), reduction) where
 
 import Control.Monad (forM_, unless, when)
 import Control.Monad.Trans.State.Strict (State, execState, gets, modify')
@@ -28,6 +28,8 @@ import Numeric (showOct)
 import Keel.Asm qualified as K
 import Keel.Fold (fold)
 import Keel.Lower
+import Keel.MachO (assembleMachO)
+import Keel.Par (parMapChunks)
 import Keel.ParRuntime (ParAsm (..), ctxSize, emitParRuntime, maxWorkers)
 import Keel.Runtime qualified as R
 import Keel.Range (ranges)
@@ -52,9 +54,19 @@ compileNativeWithReuse debug reuse p = do
 
 -- | Emit native assembly from an already-optimized, checked monomorphic program and @main@'s type.
 compileNativeMonoWith :: Bool -> Bool -> Program -> Ty -> Either String String
-compileNativeMonoWith debug reuse checked t = do
-  (decls, t', lp) <- prepareMonoAt 64 debug checked t
+compileNativeMonoWith debug reuse = compileNativeMonoOpts debug True reuse
+
+-- | Same as 'compileNativeMonoWith', with an explicit @opt@ flag (@False@ for @-O0@).
+compileNativeMonoOpts :: Bool -> Bool -> Bool -> Program -> Ty -> Either String String
+compileNativeMonoOpts debug opt reuse checked t = do
+  (decls, t', lp) <- prepareMonoOpts 64 debug opt checked t
   pure (emitProgramWithReuse reuse decls t' lp)
+
+-- | Directly assemble a monomorphic program to a 64-bit ARM64 Mach-O @.o@ 'B.ByteString'.
+compileNativeMonoObjOpts :: Bool -> Bool -> Bool -> Program -> Ty -> Either String B.ByteString
+compileNativeMonoObjOpts debug opt reuse checked t = do
+  (decls, t', lp) <- prepareMonoOpts 64 debug opt checked t
+  assembleMachO (emitProgramLines reuse decls t' lp)
 
 -- | The target-independent part of every back end: the core pipeline and lowering. Returns
 -- the declarations (with built-ins), @main@'s type, and the lowered program.
@@ -72,9 +84,14 @@ prepareAt word debug p = do
 
 -- | Target-independent lowering from an already-optimized, checked monomorphic program.
 prepareMonoAt :: Int -> Bool -> Program -> Ty -> Either String ([Decl], Ty, LProg)
-prepareMonoAt word debug checked t = do
-  let mono = foldConstants (resolveWord word checked)
-  lp <- (if debug then id else fold) . ranges <$> lower word mono
+prepareMonoAt word debug = prepareMonoOpts word debug True
+
+-- | Target-independent lowering with explicit @opt@ control (@-O0@ skips constant folding,
+-- range analysis, and identical code folding).
+prepareMonoOpts :: Int -> Bool -> Bool -> Program -> Ty -> Either String ([Decl], Ty, LProg)
+prepareMonoOpts word debug opt checked t = do
+  let mono = (if opt then foldConstants else id) (resolveWord word checked)
+  lp <- (if not opt then id else (if debug then id else fold) . ranges) <$> lower word mono
   let Program decls _ = mono
   pure (optionDecl : decls, resolveTyWord word t, lp)
 
@@ -96,6 +113,7 @@ maxSmall = 64
 -- positioned computation; empty unless the program kept positions (debug builds).
 data GS = GS
   { gsLabel :: !Int
+  , gsPrefix :: !String
   , gsLines :: [String]
   , gsStrings :: !(M.Map String String)
   , gsLocs :: !(M.Map String (Int, Int, Int))
@@ -117,8 +135,9 @@ ins i = line ("\t" ++ i)
 newLabel :: G String
 newLabel = do
   n <- gets gsLabel
+  pfx <- gets gsPrefix
   modify' (\s -> s {gsLabel = n + 1})
-  pure ("Lk" ++ show n)
+  pure (pfx ++ show n)
 
 -- | Intern a C string and return its label.
 str :: String -> G String
@@ -143,18 +162,34 @@ emitProgram :: [Decl] -> Ty -> LProg -> String
 emitProgram = emitProgramWithReuse True
 
 emitProgramWithReuse :: Bool -> [Decl] -> Ty -> LProg -> String
-emitProgramWithReuse reuse decls mainTy lp@(LProg funs statics mainF locs layouts consts _) =
-  unlines (pruneRuntime (reverse (gsLines (execState gen (GS 0 [] M.empty rows S.empty layouts lIdx M.empty par)))))
+emitProgramWithReuse reuse decls mainTy lp = unlines (emitProgramLines reuse decls mainTy lp)
+
+emitProgramLines :: Bool -> [Decl] -> Ty -> LProg -> [String]
+emitProgramLines reuse decls mainTy lp@(LProg funs statics mainF locs layouts consts _) =
+  pruneRuntime (reverse (gsLines (execState gen (GS 0 "Lk" [] M.empty rows funNullary layouts lIdx M.empty par))))
   where
     lIdx = layoutIndex layouts
     par = usesParallel lp
     printers = printerTypes decls mainTy
     files = dedup [f | (f, _, _) <- M.elems locs]
     rows = M.map (\(f, l, c) -> (maybe 0 (+ 1) (elemIndex f files), l, c)) locs
+    -- Compile every function in parallel (register allocation + instruction selection).
+    forceLines [] = ()
+    forceLines (x : xs) = forceStr x `seq` forceLines xs
+    forceStr [] = ()
+    forceStr (c : cs) = c `seq` forceStr cs
+    funEmitted =
+      parMapChunks
+        (\(ls, ns) -> forceLines ls `seq` S.size ns `seq` ())
+        (\(i, f) ->
+          let st = execState (withStubs (emitFun reuse ("_kf_" ++ show i) f)) (GS 0 ("Lk" ++ show i ++ "_") [] M.empty rows S.empty layouts lIdx M.empty par)
+           in (gsLines st, gsNullary st))
+        (M.toAscList funs)
+    funNullary = S.unions (map snd funEmitted)
     gen = do
       line "\t.section __TEXT,__text,regular,pure_instructions"
       forM_ (zip [1 :: Int ..] files) $ \(n, f) -> ins (".file " ++ show n ++ " " ++ show f)
-      forM_ (M.toList funs) $ \(i, f) -> withStubs (emitFun reuse ("_kf_" ++ show i) f)
+      forM_ funEmitted $ \(ls, _) -> modify' (\s -> s {gsLines = ls ++ gsLines s})
       withStubs (emitFun reuse "_kf_main" mainF)
       -- The runtime has no Keel source: line 0.
       unless (null files) $ ins ".loc 1 0 0"
