@@ -10,12 +10,13 @@
 -- argument in x1, both owned, and returns an owned result in x0. Heap blocks carry a header
 -- word at offset -8 (reference count, size, tag, pointer map) and are recycled through free lists
 -- (spec/memory.md). Panics exit with status 101 after flushing stdout.
-module Keel.AArch64 (compileNative, constData, compileNativeWith, compileNativeWithReuse, compileNativeMonoWith, compileNativeMonoOpts, compileNativeMonoObjOpts, emitProgram, emitProgramLines, prepare, prepareAt, prepareMonoAt, prepareMonoOpts, LayoutIndex, layoutIndex, keyOf, keyOfIdx, performedOps, pruneRuntime, runtimeBegin, runtimeEnd, bound, uses, printerTypes, dataOf, header, heapSize, maxSmall, Loc (..), allocate, template, templateIdx, tailRetCount, Reduction (..), reduction) where
+module Keel.AArch64 (compileNative, constData, compileNativeWith, compileNativeWithReuse, compileNativeMonoWith, compileNativeMonoOpts, compileNativeMonoObjOpts, emitProgram, emitProgramLines, emitProgramItems, prepare, prepareAt, prepareMonoAt, prepareMonoOpts, LayoutIndex, layoutIndex, keyOf, keyOfIdx, performedOps, pruneRuntime, runtimeBegin, runtimeEnd, bound, uses, printerTypes, dataOf, header, heapSize, maxSmall, Loc (..), allocate, template, templateIdx, tailRetCount, Reduction (..), reduction) where
 
 import Control.Monad (forM_, unless, when)
 import Control.Monad.Trans.State.Strict (State, execState, gets, modify')
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.Char (isAlphaNum)
+import Data.Int (Int32)
 import Data.IntMap.Strict qualified as IM
 import Data.List (elemIndex, isPrefixOf, isSuffixOf, nub, sortOn)
 import Data.ByteString qualified as B
@@ -24,11 +25,13 @@ import Data.Set qualified as S
 import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
+import Data.Word (Word16, Word64, Word8)
 import Numeric (showOct)
+import Keel.AArch64.Encode (AInst (..), AsmItem (..), Reg, Sec (..), cCS, cEQ, cGE, cGT, cHI, cHS, cLO, cLT, cMI, cNE, cVS, forceAsmItem, itemKeelRef, renderAsmItem)
 import Keel.Asm qualified as K
 import Keel.Fold (fold)
 import Keel.Lower
-import Keel.MachO (assembleMachO)
+import Keel.MachO (assembleMachOItems)
 import Keel.Par (parMapChunks)
 import Keel.ParRuntime (ParAsm (..), ctxSize, emitParRuntime, maxWorkers)
 import Keel.Runtime qualified as R
@@ -66,7 +69,7 @@ compileNativeMonoOpts debug opt reuse checked t = do
 compileNativeMonoObjOpts :: Bool -> Bool -> Bool -> Program -> Ty -> Either String B.ByteString
 compileNativeMonoObjOpts debug opt reuse checked t = do
   (decls, t', lp) <- prepareMonoOpts 64 debug opt checked t
-  assembleMachO (emitProgramLines reuse decls t' lp)
+  assembleMachOItems (emitProgramItems reuse decls t' lp)
 
 -- | The target-independent part of every back end: the core pipeline and lowering. Returns
 -- the declarations (with built-ins), @main@'s type, and the lowered program.
@@ -114,7 +117,7 @@ maxSmall = 64
 data GS = GS
   { gsLabel :: !Int
   , gsPrefix :: !String
-  , gsLines :: [String]
+  , gsItems :: [AsmItem]
   , gsStrings :: !(M.Map String String)
   , gsLocs :: !(M.Map String (Int, Int, Int))
   , gsNullary :: !(S.Set Integer)
@@ -126,11 +129,26 @@ data GS = GS
 
 type G = State GS
 
+emitItem :: AsmItem -> G ()
+emitItem it = modify' (\s -> s {gsItems = it : gsItems s})
+
+inst :: AInst -> G ()
+inst = emitItem . AInst
+
+emitLabel :: String -> G ()
+emitLabel = emitItem . ALabel
+
 line :: String -> G ()
-line l = modify' (\s -> s {gsLines = l : gsLines s})
+line = emitItem . ARaw
 
 ins :: String -> G ()
 ins i = line ("\t" ++ i)
+
+parseXReg :: String -> Reg
+parseXReg "xzr" = 31
+parseXReg "sp" = 31
+parseXReg ('x' : ds) = read ds
+parseXReg r = error ("parseXReg: " ++ r)
 
 newLabel :: G String
 newLabel = do
@@ -154,8 +172,8 @@ str s = do
 printStr :: String -> G ()
 printStr s = do
   l <- str (concatMap (\c -> if c == '%' then "%%" else [c]) s)
-  address "x0" l
-  ins "bl _printf"
+  addressR 0 l
+  inst (ABl "_printf")
 
 -- | Emit a program whose @main@ has type @mainTy@.
 emitProgram :: [Decl] -> Ty -> LProg -> String
@@ -165,8 +183,11 @@ emitProgramWithReuse :: Bool -> [Decl] -> Ty -> LProg -> String
 emitProgramWithReuse reuse decls mainTy lp = unlines (emitProgramLines reuse decls mainTy lp)
 
 emitProgramLines :: Bool -> [Decl] -> Ty -> LProg -> [String]
-emitProgramLines reuse decls mainTy lp@(LProg funs statics mainF locs layouts consts _) =
-  pruneRuntime (reverse (gsLines (execState gen (GS 0 "Lk" [] M.empty rows funNullary layouts lIdx M.empty par))))
+emitProgramLines reuse decls mainTy lp = map renderAsmItem (emitProgramItems reuse decls mainTy lp)
+
+emitProgramItems :: Bool -> [Decl] -> Ty -> LProg -> [AsmItem]
+emitProgramItems reuse decls mainTy lp@(LProg funs statics mainF locs layouts consts _) =
+  pruneRuntimeItems (reverse (gsItems (execState gen (GS 0 "Lk" [] M.empty rows funNullary layouts lIdx M.empty par))))
   where
     lIdx = layoutIndex layouts
     par = usesParallel lp
@@ -174,22 +195,20 @@ emitProgramLines reuse decls mainTy lp@(LProg funs statics mainF locs layouts co
     files = dedup [f | (f, _, _) <- M.elems locs]
     rows = M.map (\(f, l, c) -> (maybe 0 (+ 1) (elemIndex f files), l, c)) locs
     -- Compile every function in parallel (register allocation + instruction selection).
-    forceLines [] = ()
-    forceLines (x : xs) = forceStr x `seq` forceLines xs
-    forceStr [] = ()
-    forceStr (c : cs) = c `seq` forceStr cs
+    forceItems [] = ()
+    forceItems (x : xs) = forceAsmItem x `seq` forceItems xs
     funEmitted =
       parMapChunks
-        (\(ls, ns) -> forceLines ls `seq` S.size ns `seq` ())
+        (\(its, ns) -> forceItems its `seq` S.size ns `seq` ())
         (\(i, f) ->
           let st = execState (withStubs (emitFun reuse ("_kf_" ++ show i) f)) (GS 0 ("Lk" ++ show i ++ "_") [] M.empty rows S.empty layouts lIdx M.empty par)
-           in (gsLines st, gsNullary st))
+           in (gsItems st, gsNullary st))
         (M.toAscList funs)
     funNullary = S.unions (map snd funEmitted)
     gen = do
-      line "\t.section __TEXT,__text,regular,pure_instructions"
+      emitItem (ASec SecText)
       forM_ (zip [1 :: Int ..] files) $ \(n, f) -> ins (".file " ++ show n ++ " " ++ show f)
-      forM_ funEmitted $ \(ls, _) -> modify' (\s -> s {gsLines = ls ++ gsLines s})
+      forM_ funEmitted $ \(its, _) -> modify' (\s -> s {gsItems = its ++ gsItems s})
       withStubs (emitFun reuse "_kf_main" mainF)
       -- The runtime has no Keel source: line 0.
       unless (null files) $ ins ".loc 1 0 0"
@@ -198,46 +217,47 @@ emitProgramLines reuse decls mainTy lp@(LProg funs statics mainF locs layouts co
       line runtimeBegin
       emitRuntime (performedOps (mainF : M.elems funs))
       line runtimeEnd
-      line "\t.section __DATA,__data"
-      line "\t.p2align 3"
+      emitItem (ASec SecData)
+      emitItem (AAlign 3)
       forM_ statics $ \(i, name, fs) -> do
-        ins ".quad 0x80000000\t\t// header: immortal"
-        line ("_kc_" ++ show i ++ ":\t\t\t// static block of " ++ name)
-        forM_ fs $ \f -> ins (".quad _kf_" ++ show f)
+        emitItem (AQuadComment 0x80000000 "header: immortal")
+        emitItem (ALabelComment ("_kc_" ++ show i) ("static block of " ++ name))
+        forM_ fs $ \f -> emitItem (AQuadSym ("_kf_" ++ show f) 0)
       tags <- gets gsNullary
       forM_ (S.toList tags) $ \t -> do
-        ins (".quad " ++ show ((1024 .|. templateIdx lIdx t) .|. 0x80000000) ++ "\t\t// header: immortal, layout " ++ show t)
-        line ("_kn_" ++ show t ++ ":\t\t\t// every constructor without fields with this layout")
-      mapM_ line (constData (".quad", ".quad", ".long", "L") layouts consts)
+        emitItem (AQuadComment (fromIntegral ((1024 .|. templateIdx lIdx t) .|. 0x80000000)) ("header: immortal, layout " ++ show t))
+        emitItem (ALabelComment ("_kn_" ++ show t) "every constructor without fields with this layout")
+      mapM_ emitItem (constDataItems layouts consts)
       layoutTable layouts
-      line "_keel_heap_ptr:"
-      ins ".quad _keel_heap"
-      ins (".quad _keel_heap+" ++ show nativeHeapSize)
+      emitLabel "_keel_heap_ptr"
+      emitItem (AQuadSym "_keel_heap" 0)
+      emitItem (AQuadSym "_keel_heap" (fromIntegral nativeHeapSize))
       -- The lowest open arena's start; all ones while none is open. And the innermost one.
-      line "_keel_arena_base:"
-      ins ".quad -1"
-      line "_keel_arena_top:"
-      ins ".quad 0"
-      line "_keel_fl:"
-      ins ".quad _keel_freelists"
-      line "_keel_cells:" -- one word per cell element (Keel.Syntax.cellSlots)
-      mapM_ (\v -> ins (".quad " ++ show v)) (cellInits decls)
+      emitLabel "_keel_arena_base"
+      emitItem (AQuad (fromIntegral (-1 :: Int)))
+      emitLabel "_keel_arena_top"
+      emitItem (AQuad 0)
+      emitLabel "_keel_fl"
+      emitItem (AQuadSym "_keel_freelists" 0)
+      emitLabel "_keel_cells" -- one word per cell element (Keel.Syntax.cellSlots)
+      mapM_ (\v -> emitItem (AQuad (fromIntegral v))) (cellInits decls)
       line ("\t.zerofill __DATA,__bss,_keel_freelists," ++ show (8 * (maxSmall + 1)) ++ ",3")
       line ("\t.zerofill __DATA,__bss,_keel_nofree," ++ show (8 * (maxSmall + 1)) ++ ",3")
       line "\t.zerofill __DATA,__bss,_keel_stats,32,3"
       line "\t.zerofill __DATA,__bss,_keel_handlers,8,3"
       when par $ do
-        line "_keel_global_heap_ptr:"
-        ins ".quad _keel_heap"
-        line "_keel_global_heap_end:"
-        ins (".quad _keel_heap+" ++ show nativeHeapSize)
-        line "\t.p2align 4"
-        line "_keel_main_ctx:"
-        ins ".quad 0, 0"
-        ins ".quad -1"
-        ins ".quad 0"
-        ins ".quad _keel_main_ctx+80"
-        ins ".quad 0"
+        emitLabel "_keel_global_heap_ptr"
+        emitItem (AQuadSym "_keel_heap" 0)
+        emitLabel "_keel_global_heap_end"
+        emitItem (AQuadSym "_keel_heap" (fromIntegral nativeHeapSize))
+        emitItem (AAlign 4)
+        emitLabel "_keel_main_ctx"
+        emitItem (AQuad 0)
+        emitItem (AQuad 0)
+        emitItem (AQuad (fromIntegral (-1 :: Int)))
+        emitItem (AQuad 0)
+        emitItem (AQuadSym "_keel_main_ctx" 80)
+        emitItem (AQuad 0)
         ins ".zero 560"
         line "\t.zerofill __DATA,__bss,_keel_pool_mu,64,3"
         line "\t.zerofill __DATA,__bss,_keel_pool_cv,64,3"
@@ -249,7 +269,7 @@ emitProgramLines reuse decls mainTy lp@(LProg funs statics mainF locs layouts co
         line ("\t.zerofill __DATA,__bss,_keel_worker_ctxs," ++ show (ctxSize * (maxWorkers + 1)) ++ ",4")
       -- Last, so the runtime's other data stays within adrp's ±4 GB of the code.
       line ("\t.zerofill __DATA,__bss,_keel_heap," ++ show nativeHeapSize ++ ",4")
-      line "\t.section __TEXT,__cstring,cstring_literals"
+      emitItem (ASec SecCstring)
       strs <- gets gsStrings
       forM_ (M.toList strs) $ \(s, l) -> line (l ++ ":\t.asciz " ++ show s)
       case files of
@@ -314,6 +334,70 @@ pruneRuntime ls = case break (== runtimeBegin) ls of
     ends b = case reverse [w | x <- b, w@(op : _) <- [words (takeWhile (/= '/') (takeWhile (/= '#') x))], not (":" `isSuffixOf` op), not ("." `isPrefixOf` op)] of
       (op : args) : _ -> op `elem` ["ret", "b", "br", "jmp", "j", "jr", "tail"] || (op `elem` ["bl", "call"] && any (`elem` ["_exit", "exit", "_keel_exit"]) args)
       _ -> False
+
+-- | Fast 'pruneRuntime' over typed 'AsmItem's: inspects symbol fields of 'AInst'/'AQuadSym'
+-- in O(1) without scanning strings for every instruction in the program.
+pruneRuntimeItems :: [AsmItem] -> [AsmItem]
+pruneRuntimeItems its = case break (== ARaw runtimeBegin) its of
+  (before, _ : rest) | (rtBody, _ : after) <- break (== ARaw runtimeEnd) rest ->
+    let (prefix, fs) = upToFunction rtBody
+        blocks = functions fs
+        blockMap = M.fromList blocks
+        nextBlock = M.fromList (zip (map fst blocks) (drop 1 (map fst blocks)))
+        roots = refsItems before <> refsItems prefix <> refsItems after
+        keep = grow roots
+        grow seen =
+          let seen' = seen <> S.unions [refsItems b <> fallsInto n | (n, b) <- blocks, n `S.member` seen]
+           in if seen' == seen then seen else grow seen'
+        fallsInto n = case (M.lookup n nextBlock, M.lookup n blockMap) of
+          (Just m, Just b) | not (endsItems b) -> S.singleton m
+          _ -> S.empty
+     in before ++ prefix ++ concat [b | (n, b) <- blocks, n `S.member` keep] ++ after
+  _ -> its
+  where
+    functions xs = case xs of
+      a : l : more | isAlign a, Just n <- label l -> let (b, rest) = upToFunction more in (n, a : l : b) : functions rest
+      _ -> []
+    upToFunction xs = case xs of
+      a : l : _ | isAlign a, Just _ <- label l -> ([], xs)
+      ARaw l : _ | l == runtimeEnd -> ([], [])
+      x : more -> let (b, rest) = upToFunction more in (x : b, rest)
+      [] -> ([], [])
+    isAlign (AAlign _) = True
+    isAlign (ARaw l) = "\t.p2align" `isPrefixOf` l
+    isAlign _ = False
+    label (ALabel n) | "_keel_" `isPrefixOf` n = Just n
+    label (ALabelComment n _) | "_keel_" `isPrefixOf` n = Just n
+    label (ARaw l) = case break (== ':') l of
+      (n, ':' : _) | "_keel_" `isPrefixOf` n -> Just n
+      _ -> Nothing
+    label _ = Nothing
+    refsItems = foldl' addRef S.empty
+    addRef !acc it = case it of
+      ARaw s -> foldl' (flip S.insert) acc (symbols s)
+      _ -> case itemKeelRef it of
+        Just sym -> S.insert sym acc
+        Nothing -> acc
+    symbols l = case dropWhile (/= '_') l of
+      [] -> []
+      s | "_keel_" `isPrefixOf` s -> let (n, rest) = span (\c -> isAlphaNum c || c == '_') s in n : symbols rest
+        | otherwise -> symbols (drop 1 s)
+    endsItems b = go (reverse b)
+      where
+        go [] = False
+        go (x : xs) = case x of
+          AInst i -> case i of
+            ARet -> True
+            AB _ -> True
+            ABr False _ -> True
+            ABl s -> s `elem` ["_exit", "exit", "_keel_exit"]
+            _ -> False
+          ARaw s -> case words (takeWhile (/= '/') (takeWhile (/= '#') s)) of
+            op : args | not (":" `isSuffixOf` op), not ("." `isPrefixOf` op) ->
+              op `elem` ["ret", "b", "br", "jmp", "j", "jr", "tail"]
+                || (op `elem` ["bl", "call"] && any (`elem` ["_exit", "exit", "_keel_exit"]) args)
+            _ -> go xs
+          _ -> go xs
 
 -- | Order-preserving O(N log N) deduplication.
 dedup :: (Ord a) => [a] -> [a]
@@ -391,12 +475,19 @@ interference entry body = M.fromListWith S.union (concat [(x, ys) : [(y, S.singl
 data Loc = InReg String | InSlot Int
   deriving (Eq)
 
+data ALoc = AReg !Reg | ASlot !Int
+  deriving (Eq)
+
+toALoc :: Loc -> ALoc
+toALoc (InReg r) = AReg (parseXReg r)
+toALoc (InSlot i) = ASlot i
+
 -- | A function's frame: where each variable lives and which registers to restore.
 -- fLoop: the function's own label, when a call to itself in tail position can jump back to
 -- where the arguments are stored instead of leaving and re-entering the frame.
 -- fRetLabel: shared return epilogue label when the function has multiple tail returns.
 -- fUses: how often each variable occurs (a comparison used once, by an if, becomes a branch).
-data Slots = Slots {fLocs :: M.Map String Loc, fSaved :: [(String, Int)], fLoop :: Maybe String, fRetLabel :: Maybe String, fUses :: M.Map String Int, fParams :: [String], fFullReuse :: S.Set String}
+data Slots = Slots {fLocs :: !(M.Map String ALoc), fSaved :: ![(Reg, Int)], fLoop :: !(Maybe String), fRetLabel :: !(Maybe String), fUses :: !(M.Map String Int), fParams :: ![String], fFullReuse :: !(S.Set String)}
 
 -- | Count non-tail-call return sites in tail position of an expression (for shared epilogues).
 tailRetCount :: Expr -> Int
@@ -446,7 +537,9 @@ emitFun reuse lbl f@(Fun name params base env envPtrs dropsSelf body) = do
   par <- gets gsPar
   rows <- gets gsLocs
   let regs = ["x" ++ show r | r <- [19 .. (if par then 27 else 28 :: Int)]]
-      (locs, saved, frame) = allocate regs f (params ++ env ++ bound body)
+      (locs0, saved0, frame) = allocate regs f (params ++ env ++ bound body)
+      locs = M.map toALoc locs0
+      saved = [(parseXReg r, o) | (r, o) <- saved0]
       loopLbl = if null env && not dropsSelf then Just lbl else Nothing
       hasSelfLoop = any isSelfLoop (subExprs body)
         where
@@ -455,54 +548,56 @@ emitFun reuse lbl f@(Fun name params base env envPtrs dropsSelf body) = do
       retLbl = if tailRetCount body >= 2 then Just ("L" ++ lbl ++ "_ret") else Nothing
       slots = Slots locs saved loopLbl retLbl (M.fromListWith (+) [(v, 1) | v <- uses body]) params (if reuse then fullFieldReuse layouts body else S.empty)
       needBounds = not (M.null rows) || lbl == "_kf_main"
-  line "\t.p2align 2"
-  line (lbl ++ ":\t\t\t// " ++ name)
-  when needBounds $ line ("L" ++ lbl ++ "_begin:")
+  emitItem (AAlign 2)
+  emitItem (ALabelComment lbl name)
+  when needBounds $ emitLabel ("L" ++ lbl ++ "_begin")
   -- The prologue belongs to the function's first line, so a breakpoint on it stops there.
   case [r | v <- bound body, Just r <- [M.lookup v rows]] of
     r : _ -> lineRow r
     [] -> unless (M.null rows) $ ins ".loc 1 0 0"
-  ins "stp x29, x30, [sp, #-16]!"
-  ins "mov x29, sp"
+  inst (ALdpStp False 1 29 30 31 (-16))
+  inst (AMovSp 29 31)
   when (frame > 0) $ subSp frame
-  saveRegs ("str", "stp") saved
+  saveRegs False saved
   forM_ (zip [base ..] env) $ \(j, v) -> do
-    ins ("ldr x9, [x0, #" ++ show (8 * j) ++ "]")
-    store slots "x9" v
-  forM_ (zip [1 :: Int ..] params) $ \(r, p) -> store slots ("x" ++ show r) p
+    inst (ALdrImm 0 9 0 (fromIntegral (8 * j)))
+    storeR slots 9 v
+  forM_ (zip [1 :: Reg ..] params) $ \(r, p) -> storeR slots r p
   forM_ (fLoop slots >> reduction lbl f) (vectorLoop slots)
-  when hasSelfLoop $ line ("L" ++ lbl ++ "_loop:")
+  when hasSelfLoop $ emitLabel ("L" ++ lbl ++ "_loop")
   -- Own the captured pointers, then release the block (x0 is still the block: dup uses x16/x17).
   forM_ envPtrs $ \v -> dup slots v
-  when dropsSelf $ ins "bl _keel_drop"
+  when dropsSelf $ inst (ABl "_keel_drop")
   expr slots Nothing body
   forM_ retLbl $ \rl -> do
-    line (rl ++ ":")
+    emitLabel rl
     leave slots
-    ins "ret"
-  when needBounds $ line ("L" ++ lbl ++ "_end:")
+    inst ARet
+  when needBounds $ emitLabel ("L" ++ lbl ++ "_end")
 
 subSp :: Int -> G ()
 subSp n
-  | n < 4096 = ins ("sub sp, sp, #" ++ show n)
-  | otherwise = movImm "x9" (toInteger n) >> ins "sub sp, sp, x9"
+  | n < 4096 = inst (AAddSubImm True True False 31 31 (fromIntegral n))
+  | otherwise = movImmR 9 (toInteger n) >> inst (ASubSpReg 9)
 
 epilogue :: G ()
-epilogue = ins "mov sp, x29" >> ins "ldp x29, x30, [sp], #16"
+epilogue = inst (AMovSp 31 29) >> inst (ALdpStp True 2 29 30 31 16)
 
 -- | Leave a Keel function: restore its callee-saved registers, then the frame.
 leave :: Slots -> G ()
 leave slots = do
-  saveRegs ("ldr", "ldp") (fSaved slots)
+  saveRegs True (fSaved slots)
   epilogue
 
 -- | Store or load callee-saved registers at their save offsets, two at a time where adjacent.
-saveRegs :: (String, String) -> [(String, Int)] -> G ()
-saveRegs (one, two) rs = case rs of
+saveRegs :: Bool -> [(Reg, Int)] -> G ()
+saveRegs isLoad rs = case rs of
   (r1, o1) : (r2, o2) : more | o2 == o1 + 8, o1 <= 504 -> do
-    ins (two ++ " " ++ r1 ++ ", " ++ r2 ++ ", [sp, #" ++ show o1 ++ "]")
-    saveRegs (one, two) more
-  (r, o) : more -> ins (one ++ " " ++ r ++ ", [sp, #" ++ show o ++ "]") >> saveRegs (one, two) more
+    inst (ALdpStp isLoad 0 r1 r2 31 (fromIntegral o1))
+    saveRegs isLoad more
+  (r, o) : more -> do
+    inst (if isLoad then ALdrImm 0 r 31 (fromIntegral o) else AStrImm 0 r 31 (fromIntegral o))
+    saveRegs isLoad more
   [] -> pure ()
 
 -- | Every occurrence of a variable in a body (for ranking variables by use).
@@ -569,70 +664,87 @@ bound e = case e of
   Drop _ _ rest -> bound rest
   DropReuse _ _ tok rest -> tok : bound rest
 
-store, load' :: Slots -> String -> String -> G ()
-store slots r v = case fLocs slots M.! v of
-  InReg x -> unless (x == r) $ ins ("mov " ++ x ++ ", " ++ r)
-  InSlot i -> ins ("str " ++ r ++ ", [sp, #" ++ show (8 * i) ++ "]")
-load' slots r v = case fLocs slots M.! v of
-  InReg x -> unless (x == r) $ ins ("mov " ++ r ++ ", " ++ x)
-  InSlot i -> ins ("ldr " ++ r ++ ", [sp, #" ++ show (8 * i) ++ "]")
+storeR, loadR :: Slots -> Reg -> String -> G ()
+storeR slots r v = case fLocs slots M.! v of
+  AReg x -> unless (x == r) $ inst (AMov True x r)
+  ASlot i -> inst (AStrImm 0 r 31 (fromIntegral (8 * i)))
+loadR slots r v = case fLocs slots M.! v of
+  AReg x -> unless (x == r) $ inst (AMov True r x)
+  ASlot i -> inst (ALdrImm 0 r 31 (fromIntegral (8 * i)))
+
+store :: Slots -> String -> String -> G ()
+store slots r = storeR slots (parseXReg r)
+
+atomR :: Slots -> Reg -> Atom -> G ()
+atomR slots r a = case a of
+  AInt n -> movImmR r n
+  AVar v -> loadR slots r v
+  AGlobal i -> addressR r ("_kc_" ++ show i)
+  ANullary t -> modify' (\s -> s {gsNullary = S.insert t (gsNullary s)}) >> addressR r ("_kn_" ++ show t)
+  AStatic i -> addressR r ("L_ks_" ++ show i)
 
 atom :: Slots -> String -> Atom -> G ()
-atom slots r a = case a of
-  AInt n -> movImm r n
-  AVar v -> load' slots r v
-  AGlobal i -> address r ("_kc_" ++ show i)
-  ANullary t -> modify' (\s -> s {gsNullary = S.insert t (gsNullary s)}) >> address r ("_kn_" ++ show t)
-  AStatic i -> address r ("L_ks_" ++ show i)
+atom slots r = atomR slots (parseXReg r)
 
 -- | The register holding an atom: its own, if it lives in one; otherwise it is loaded into @r@.
-operand :: Slots -> String -> Atom -> G String
-operand slots r a = case a of
-  AVar v | InReg x <- fLocs slots M.! v -> pure x
-  AInt 0 -> pure "xzr"
-  _ -> atom slots r a >> pure r
+operandR :: Slots -> Reg -> Atom -> G Reg
+operandR slots r a = case a of
+  AVar v | AReg x <- fLocs slots M.! v -> pure x
+  AInt 0 -> pure 31
+  _ -> atomR slots r a >> pure r
+
+data Op2 = OpReg !Reg | OpImm !Int32
 
 -- | The two operands of add, sub or cmp: the second may be a 12-bit immediate, and then the
 -- first can't be xzr (that encoding means sp there).
-operands :: Slots -> Atom -> Atom -> G (String, String)
-operands slots a b = case b of
+operandsR :: Slots -> Atom -> Atom -> G (Reg, Op2)
+operandsR slots a b = case b of
   AInt n | n >= 0, n < 4096 -> do
-    ra <- operand slots "x9" a
-    ra' <- if ra == "xzr" then ins "mov x9, #0" >> pure "x9" else pure ra
-    pure (ra', "#" ++ show n)
-  _ -> (,) <$> operand slots "x9" a <*> operand slots "x10" b
+    ra <- operandR slots 9 a
+    ra' <- if ra == 31 then inst (AMovImm True 9 0) >> pure 9 else pure ra
+    pure (ra', OpImm (fromIntegral n))
+  _ -> (,) <$> operandR slots 9 a <*> (OpReg <$> operandR slots 10 b)
 
 -- | Where a variable is computed: its own register, or x0 when it lives in a slot.
-destOf :: Slots -> String -> String
-destOf slots x = case fLocs slots M.! x of
-  InReg r -> r
-  InSlot _ -> "x0"
+destOfR :: Slots -> String -> Reg
+destOfR slots x = case fLocs slots M.! x of
+  AReg r -> r
+  ASlot _ -> 0
+
+addressR :: Reg -> String -> G ()
+addressR r sym = do
+  inst (AAdrp r sym)
+  inst (AAddPageOff r r sym)
 
 address :: String -> String -> G ()
-address r sym = do
-  ins ("adrp " ++ r ++ ", " ++ sym ++ "@PAGE")
-  ins ("add " ++ r ++ ", " ++ r ++ ", " ++ sym ++ "@PAGEOFF")
+address r = addressR (parseXReg r)
 
 -- | Load any 64-bit constant (two's complement) with movz/movn/movk.
+movImmR :: Reg -> Integer -> G ()
+movImmR r n =
+  let u = fromIntegral n :: Word64
+      c0 = fromIntegral (u .&. 0xffff) :: Word16
+      c1 = fromIntegral ((u `shiftR` 16) .&. 0xffff) :: Word16
+      c2 = fromIntegral ((u `shiftR` 32) .&. 0xffff) :: Word16
+      c3 = fromIntegral ((u `shiftR` 48) .&. 0xffff) :: Word16
+      chunks = [(0 :: Word8, c0), (1, c1), (2, c2), (3, c3)]
+      posChunks = [(k, c) | (k, c) <- chunks, c /= 0]
+      negChunks = [(k, c) | (k, c) <- chunks, c /= 0xffff]
+   in case () of
+        _ | null posChunks -> inst (AMovImm True r 0)
+          | length negChunks < length posChunks -> case negChunks of
+              [] -> inst (AMovN r 0 0)
+              (k0, v0) : rest -> do
+                inst (AMovN r (0xffff - v0) k0)
+                forM_ rest $ \(k, v) -> inst (AMovK r v k)
+          | otherwise -> case posChunks of
+              (k0, v0) : rest -> do
+                inst (AMovZ r v0 k0)
+                forM_ rest $ \(k, v) -> inst (AMovK r v k)
+              [] -> inst (AMovImm True r 0)
+
 movImm :: String -> Integer -> G ()
-movImm r n
-  | null posChunks = ins ("mov " ++ r ++ ", #0")
-  | length negChunks < length posChunks = case negChunks of
-      [] -> ins ("movn " ++ r ++ ", #0")
-      (k0, c0) : rest -> do
-        ins ("movn " ++ r ++ ", #" ++ show (0xffff - c0) ++ shift k0)
-        forM_ rest $ \(k, c) -> ins ("movk " ++ r ++ ", #" ++ show c ++ shift k)
-  | otherwise = case posChunks of
-      (k0, c0) : rest -> do
-        ins ("movz " ++ r ++ ", #" ++ show c0 ++ shift k0)
-        forM_ rest $ \(k, c) -> ins ("movk " ++ r ++ ", #" ++ show c ++ shift k)
-      [] -> ins ("mov " ++ r ++ ", #0")
-  where
-    u = n `mod` (2 ^ (64 :: Int))
-    chunks = [(k, (u `shiftR` (16 * k)) .&. 0xffff) | k <- [0 .. 3 :: Int]]
-    posChunks = [(k, c) | (k, c) <- chunks, c /= 0]
-    negChunks = [(k, c) | (k, c) <- chunks, c /= 0xffff]
-    shift k = if k == 0 then "" else ", lsl #" ++ show (16 * k)
+movImm r = movImmR (parseXReg r)
 
 -- | DWARF for debug builds: a compile unit pointing at the line table the assembler builds
 -- from the .loc directives, and a subprogram per Keel function, so lldb can break on .kl
@@ -700,19 +812,28 @@ lineRow (f, l, c) = ins (".loc " ++ show f ++ " " ++ show l ++ " " ++ show c)
 -- conditional branch's reach (±1 MiB; the program's code comes first), so the branch goes to a
 -- stub after the current function, @b _keel_panic_…@ (±128 MiB): the fast path stays one
 -- untaken branch. ponytail: a single function over 1 MiB would still be out of reach.
+stubTarget :: String -> G String
+stubTarget target =
+  if "_keel_panic" `isPrefixOf` target
+    then do
+      stubs <- gets gsStubs
+      case M.lookup target stubs of
+        Just l -> pure l
+        Nothing -> do
+          l <- newLabel
+          modify' (\st -> st {gsStubs = M.insert target l stubs})
+          pure l
+    else pure target
+
+jumpIfCond :: Word8 -> String -> G ()
+jumpIfCond cc target = stubTarget target >>= inst . ABCond cc
+
+jumpIfCbz :: Bool -> Reg -> String -> G ()
+jumpIfCbz isNz r target = stubTarget target >>= inst . ACbz True isNz r
+
 jumpIf :: String -> [String] -> String -> G ()
 jumpIf cond regs target = do
-  l <-
-    if "_keel_panic" `isPrefixOf` target
-      then do
-        stubs <- gets gsStubs
-        case M.lookup target stubs of
-          Just l -> pure l
-          Nothing -> do
-            l <- newLabel
-            modify' (\st -> st {gsStubs = M.insert target l stubs})
-            pure l
-      else pure target
+  l <- stubTarget target
   ins (cond ++ " " ++ concatMap (++ ", ") regs ++ l)
 
 -- | Emit code, then the panic stubs its branches use (see jumpIf).
@@ -720,7 +841,7 @@ withStubs :: G () -> G ()
 withStubs g = do
   g
   stubs <- gets gsStubs
-  forM_ (M.toList stubs) $ \(target, l) -> line (l ++ ":") >> ins ("b " ++ target)
+  forM_ (M.toList stubs) $ \(target, l) -> emitLabel l >> inst (AB target)
   modify' (\st -> st {gsStubs = M.empty})
 
 -- | Increment the reference count of a variable's block (inline; uses x17 and x16 if spilled/MT).
@@ -729,135 +850,137 @@ dup :: Slots -> String -> G ()
 dup slots v = do
   par <- gets gsPar
   lSkip <- newLabel
-  r <- operand slots "x16" (AVar v)
-  ins ("ldr w17, [" ++ r ++ ", #-8]")
-  ins ("tbnz w17, #31, " ++ lSkip)
+  r <- operandR slots 16 (AVar v)
+  inst (ALdrImm 1 17 r (-8))
+  inst (ATbz True 17 31 lSkip)
   if par
     then do
       lMt <- newLabel
-      ins ("tbnz w17, #30, " ++ lMt)
-      ins "tst w17, #0x3ffffc00"
-      jumpIf "b.eq" [] "_keel_panic_rc"
-      ins "add w17, w17, #1024"
-      ins ("str w17, [" ++ r ++ ", #-8]")
-      ins ("b " ++ lSkip)
-      line (lMt ++ ":")
-      unless (r == "x16") $ ins ("mov x16, " ++ r)
-      ins "bl _keel_dup_mt"
+      inst (ATbz True 17 30 lMt)
+      inst (ATstImm False 17 0x3ffffc00)
+      jumpIfCond cEQ "_keel_panic_rc"
+      inst (AAddSubImm False False False 17 17 1024)
+      inst (AStrImm 1 17 r (-8))
+      inst (AB lSkip)
+      emitLabel lMt
+      unless (r == 16) $ inst (AMov True 16 r)
+      inst (ABl "_keel_dup_mt")
     else do
-      ins "tst w17, #0x7ffffc00"
-      jumpIf "b.eq" [] "_keel_panic_rc"
-      ins "add w17, w17, #1024"
-      ins ("str w17, [" ++ r ++ ", #-8]")
-  line (lSkip ++ ":")
+      inst (ATstImm False 17 0x7ffffc00)
+      jumpIfCond cEQ "_keel_panic_rc"
+      inst (AAddSubImm False False False 17 17 1024)
+      inst (AStrImm 1 17 r (-8))
+  emitLabel lSkip
 
 -- | Leave the function and return, jumping to the shared epilogue when present.
 emitReturn :: Slots -> G ()
 emitReturn slots = case fRetLabel slots of
-  Just rl -> ins ("b " ++ rl)
-  Nothing -> leave slots >> ins "ret"
+  Just rl -> inst (AB rl)
+  Nothing -> leave slots >> inst ARet
 
 -- | @join@ is Nothing in tail position (return), or the slot and label a branch delivers to.
 expr :: Slots -> Maybe (String, String) -> Expr -> G ()
 expr slots join e = case e of
   Ret a -> case join of
-    Nothing -> atom slots "x0" a >> emitReturn slots
+    Nothing -> atomR slots 0 a >> emitReturn slots
     Just (v, lbl) -> do
       case fLocs slots M.! v of
-        InReg r -> atom slots r a
-        InSlot _ -> atom slots "x0" a >> store slots "x0" v
-      ins ("b " ++ lbl)
+        AReg r -> atomR slots r a
+        ASlot _ -> atomR slots 0 a >> storeR slots 0 v
+      inst (AB lbl)
   Bind x rhs (Ret (AVar y)) | x == y, Nothing <- join -> case tailCall rhs of
     Just tc -> loc x >> tc
     Nothing -> do
       loc x
-      direct <- rhsInto slots "x0" rhs
+      direct <- rhsInto slots 0 rhs
       unless direct (rhsCode slots rhs)
       emitReturn slots
   Bind x rhs (Ret (AVar y)) | x == y, Just (v, lbl) <- join -> do
     loc x
-    let d = destOf slots v
+    let d = destOfR slots v
     direct <- rhsInto slots d rhs
     unless direct (rhsCode slots rhs)
-    when (not direct || d == "x0") $ store slots "x0" v
-    ins ("b " ++ lbl)
+    when (not direct || d == 0) $ storeR slots 0 v
+    inst (AB lbl)
   -- A comparison used only by the if after it: compare and branch, no 0/1 value.
   Bind c (RPrim op it a b) (BindIf x (AVar c') ea eb rest)
     | c == c', op `elem` [Eq, Lt], M.lookup c (fUses slots) == Just 2 -> do
-        (ra, rb) <- operands slots a b
-        ins ("cmp " ++ ra ++ ", " ++ rb)
-        let otherwise' = if op == Eq then "ne" else if signed it then "ge" else "hs"
-        ifThen x (\l -> ins ("b." ++ otherwise' ++ " " ++ l)) ea eb rest
+        (ra, rb) <- operandsR slots a b
+        case rb of
+          OpImm v -> inst (ACmpImm True False ra v)
+          OpReg r -> inst (ACmpReg True ra r 0 0)
+        let otherwise' = if op == Eq then cNE else if signed it then cGE else cHS
+        ifThen x (inst . ABCond otherwise') ea eb rest
   Bind x rhs rest -> do
     loc x
-    let d = destOf slots x
+    let d = destOfR slots x
     direct <- rhsInto slots d rhs
     unless direct (rhsCode slots rhs)
-    when (not direct || d == "x0") $ store slots "x0" x
+    when (not direct || d == 0) $ storeR slots 0 x
     expr slots join rest
   BindIf x c a b rest -> do
-    rc <- operand slots "x9" c
-    ifThen x (\l -> ins ("cbz " ++ rc ++ ", " ++ l)) a b rest
+    rc <- operandR slots 9 c
+    ifThen x (inst . ACbz True False rc) a b rest
   BindCase x s bs rest -> do
     let tailPos = isNothingJ && returns x rest
     lJoin <- newLabel
     labels <- mapM (const newLabel) bs
-    rs <- operand slots "x9" s
-    ins ("ldr w9, [" ++ rs ++ ", #-8]")
-    ins "and w9, w9, #0x3ff" -- the layout, in the header
+    rs <- operandR slots 9 s
+    inst (ALdrImm 1 9 rs (-8))
+    inst (ALogicImm False 0 9 9 0x3ff) -- the layout, in the header
     -- Compare against every layout but the last, whose branch comes first and falls through.
     forM_ (zip (init bs) labels) $ \((tag, _, _), l) -> do
-      ins ("cmp x9, #" ++ show tag)
-      ins ("b.eq " ++ l)
+      inst (ACmpImm True False 9 (fromIntegral tag))
+      inst (ABCond cEQ l)
     forM_ (zip (last bs : init bs) (last labels : init labels)) $ \((_, _, body), l) -> do
-      line (l ++ ":")
+      emitLabel l
       expr slots (target tailPos x lJoin) body
     unless tailPos $ do
-      line (lJoin ++ ":")
+      emitLabel lJoin
       expr slots join rest
   Dup v rest -> dup slots v >> expr slots join rest
   Drop v 0 rest -> do
-    load' slots "x0" v
-    ins "bl _keel_drop"
+    loadR slots 0 v
+    inst (ABl "_keel_drop")
     expr slots join rest
   Drop v mask rest -> do
-    load' slots "x0" v
-    movImm "x1" mask
-    ins "bl _keel_drop_fields"
+    loadR slots 0 v
+    movImmR 1 mask
+    inst (ABl "_keel_drop_fields")
     expr slots join rest
   DropReuse v mask tok rest -> do
-    load' slots "x0" v
+    loadR slots 0 v
     if tok `S.member` fFullReuse slots then do
       lSlow <- newLabel
       lDone <- newLabel
-      ins "ldr w9, [x0, #-8]"
-      ins "lsr w10, w9, #10" -- count plus immortal bit: exactly 1 is unique
-      ins "cmp w10, #1"
-      ins ("b.ne " ++ lSlow)
+      inst (ALdrImm 1 9 0 (-8))
+      inst (AShiftImm False 1 10 9 10) -- count plus immortal bit: exactly 1 is unique
+      inst (ACmpImm False False 10 1)
+      inst (ABCond cNE lSlow)
       -- Same freed counter and count-zero token as the helper. All child references move
       -- to the caller, so there is no child walk (also inside an arena).
       par <- gets gsPar
       if par
         then do
-          ins "ldr x13, [x28, #72]"
-          ins "add x13, x13, #1"
-          ins "str x13, [x28, #72]"
+          inst (ALdrImm 0 13 28 72)
+          inst (AAddSubImm True False False 13 13 1)
+          inst (AStrImm 0 13 28 72)
         else do
-          address "x12" "_keel_stats"
-          ins "ldr x13, [x12, #24]"
-          ins "add x13, x13, #1"
-          ins "str x13, [x12, #24]"
-      ins "and w9, w9, #0x3ff"
-      ins "str w9, [x0, #-8]" -- leave the narrow field in the upper half untouched
-      ins ("b " ++ lDone)
-      line (lSlow ++ ":")
+          addressR 12 "_keel_stats"
+          inst (ALdrImm 0 13 12 24)
+          inst (AAddSubImm True False False 13 13 1)
+          inst (AStrImm 0 13 12 24)
+      inst (ALogicImm False 0 9 9 0x3ff)
+      inst (AStrImm 1 9 0 (-8)) -- leave the narrow field in the upper half untouched
+      inst (AB lDone)
+      emitLabel lSlow
       genericReuse
-      line (lDone ++ ":")
+      emitLabel lDone
     else genericReuse
-    store slots "x0" tok
+    storeR slots 0 tok
     expr slots join rest
     where
-      genericReuse = movImm "x1" mask >> ins "bl _keel_drop_reuse"
+      genericReuse = movImmR 1 mask >> inst (ABl "_keel_drop_reuse")
   where
     isNothingJ = case join of
       Nothing -> True
@@ -874,37 +997,37 @@ expr slots join e = case e of
       lJoin <- newLabel
       jumpElse lElse
       expr slots (target tailPos x lJoin) a
-      line (lElse ++ ":")
+      emitLabel lElse
       expr slots (target tailPos x lJoin) b
       unless tailPos $ do
-        line (lJoin ++ ":")
+        emitLabel lJoin
         expr slots join rest
 
     -- A call in tail position: load the arguments, drop the frame, jump.
     tailCall rhs = case rhs of
       RCall f a -> Just $ do
-        atom slots "x0" f
-        atom slots "x1" a
-        ins "ldr x16, [x0]"
+        atomR slots 0 f
+        atomR slots 1 a
+        inst (ALdrImm 0 16 0 0)
         leave slots
-        ins "br x16"
+        inst (ABr False 16)
       RCallKnown i as
         | fLoop slots == Just ("_kf_" ++ show i) -> Just $ do
             moves slots [(fLocs slots M.! p, a) | (p, a) <- zip (fParams slots) as]
-            ins ("b L_kf_" ++ show i ++ "_loop")
+            inst (AB ("L_kf_" ++ show i ++ "_loop"))
         | otherwise -> Just $ do
             args as
             leave slots
-            ins ("b _kf_" ++ show i)
+            inst (AB ("_kf_" ++ show i))
       RProj a i -> Just $ do
-        atom slots "x0" a
-        ins "mov x1, #0"
-        ins ("ldr x16, [x0, #" ++ show (8 * i) ++ "]")
+        atomR slots 0 a
+        inst (AMovImm True 1 0)
+        inst (ALdrImm 0 16 0 (fromIntegral (8 * i)))
         leave slots
-        ins "br x16"
+        inst (ABr False 16)
       _ -> Nothing
 
-    args as = forM_ (zip [1 :: Int ..] as) $ \(r, a) -> atom slots ("x" ++ show r) a
+    args as = forM_ (zip [1 :: Reg ..] as) $ \(r, a) -> atomR slots r a
 
 -- | A reduction over an array, the shape of @scan@ in bench/goose/sum.kl:
 --
@@ -1069,8 +1192,8 @@ vectorLoop slots red = when (length scalars <= 4 && u * length (rNodes red) <= 8
 -- | Move atoms into locations all at once (a self tail call's arguments into its parameters):
 -- a move waits while its destination is still to be read; a cycle goes through a scratch
 -- register (x10–x15: at most three cycles among seven parameters).
-moves :: Slots -> [(Loc, Atom)] -> G ()
-moves slots ms0 = go [(d, src a) | (d, a) <- ms0, src a /= Left d] ["x10", "x11", "x12", "x13", "x14", "x15"]
+moves :: Slots -> [(ALoc, Atom)] -> G ()
+moves slots ms0 = go [(d, src a) | (d, a) <- ms0, src a /= Left d] [10, 11, 12, 13, 14, 15]
   where
     src a = case a of
       AVar v -> Left (fLocs slots M.! v)
@@ -1080,18 +1203,18 @@ moves slots ms0 = go [(d, src a) | (d, a) <- ms0, src a /= Left d] ["x10", "x11"
       m : _ -> move m >> go (filter (/= m) ms) scratch
       [] -> case (ms, scratch) of
         ((d, _) : _, r : rs) -> do
-          move (InReg r, Left d)
-          go [(d', if s' == Left d then Left (InReg r) else s') | (d', s') <- ms] rs
+          move (AReg r, Left d)
+          go [(d', if s' == Left d then Left (AReg r) else s') | (d', s') <- ms] rs
         _ -> error "moves: out of scratch registers"
     move (d, s) = case (d, s) of
-      (InReg r, Left l) -> load r l
-      (InReg r, Right a) -> atom slots r a
-      (InSlot i, Left (InReg r)) -> ins ("str " ++ r ++ ", [sp, #" ++ show (8 * i) ++ "]")
-      (InSlot i, Left l) -> load "x9" l >> ins ("str x9, [sp, #" ++ show (8 * i) ++ "]")
-      (InSlot i, Right a) -> atom slots "x9" a >> ins ("str x9, [sp, #" ++ show (8 * i) ++ "]")
+      (AReg r, Left l) -> load r l
+      (AReg r, Right a) -> atomR slots r a
+      (ASlot i, Left (AReg r)) -> inst (AStrImm 0 r 31 (fromIntegral (8 * i)))
+      (ASlot i, Left l) -> load 9 l >> inst (AStrImm 0 9 31 (fromIntegral (8 * i)))
+      (ASlot i, Right a) -> atomR slots 9 a >> inst (AStrImm 0 9 31 (fromIntegral (8 * i)))
     load r l = case l of
-      InReg x -> unless (x == r) $ ins ("mov " ++ r ++ ", " ++ x)
-      InSlot i -> ins ("ldr " ++ r ++ ", [sp, #" ++ show (8 * i) ++ "]")
+      AReg x -> unless (x == r) $ inst (AMov True r x)
+      ASlot i -> inst (ALdrImm 0 r 31 (fromIntegral (8 * i)))
 
 -- | Inverse layout index for O(1) lookup by layout id.
 type LayoutIndex = IM.IntMap (Integer, Int, Integer)
@@ -1120,20 +1243,20 @@ alloc fields lid = do
   let t = templateIdx idx lid
       -- A packed layout has fewer words than fields.
       n = maybe fields (\(_, w, _) -> w) (keyOfIdx idx lid)
-  movImm "x0" (toInteger n)
-  movImm "x1" t
-  ins "bl _keel_alloc"
+  movImmR 0 (toInteger n)
+  movImmR 1 t
+  inst (ABl "_keel_alloc")
 
 -- | The words (bits 0–7) and pointer map (8–23) of each layout whose header holds a field,
 -- from fieldLayouts on: what the runtime needs to free such a block.
 layoutTable :: M.Map (Integer, Int, Integer) Integer -> G ()
 layoutTable layouts = do
-  line "\t.p2align 2"
-  line "_keel_layouts:"
+  emitItem (AAlign 2)
+  emitLabel "_keel_layouts"
   let byId = M.fromList [(i, (n, bm)) | ((_, n, bm), i) <- M.toList layouts]
   forM_ [fieldLayouts .. maybe (fieldLayouts - 1) fst (M.lookupMax byId)] $ \i ->
-    ins (".word " ++ show (maybe 0 (\(n, bm) -> toInteger n .|. (bm `shiftL` 8)) (M.lookup i byId)))
-  line "\t.p2align 3"
+    emitItem (AWord32 (fromIntegral (maybe 0 (\(n, bm) -> toInteger n .|. (bm `shiftL` 8)) (M.lookup i byId))))
+  emitItem (AAlign 3)
 
 -- | Header word of a fresh block: count 1 and its layout.
 -- The low half: the layout in bits 0–9, the count in bits 10–30 (so it moves by 1024), bit 31
@@ -1169,6 +1292,31 @@ constData (quad, wordD, long, local) layouts consts = concat (zipWith block [0 :
       AInt n -> n
       _ -> error ("constData: not a constant word: " ++ show a)
 
+-- | Typed 'AsmItem' variant of 'constData' for Apple ARM64 Mach-O (zero string formatting/parsing).
+constDataItems :: M.Map (Integer, Int, Integer) Integer -> [(Integer, Maybe Atom, [Atom])] -> [AsmItem]
+constDataItems layouts consts = concat (zipWith block [0 :: Int ..] consts)
+  where
+    idx = layoutIndex layouts
+    lbl i = "L_ks_" ++ show i
+    block i (lid, h, as) =
+      let hdr = fromIntegral ((1024 .|. templateIdx idx lid) .|. 0x80000000 .|. maybe 0 (\a -> (value a .&. 0xffffffff) `shiftL` 32) h) :: Word64
+          li = lbl i
+          nw = fromMaybe (length as) (packedFrom (maybe 0 (\(_, _, m) -> m) (keyOfIdx idx lid)) (length as))
+       in AQuad hdr
+            : ALabel li
+            : [word a | a <- take nw as]
+            ++ [slot li a | a <- drop nw as]
+            ++ [AWord32 0 | odd (length as - nw)]
+    slot li a = case a of
+      AStatic j -> ALongDiffDiv8 (lbl j) li
+      _ -> error "constDataItems: a packed slot that is not a constant block"
+    word a = case a of
+      AStatic j -> AQuadSym (lbl j) 0
+      _ -> AQuad (fromIntegral (value a))
+    value a = case a of
+      AInt n -> n
+      _ -> error ("constDataItems: not a constant word: " ++ show a)
+
 -- | A header without its count.
 template :: M.Map (Integer, Int, Integer) Integer -> Integer -> Integer
 template layouts lid = case [(n, bm) | ((_, n, bm), i) <- M.toList layouts, i == lid, lid < fieldLayouts] of
@@ -1177,110 +1325,125 @@ template layouts lid = case [(n, bm) | ((_, n, bm), i) <- M.toList layouts, i ==
 
 -- | The common right-hand sides, computed straight into register @d@ from their operands'
 -- registers; False for the rest (rhsCode computes those into x0).
-rhsInto :: Slots -> String -> Rhs -> G Bool
+rhsInto :: Slots -> Reg -> Rhs -> G Bool
 rhsInto slots d rhs = case rhs of
-  RAtom a -> atom slots d a >> pure True
-  RPrim Eq _ a b -> compare' a b "eq"
-  RPrim Lt it a b -> compare' a b (if signed it then "lt" else "lo")
+  RAtom a -> atomR slots d a >> pure True
+  RPrim Eq _ a b -> compare' a b cEQ
+  RPrim Lt it a b -> compare' a b (if signed it then cLT else cLO)
   RPrim (Arith ov aop) (IntTy sgn 64) a b
     | ov `elem` [Wrap, Checked], aop `elem` [Add, Sub] -> do
-        (ra, rb) <- operands slots a b
-        let op = (if aop == Add then "add" else "sub") ++ (if ov == Checked then "s" else "")
-        ins (op ++ " " ++ d ++ ", " ++ ra ++ ", " ++ rb)
-        when (ov == Checked) $
-          jumpIf ("b." ++ (if sgn then "vs" else if aop == Add then "cs" else "lo")) [] "_keel_panic_overflow"
+        (ra, rb) <- operandsR slots a b
+        let isSub = aop == Sub
+            isS = ov == Checked
+        case rb of
+          OpImm v -> inst (AAddSubImm True isSub isS d ra v)
+          OpReg r -> inst (AAddSubReg True isSub isS d ra r 0 0)
+        when isS $
+          jumpIfCond (if sgn then cVS else if aop == Add then cCS else cLO) "_keel_panic_overflow"
         pure True
     | ov `elem` [Wrap, Checked], aop == Mul -> do
-        ra <- operand slots "x9" a
-        rb <- operand slots "x10" b
+        ra <- operandR slots 9 a
+        rb <- operandR slots 10 b
         when (ov == Checked) $ -- the high half first: d may share a register with an operand
-          ins ((if sgn then "smulh" else "umulh") ++ " x11, " ++ ra ++ ", " ++ rb)
-        ins ("mul " ++ d ++ ", " ++ ra ++ ", " ++ rb)
+          inst (AMulH sgn 11 ra rb)
+        inst (AMul d ra rb)
         when (ov == Checked) $
           if sgn
-            then ins ("cmp x11, " ++ d ++ ", asr #63") >> jumpIf "b.ne" [] "_keel_panic_overflow"
-            else jumpIf "cbnz" ["x11"] "_keel_panic_overflow"
+            then inst (ACmpReg True 11 d 2 63) >> jumpIfCond cNE "_keel_panic_overflow"
+            else jumpIfCbz True 11 "_keel_panic_overflow"
         pure True
   -- Canonical (sign- or zero-extended) operands give a canonical result: any width.
   RPrim (Bits bop) _ a b | bop `elem` [And, Or, Xor] -> do
-    ra <- operand slots "x9" a
-    rb <- operand slots "x10" b
-    ins ((case bop of And -> "and"; Or -> "orr"; _ -> "eor") ++ " " ++ d ++ ", " ++ ra ++ ", " ++ rb)
+    ra <- operandR slots 9 a
+    rb <- operandR slots 10 b
+    let opc = case bop of And -> 0; Or -> 1; _ -> 2
+    inst (ALogicReg True opc d ra rb)
     pure True
   RField a i -> do
-    ra <- operand slots "x9" a
-    ins ("ldr " ++ d ++ ", [" ++ ra ++ ", #" ++ show (8 * i) ++ "]")
+    ra <- operandR slots 9 a
+    inst (ALdrImm 0 d ra (fromIntegral (8 * i)))
     pure True
   RRel a i -> do
-    ra <- operand slots "x9" a
-    ins ("ldrsw x10, [" ++ ra ++ ", #" ++ show (4 * i) ++ "]")
-    ins ("add " ++ d ++ ", " ++ ra ++ ", x10, lsl #3")
+    ra <- operandR slots 9 a
+    inst (ALdrImm 2 10 ra (fromIntegral (4 * i)))
+    inst (AAddSubReg True False False d ra 10 0 3)
     pure True
   RHeader a sgn -> do
-    ra <- operand slots "x9" a
-    ins (headerRead sgn d ++ ", [" ++ ra ++ ", #-4]")
+    ra <- operandR slots 9 a
+    inst (headerLoadInst sgn d ra (-4))
     pure True
   -- To a 64-bit type the canonical form doesn't change: a move. Narrower: re-extend.
-  RConv to a | bits to == 64 -> atom slots d a >> pure True
+  RConv to a | bits to == 64 -> atomR slots d a >> pure True
   RConv to@(IntTy sgn n) a -> do
-    ra <- operand slots "x9" a
-    let w r = 'w' : drop 1 r
-    ins $ case () of
-      _ | sgn -> (case n of 8 -> "sxtb "; 16 -> "sxth "; _ -> "sxtw ") ++ d ++ ", " ++ w ra
-        | n == 32 -> "mov " ++ w d ++ ", " ++ w ra
-        | otherwise -> "and " ++ d ++ ", " ++ ra ++ ", #" ++ show (snd (intRange to))
+    ra <- operandR slots 9 a
+    inst $ case () of
+      _ | sgn -> ASxt (case n of 8 -> 7; 16 -> 15; _ -> 31) d ra
+        | n == 32 -> AMov False d ra
+        | otherwise -> ALogicImm True 0 d ra (fromIntegral (snd (intRange to)))
     pure True
   -- A shift by a constant in range: one instruction. A right shift of a canonical value stays
   -- canonical; a left shift only at 64 bits, where nothing needs re-extending.
   RPrim (Bits bop) (IntTy sgn n) a (AInt k)
     | k >= 0, k < 64, bop == Shr || (bop == Shl && n == 64) -> do
-        ra <- operand slots "x9" a
-        ins ((if bop == Shl then "lsl " else if sgn then "asr " else "lsr ") ++ d ++ ", " ++ ra ++ ", #" ++ show k)
+        ra <- operandR slots 9 a
+        let kind = if bop == Shl then 0 else if sgn then 2 else 1
+        inst (AShiftImm True kind d ra (fromIntegral k))
         pure True
   -- Division by a constant that is neither 0 nor -1 can't panic.
   RPrim (Arith Checked aop) (IntTy sgn _) a (AInt k)
     | aop `elem` [Div, Rem], k /= 0, k /= -1 || not sgn -> do
-        ra <- operand slots "x9" a
-        movImm "x10" k
-        ins ((if sgn then "sdiv" else "udiv") ++ " x11, " ++ ra ++ ", x10")
-        ins (if aop == Div then "mov " ++ d ++ ", x11" else "msub " ++ d ++ ", x11, x10, " ++ ra)
+        ra <- operandR slots 9 a
+        movImmR 10 k
+        inst (ADiv sgn 11 ra 10)
+        inst (if aop == Div then AMov True d 11 else AMsub d 11 10 ra)
         pure True
   RArray ALength _ [a] -> do
-    ra <- operand slots "x9" a
-    ins ("ldr " ++ d ++ ", [" ++ ra ++ "]")
+    ra <- operandR slots 9 a
+    inst (ALdrImm 0 d ra 0)
     pure True
   RArray AGet e [a, i] -> do
-    ra <- operand slots "x9" a
-    ri <- operand slots "x10" i
-    ins ("ldr x11, [" ++ ra ++ "]")
-    ins ("cmp " ++ ri ++ ", x11")
-    jumpIf "b.hs" [] "_keel_panic_bounds" -- unsigned: a negative index is out of bounds too
-    element e d ra ri
+    ra <- operandR slots 9 a
+    ri <- operandR slots 10 i
+    inst (ALdrImm 0 11 ra 0)
+    inst (ACmpReg True ri 11 0 0)
+    jumpIfCond cHS "_keel_panic_bounds" -- unsigned: a negative index is out of bounds too
+    elementR e d ra ri
     pure True
   RIndex a i e -> do
-    ra <- operand slots "x9" a
-    ri <- operand slots "x10" i
-    element e d ra ri
+    ra <- operandR slots 9 a
+    ri <- operandR slots 10 i
+    elementR e d ra ri
     pure True
   _ -> pure False
   where
     compare' a b cond = do
-      (ra, rb) <- operands slots a b
-      ins ("cmp " ++ ra ++ ", " ++ rb)
-      ins ("cset " ++ d ++ ", " ++ cond)
+      (ra, rb) <- operandsR slots a b
+      case rb of
+        OpImm v -> inst (ACmpImm True False ra v)
+        OpReg r -> inst (ACmpReg True ra r 0 0)
+      inst (ACset d cond)
       pure True
 
 -- | Load element ri of array ra into d (uses x11).
-element :: Elem -> String -> String -> String -> G ()
-element e d ra ri = case e of
+elementR :: Elem -> Reg -> Reg -> Reg -> G ()
+elementR e d ra ri = case e of
   EByte sgn -> do
-    ins ("add x11, " ++ ra ++ ", " ++ ri)
-    ins ((if sgn then "ldrsb " ++ d else "ldrb w" ++ drop 1 d) ++ ", [x11, #16]")
+    inst (AAddSubReg True False False 11 ra ri 0 0)
+    inst (ALdrImm (if sgn then 4 else 3) d 11 16)
+  ENarrow sgn -> do
+    inst (AAddSubReg True False False 11 ra ri 0 2)
+    inst (headerLoadInst sgn d 11 16)
   _ -> do
-    ins ("add x11, " ++ ra ++ ", " ++ ri ++ ", lsl #" ++ (case e of ENarrow _ -> "2"; _ -> "3"))
-    ins ((case e of ENarrow sgn -> headerRead sgn d; _ -> "ldr " ++ d) ++ ", [x11, #16]")
+    inst (AAddSubReg True False False 11 ra ri 0 3)
+    inst (ALdrImm 0 d 11 16)
+
+element :: Elem -> String -> String -> String -> G ()
+element e d ra ri = elementR e (parseXReg d) (parseXReg ra) (parseXReg ri)
 
 -- | Load the header field into register x…: sign- or zero-extended to the canonical form.
+headerLoadInst :: Bool -> Reg -> Reg -> Int32 -> AInst
+headerLoadInst sgn d ra off = ALdrImm (if sgn then 2 else 1) d ra off
+
 headerRead :: Bool -> String -> String
 headerRead sgn d = if sgn then "ldrsw " ++ d else "ldr w" ++ drop 1 d
 
@@ -1288,40 +1451,40 @@ headerRead sgn d = if sgn then "ldrsw " ++ d else "ldr w" ++ drop 1 d
 rhsCode :: Slots -> Rhs -> G ()
 rhsCode slots rhs = case rhs of
   RJoin {} -> error "RJoin: only 32-bit targets lower to it"
-  RAtom a -> atom slots "x0" a
+  RAtom a -> atomR slots 0 a
   RPrim op it a b -> do
-    atom slots "x9" a
-    atom slots "x10" b
+    atomR slots 9 a
+    atomR slots 10 b
     case op of
-      Eq -> ins "cmp x9, x10" >> ins "cset x0, eq"
-      Lt -> ins "cmp x9, x10" >> ins ("cset x0, " ++ if signed it then "lt" else "lo")
+      Eq -> inst (ACmpReg True 9 10 0 0) >> inst (ACset 0 cEQ)
+      Lt -> inst (ACmpReg True 9 10 0 0) >> inst (ACset 0 (if signed it then cLT else cLO))
       Arith _ aop | aop `elem` [Div, Rem] -> divide it aop
       Arith ov aop -> arith it ov aop
       Bits bop -> bitwise it bop
   RCall f a -> do
-    atom slots "x0" f
-    atom slots "x1" a
-    ins "ldr x16, [x0]"
-    ins "blr x16"
+    atomR slots 0 f
+    atomR slots 1 a
+    inst (ALdrImm 0 16 0 0)
+    inst (ABr True 16)
   RCallKnown i as -> do
-    forM_ (zip [1 :: Int ..] as) $ \(r, a) -> atom slots ("x" ++ show r) a
-    ins ("bl _kf_" ++ show i)
+    forM_ (zip [1 :: Reg ..] as) $ \(r, a) -> atomR slots r a
+    inst (ABl ("_kf_" ++ show i))
   RClosure i fvs lid -> do
     alloc (1 + length fvs) lid
-    address "x11" ("_kf_" ++ show i)
-    ins "str x11, [x0]"
+    addressR 11 ("_kf_" ++ show i)
+    inst (AStrImm 0 11 0 0)
     storeAll 1 fvs
   RCodata is fvs lid -> do
     alloc (length is + length fvs) lid
     forM_ (zip [0 :: Int ..] is) $ \(j, i) -> do
-      address "x11" ("_kf_" ++ show i)
-      ins ("str x11, [x0, #" ++ show (8 * j) ++ "]")
+      addressR 11 ("_kf_" ++ show i)
+      inst (AStrImm 0 11 0 (fromIntegral (8 * j)))
     storeAll (length is) fvs
   RProj a i -> do
-    atom slots "x0" a
-    ins "mov x1, #0"
-    ins ("ldr x16, [x0, #" ++ show (8 * i) ++ "]")
-    ins "blr x16"
+    atomR slots 0 a
+    inst (AMovImm True 1 0)
+    inst (ALdrImm 0 16 0 (fromIntegral (8 * i)))
+    inst (ABr True 16)
   RAlloc lid h as -> do
     alloc (length as) lid
     fields lid h as
@@ -1329,196 +1492,195 @@ rhsCode slots rhs = case rhs of
     -- In place if the token holds a block (it was unique); otherwise allocate.
     lFresh <- newLabel
     lDone <- newLabel
-    load' slots "x0" tok
-    ins ("cbz x0, " ++ lFresh)
-    gets (\st -> 1024 .|. templateIdx (gsLayoutIdx st) lid) >>= movImm "x15"
-    ins "str x15, [x0, #-8]"
+    loadR slots 0 tok
+    inst (ACbz True False 0 lFresh)
+    gets (\st -> 1024 .|. templateIdx (gsLayoutIdx st) lid) >>= movImmR 15
+    inst (AStrImm 0 15 0 (-8))
     par <- gets gsPar
     if par
       then do
-        ins "ldr x14, [x28, #64]"
-        ins "add x14, x14, #1"
-        ins "str x14, [x28, #64]"
+        inst (ALdrImm 0 14 28 64)
+        inst (AAddSubImm True False False 14 14 1)
+        inst (AStrImm 0 14 28 64)
       else do
-        address "x13" "_keel_stats"
-        ins "ldr x14, [x13, #16]"
-        ins "add x14, x14, #1"
-        ins "str x14, [x13, #16]"
-    ins ("b " ++ lDone)
-    line (lFresh ++ ":")
+        addressR 13 "_keel_stats"
+        inst (ALdrImm 0 14 13 16)
+        inst (AAddSubImm True False False 14 14 1)
+        inst (AStrImm 0 14 13 16)
+    inst (AB lDone)
+    emitLabel lFresh
     alloc (length as) lid
-    line (lDone ++ ":")
+    emitLabel lDone
     fields lid h as
   RField a i -> do
-    atom slots "x9" a
-    ins ("ldr x0, [x9, #" ++ show (8 * i) ++ "]")
+    atomR slots 9 a
+    inst (ALdrImm 0 0 9 (fromIntegral (8 * i)))
   RCell k v -> do
-    atom slots "x9" k
-    mapM_ (atom slots "x11") v
-    address "x10" "_keel_cells"
+    atomR slots 9 k
+    mapM_ (atomR slots 11) v
+    addressR 10 "_keel_cells"
     case v of
-      Nothing -> ins "ldr x0, [x10, x9, lsl #3]"
-      Just _ -> ins "str x11, [x10, x9, lsl #3]" >> ins "mov x0, #0"
+      Nothing -> inst (ALdStReg True 0 10 9 True)
+      Just _ -> inst (ALdStReg False 11 10 9 True) >> inst (AMovImm True 0 0)
   RRel a i -> do
-    atom slots "x9" a
-    ins ("ldrsw x10, [x9, #" ++ show (4 * i) ++ "]")
-    ins "add x0, x9, x10, lsl #3"
-  RHeader a sgn -> atom slots "x9" a >> ins (headerRead sgn "x0" ++ ", [x9, #-4]")
+    atomR slots 9 a
+    inst (ALdrImm 2 10 9 (fromIntegral (4 * i)))
+    inst (AAddSubReg True False False 0 9 10 0 3)
+  RHeader a sgn -> atomR slots 9 a >> inst (headerLoadInst sgn 0 9 (-4))
   RPushHandler cs lid -> do
     alloc (2 + 2 * length cs) lid
     par <- gets gsPar
-    if par then ins "ldr x11, [x28, #40]" else address "x12" "_keel_handlers" >> ins "ldr x11, [x12]"
-    ins "str x11, [x0]" -- the enclosing frame
-    movImm "x11" (toInteger (length cs))
-    ins "str x11, [x0, #8]"
+    if par then inst (ALdrImm 0 11 28 40) else addressR 12 "_keel_handlers" >> inst (ALdrImm 0 11 12 0)
+    inst (AStrImm 0 11 0 0) -- the enclosing frame
+    movImmR 11 (toInteger (length cs))
+    inst (AStrImm 0 11 0 8)
     forM_ (zip [0 :: Int ..] cs) $ \(i, (n, a)) -> do
-      movImm "x11" (toInteger n)
-      ins ("str x11, [x0, #" ++ show (8 * (2 + 2 * i)) ++ "]")
-      atom slots "x11" a
-      ins ("str x11, [x0, #" ++ show (8 * (3 + 2 * i)) ++ "]")
-    if par then ins "str x0, [x28, #40]" else ins "str x0, [x12]"
+      movImmR 11 (toInteger n)
+      inst (AStrImm 0 11 0 (fromIntegral (8 * (2 + 2 * i))))
+      atomR slots 11 a
+      inst (AStrImm 0 11 0 (fromIntegral (8 * (3 + 2 * i))))
+    if par then inst (AStrImm 0 0 28 40) else inst (AStrImm 0 0 12 0)
   RPopHandler a -> do
-    atom slots "x0" a
-    ins "ldr x9, [x0]"
+    atomR slots 0 a
+    inst (ALdrImm 0 9 0 0)
     par <- gets gsPar
-    if par then ins "str x9, [x28, #40]" else address "x10" "_keel_handlers" >> ins "str x9, [x10]"
-    ins "bl _keel_drop"
-    ins "mov x0, #0"
+    if par then inst (AStrImm 0 9 28 40) else addressR 10 "_keel_handlers" >> inst (AStrImm 0 9 10 0)
+    inst (ABl "_keel_drop")
+    inst (AMovImm True 0 0)
   RConv to a -> do
     -- Canonical values already have the right 64-bit pattern; narrow targets re-extend.
-    atom slots "x0" a
+    atomR slots 0 a
     canonical to
   -- f64 lives in general registers as its bits; d0 and d1 hold it for the operation.
   RFPrim op a b -> do
-    atom slots "x9" a
-    atom slots "x10" b
-    ins "fmov d0, x9"
-    ins "fmov d1, x10"
+    atomR slots 9 a
+    atomR slots 10 b
+    inst (AFmovToD 0 9)
+    inst (AFmovToD 1 10)
     case op of
-      Eq -> ins "fcmp d0, d1" >> ins "cset x0, eq"
-      Lt -> ins "fcmp d0, d1" >> ins "cset x0, mi" -- mi: less and ordered (NaN gives false)
+      Eq -> inst (AFcmp 0 1) >> inst (ACset 0 cEQ)
+      Lt -> inst (AFcmp 0 1) >> inst (ACset 0 cMI) -- mi: less and ordered (NaN gives false)
       Arith _ aop -> do
-        ins ((case aop of Add -> "fadd"; Sub -> "fsub"; Mul -> "fmul"; _ -> "fdiv") ++ " d0, d0, d1")
-        ins "fmov x0, d0"
+        let fpOp = case aop of Add -> 0; Sub -> 1; Mul -> 2; _ -> 3
+        inst (AFpBin fpOp 0 0 1)
+        inst (AFmovFromD 0 0)
       _ -> error "float primitive"
   RFOfInt it a -> do
-    atom slots "x9" a
-    ins ((if signed it then "scvtf" else "ucvtf") ++ " d0, x9")
-    ins "fmov x0, d0"
+    atomR slots 9 a
+    inst (ACvtToFp (signed it) 0 9)
+    inst (AFmovFromD 0 0)
   RFloat op as -> do
-    forM_ (zip ["x9", "x10"] as) $ \(r, a) -> atom slots r a
-    ins "fmov d0, x9"
-    when (length as > 1) (ins "fmov d1, x10")
+    forM_ (zip [9, 10 :: Reg] as) $ \(r, a) -> atomR slots r a
+    inst (AFmovToD 0 9)
+    when (length as > 1) (inst (AFmovToD 1 10))
     case op of
       -- fcvtz saturates to 64 bits with NaN giving 0; narrower types clamp on.
       FToInt it@(IntTy sgn n) -> do
-        ins ((if sgn then "fcvtzs" else "fcvtzu") ++ " x0, d0")
+        inst (ACvtFromFp sgn 0 0)
         when (n < 64) $ do
           let (lo, hi) = intRange it
-          movImm "x9" hi
-          ins "cmp x0, x9"
-          ins ("csel x0, x0, x9, " ++ if sgn then "lt" else "lo")
+          movImmR 9 hi
+          inst (ACmpReg True 0 9 0 0)
+          inst (ACsel 0 0 9 (if sgn then cLT else cLO))
           when sgn $ do
-            movImm "x9" lo
-            ins "cmp x0, x9"
-            ins "csel x0, x0, x9, gt"
-      FGe -> ins "fcmp d0, d1" >> ins "cset x0, ge" -- ge: false when unordered
-      FSqrt -> ins "fsqrt d0, d0" >> ins "fmov x0, d0"
-      FLibm f -> ins ("bl _" ++ f) >> ins "fmov x0, d0"
+            movImmR 9 lo
+            inst (ACmpReg True 0 9 0 0)
+            inst (ACsel 0 0 9 cGT)
+      FGe -> inst (AFcmp 0 1) >> inst (ACset 0 cGE) -- ge: false when unordered
+      FSqrt -> inst (AFsqrt 0 0) >> inst (AFmovFromD 0 0)
+      FLibm f -> inst (ABl ('_' : f)) >> inst (AFmovFromD 0 0)
       _ -> error ("float operation " ++ show op ++ " is a copy")
   RPerform n a -> do
-    atom slots "x1" a
-    movImm "x0" (toInteger n)
-    ins "bl _keel_perform"
+    atomR slots 1 a
+    movImmR 0 (toInteger n)
+    inst (ABl "_keel_perform")
   -- ponytail: hosted targets have no MMIO or Hart, so only a handler takes these: build the pair.
   RPerform2 n lid a b -> do
     rhsCode slots (RAlloc lid Nothing [a, b])
-    ins "mov x1, x0"
-    movImm "x0" (toInteger n)
-    ins "bl _keel_perform"
-  RArena True -> ins "bl _keel_arena_open"
-  RArena False -> ins "bl _keel_arena_close"
+    inst (AMov True 1 0)
+    movImmR 0 (toInteger n)
+    inst (ABl "_keel_perform")
+  RArena True -> inst (ABl "_keel_arena_open")
+  RArena False -> inst (ABl "_keel_arena_close")
   RPar f g lid -> do
-    atom slots "x0" f
-    atom slots "x1" g
+    atomR slots 0 f
+    atomR slots 1 g
     t <- gets (\st -> templateIdx (gsLayoutIdx st) lid)
-    movImm "x2" t
-    ins "bl _keel_par"
+    movImmR 2 t
+    inst (ABl "_keel_par")
   RParMap f xs eIn eOut -> do
-    atom slots "x0" f
-    atom slots "x1" xs
+    atomR slots 0 f
+    atomR slots 1 xs
     let eInCode = elemKind eIn + case eIn of ENarrow True -> 4; EByte True -> 4; _ -> 0
-    movImm "x2" (eInCode .|. (elemKind eOut `shiftL` 4))
-    ins "bl _keel_par_map"
-  RThreadSpawn f _ -> atom slots "x0" f >> ins "bl _keel_spawn"
-  RThreadJoin h -> atom slots "x0" h >> ins "bl _keel_join"
-  RChanNew lid -> gets (\st -> templateIdx (gsLayoutIdx st) lid) >>= movImm "x0" >> ins "bl _keel_chan_new"
+    movImmR 2 (eInCode .|. (elemKind eOut `shiftL` 4))
+    inst (ABl "_keel_par_map")
+  RThreadSpawn f _ -> atomR slots 0 f >> inst (ABl "_keel_spawn")
+  RThreadJoin h -> atomR slots 0 h >> inst (ABl "_keel_join")
+  RChanNew lid -> gets (\st -> templateIdx (gsLayoutIdx st) lid) >>= movImmR 0 >> inst (ABl "_keel_chan_new")
   RChanSend tx v ptr -> do
-    atom slots "x0" tx
-    atom slots "x1" v
-    movImm "x2" (if ptr then 1 else 0)
-    ins "bl _keel_chan_send"
-  RChanClose tx -> atom slots "x0" tx >> ins "bl _keel_chan_close"
+    atomR slots 0 tx
+    atomR slots 1 v
+    movImmR 2 (if ptr then 1 else 0)
+    inst (ABl "_keel_chan_send")
+  RChanClose tx -> atomR slots 0 tx >> inst (ABl "_keel_chan_close")
   RChanRecv rx noneLid someLid pairLid -> do
-    atom slots "x0" rx
-    gets (\st -> templateIdx (gsLayoutIdx st) noneLid) >>= movImm "x1"
-    gets (\st -> templateIdx (gsLayoutIdx st) someLid) >>= movImm "x2"
-    gets (\st -> templateIdx (gsLayoutIdx st) pairLid) >>= movImm "x9"
-    ins "bl _keel_chan_recv"
+    atomR slots 0 rx
+    gets (\st -> templateIdx (gsLayoutIdx st) noneLid) >>= movImmR 1
+    gets (\st -> templateIdx (gsLayoutIdx st) someLid) >>= movImmR 2
+    gets (\st -> templateIdx (gsLayoutIdx st) pairLid) >>= movImmR 9
+    inst (ABl "_keel_chan_recv")
   -- Arrays (spec/memory.md): length and get read the block; the rest are runtime routines.
-  RArray ALength _ [a] -> atom slots "x9" a >> ins "ldr x0, [x9]"
+  RArray ALength _ [a] -> atomR slots 9 a >> inst (ALdrImm 0 0 9 0)
   RArray AGet e [a, i] -> do
-    atom slots "x9" a
-    atom slots "x10" i
-    ins "ldr x11, [x9]"
-    ins "cmp x10, x11"
-    jumpIf "b.hs" [] "_keel_panic_bounds" -- unsigned: a negative index is out of bounds too
-    element e "x0" "x9" "x10"
-  RIndex a i e -> atom slots "x9" a >> atom slots "x10" i >> element e "x0" "x9" "x10"
+    atomR slots 9 a
+    atomR slots 10 i
+    inst (ALdrImm 0 11 9 0)
+    inst (ACmpReg True 10 11 0 0)
+    jumpIfCond cHS "_keel_panic_bounds" -- unsigned: a negative index is out of bounds too
+    elementR e 0 9 10
+  RIndex a i e -> atomR slots 9 a >> atomR slots 10 i >> elementR e 0 9 10
   RArray op e as -> do
-    forM_ (zip [0 :: Int ..] as) $ \(r, a) -> atom slots ("x" ++ show r) a
+    forM_ (zip [0 :: Reg ..] as) $ \(r, a) -> atomR slots r a
     case op of
-      AEmpty -> ins "mov x0, #0" >> ins ("mov x1, #" ++ kind) >> ins "bl _keel_array_alloc"
-      ANew -> ins ("mov x2, #" ++ kind) >> ins "bl _keel_array_new"
-      ASet -> ins "bl _keel_array_set"
-      ACompare -> ins "bl _keel_bytes_compare"
+      AEmpty -> inst (AMovImm True 0 0) >> inst (AMovImm True 1 (fromIntegral (elemKind e))) >> inst (ABl "_keel_array_alloc")
+      ANew -> inst (AMovImm True 2 (fromIntegral (elemKind e))) >> inst (ABl "_keel_array_new")
+      ASet -> inst (ABl "_keel_array_set")
+      ACompare -> inst (ABl "_keel_bytes_compare")
       -- A unique array with room: store and count, without calling the runtime.
       APush -> do
         lSlow <- newLabel
         lDone <- newLabel
-        ins "ldp x9, x10, [x0]"
-        ins "cmp x9, x10"
-        ins ("b.hs " ++ lSlow)
-        ins "ldr w11, [x0, #-8]"
-        ins "lsr w11, w11, #10"
-        ins "cmp w11, #1"
-        ins ("b.ne " ++ lSlow)
+        inst (ALdpStp True 0 9 10 0 0)
+        inst (ACmpReg True 9 10 0 0)
+        inst (ABCond cHS lSlow)
+        inst (ALdrImm 1 11 0 (-8))
+        inst (AShiftImm False 1 11 11 10)
+        inst (ACmpImm False False 11 1)
+        inst (ABCond cNE lSlow)
         case e of
-          ENarrow _ -> ins "add x11, x0, x9, lsl #2" >> ins "str w1, [x11, #16]"
-          EByte _ -> ins "add x11, x0, x9" >> ins "strb w1, [x11, #16]"
-          _ -> ins "add x11, x0, x9, lsl #3" >> ins "str x1, [x11, #16]"
-        ins "add x9, x9, #1"
-        ins "str x9, [x0]"
-        ins ("b " ++ lDone)
-        line (lSlow ++ ":")
-        ins "bl _keel_array_push"
-        line (lDone ++ ":")
-      _ -> ins "bl _keel_array_pop"
-    where
-      kind = show (elemKind e)
+          ENarrow _ -> inst (AAddSubReg True False False 11 0 9 0 2) >> inst (AStrImm 1 1 11 16)
+          EByte _ -> inst (AAddSubReg True False False 11 0 9 0 0) >> inst (AStrImm 3 1 11 16)
+          _ -> inst (AAddSubReg True False False 11 0 9 0 3) >> inst (AStrImm 0 1 11 16)
+        inst (AAddSubImm True False False 9 9 1)
+        inst (AStrImm 0 9 0 0)
+        inst (AB lDone)
+        emitLabel lSlow
+        inst (ABl "_keel_array_push")
+        emitLabel lDone
+      _ -> inst (ABl "_keel_array_pop")
   where
     storeAll :: Int -> [String] -> G ()
     storeAll from vs = storeWords from (map AVar vs)
     storeWords :: Int -> [Atom] -> G ()
     storeWords j as = case as of
       a1 : a2 : more | 8 * j <= 504 -> do
-        r1 <- operand slots "x11" a1
-        r2 <- operand slots "x12" a2
-        ins ("stp " ++ r1 ++ ", " ++ r2 ++ ", [x0, #" ++ show (8 * j) ++ "]")
+        r1 <- operandR slots 11 a1
+        r2 <- operandR slots 12 a2
+        inst (ALdpStp False 0 r1 r2 0 (fromIntegral (8 * j)))
         storeWords (j + 2) more
       a : more -> do
-        r <- operand slots "x11" a
-        ins ("str " ++ r ++ ", [x0, #" ++ show (8 * j) ++ "]")
+        r <- operandR slots 11 a
+        inst (AStrImm 0 r 0 (fromIntegral (8 * j)))
         storeWords (j + 1) more
       [] -> pure ()
     fields :: Integer -> Maybe Atom -> [Atom] -> G ()
@@ -1527,14 +1689,14 @@ rhsCode slots rhs = case rhs of
       bm <- gets (\st -> maybe 0 (\(_, _, m) -> m) (keyOfIdx (gsLayoutIdx st) lid))
       let nw = fromMaybe (length as) (packedFrom bm (length as))
       forM_ h $ \a -> do
-        r <- operand slots "x11" a
-        ins ("str w" ++ drop 1 r ++ ", [x0, #-4]")
+        r <- operandR slots 11 a
+        inst (AStrImm 1 r 0 (-4))
       storeWords 0 (take nw as)
       forM_ (zip [nw ..] (drop nw as)) $ \(j, a) -> do
-        r <- operand slots "x11" a
-        ins ("sub x11, " ++ r ++ ", x0")
-        ins "asr x11, x11, #3"
-        ins ("str w11, [x0, #" ++ show (4 * (nw + j)) ++ "]")
+        r <- operandR slots 11 a
+        inst (AAddSubReg True True False 11 r 0 0 0)
+        inst (AShiftImm True 2 11 11 3)
+        inst (AStrImm 1 11 0 (fromIntegral (4 * (nw + j))))
 
 -- | Integer arithmetic (spec §2.5) with x9, x10 as operands and the result in x0. Values are
 -- canonical: sign- or zero-extended to 64 bits by their type.
@@ -1549,132 +1711,130 @@ arith it@(IntTy sgn n) ov aop
       case ov of
         Saturate -> do
           lDone <- newLabel
-          ins ("b " ++ lDone)
-          line (lOvf ++ ":")
+          inst (AB lDone)
+          emitLabel lOvf
           saturate
-          line (lDone ++ ":")
+          emitLabel lDone
         Optional -> do
           lDone <- newLabel
           (none, some) <- gets (\st -> optionLayouts (gsLayouts st) it)
-          ins "mov x12, x0" -- the allocator leaves x9–x12 alone
+          inst (AMov True 12 0) -- the allocator leaves x9–x12 alone
           if narrow
-            then alloc 0 some >> ins "str w12, [x0, #-4]"
-            else alloc 1 some >> ins "str x12, [x0]"
-          ins ("b " ++ lDone)
-          line (lOvf ++ ":")
-          atom (Slots M.empty [] Nothing Nothing M.empty [] S.empty) "x0" (ANullary none)
-          line (lDone ++ ":")
+            then alloc 0 some >> inst (AStrImm 1 12 0 (-4))
+            else alloc 1 some >> inst (AStrImm 0 12 0 0)
+          inst (AB lDone)
+          emitLabel lOvf
+          atomR (Slots M.empty [] Nothing Nothing M.empty [] S.empty) 0 (ANullary none)
+          emitLabel lDone
         _ -> pure ()
   where
     narrow = n < 64
     (lo, hi) = intRange it
-    opName = case aop of
-      Add -> "add"
-      Sub -> "sub"
-      _ -> "mul"
-    plain = ins (opName ++ " x0, x9, x10")
+    plain = inst $ case aop of
+      Add -> AAddSubReg True False False 0 9 10 0 0
+      Sub -> AAddSubReg True True False 0 9 10 0 0
+      _ -> AMul 0 9 10
     extend
-      | sgn = ins ((case n of 8 -> "sxtb"; 16 -> "sxth"; _ -> "sxtw") ++ " x0, w0")
-      | otherwise = ins ("and x0, x0, #" ++ show hi)
+      | sgn = inst (ASxt (case n of 8 -> 7; 16 -> 15; _ -> 31) 0 0)
+      | otherwise = inst (ALogicImm True 0 0 0 (fromIntegral hi))
     -- Branch to lOvf when the exact result doesn't fit.
     detect lOvf
       | narrow && sgn = do
           plain -- exact: narrow operands can't overflow 64 bits
-          movImm "x11" lo
-          ins "cmp x0, x11"
-          jumpIf "b.lt" [] lOvf
-          movImm "x11" hi
-          ins "cmp x0, x11"
-          jumpIf "b.gt" [] lOvf
+          movImmR 11 lo
+          inst (ACmpReg True 0 11 0 0)
+          jumpIfCond cLT lOvf
+          movImmR 11 hi
+          inst (ACmpReg True 0 11 0 0)
+          jumpIfCond cGT lOvf
       | narrow = do
           plain -- unsigned: a negative result is also above hi when compared unsigned
-          movImm "x11" hi
-          ins "cmp x0, x11"
-          jumpIf "b.hi" [] lOvf
+          movImmR 11 hi
+          inst (ACmpReg True 0 11 0 0)
+          jumpIfCond cHI lOvf
       | otherwise = case (aop, sgn) of
-          (Add, True) -> ins "adds x0, x9, x10" >> jumpIf "b.vs" [] lOvf
-          (Sub, True) -> ins "subs x0, x9, x10" >> jumpIf "b.vs" [] lOvf
+          (Add, True) -> inst (AAddSubReg True False True 0 9 10 0 0) >> jumpIfCond cVS lOvf
+          (Sub, True) -> inst (AAddSubReg True True True 0 9 10 0 0) >> jumpIfCond cVS lOvf
           (_, True) -> do -- Mul (division never reaches here: see divide)
-            ins "mul x0, x9, x10"
-            ins "smulh x11, x9, x10"
-            ins "cmp x11, x0, asr #63"
-            jumpIf "b.ne" [] lOvf
-          (Add, False) -> ins "adds x0, x9, x10" >> jumpIf "b.cs" [] lOvf
-          (Sub, False) -> ins "subs x0, x9, x10" >> jumpIf "b.lo" [] lOvf
+            inst (AMul 0 9 10)
+            inst (AMulH True 11 9 10)
+            inst (ACmpReg True 11 0 2 63)
+            jumpIfCond cNE lOvf
+          (Add, False) -> inst (AAddSubReg True False True 0 9 10 0 0) >> jumpIfCond cCS lOvf
+          (Sub, False) -> inst (AAddSubReg True True True 0 9 10 0 0) >> jumpIfCond cLO lOvf
           (_, False) -> do -- Mul
-            ins "mul x0, x9, x10"
-            ins "umulh x11, x9, x10"
-            jumpIf "cbnz" ["x11"] lOvf
+            inst (AMul 0 9 10)
+            inst (AMulH False 11 9 10)
+            jumpIfCbz True 11 lOvf
     -- The bound in the direction of the overflow.
     saturate
       | narrow && sgn = do
-          movImm "x11" lo
-          movImm "x12" hi
-          ins "cmp x0, x11"
-          ins "csel x0, x11, x12, lt"
-      | not sgn = if aop == Sub then ins "mov x0, #0" else movImm "x0" hi
+          movImmR 11 lo
+          movImmR 12 hi
+          inst (ACmpReg True 0 11 0 0)
+          inst (ACsel 0 11 12 cLT)
+      | not sgn = if aop == Sub then inst (AMovImm True 0 0) else movImmR 0 hi
       | otherwise = do
-          movImm "x11" lo
-          movImm "x12" hi
+          movImmR 11 lo
+          movImmR 12 hi
           -- add/sub overflow toward the sign of a; mul toward the sign of a·b
-          if aop == Mul then ins "eor x13, x9, x10" >> ins "cmp x13, #0" else ins "cmp x9, #0"
-          ins "csel x0, x11, x12, lt"
+          if aop == Mul then inst (ALogicReg True 2 13 9 10) >> inst (ACmpImm True False 13 0) else inst (ACmpImm True False 9 0)
+          inst (ACsel 0 11 12 cLT)
 
 -- | Checked division with x9, x10 as operands and the result in x0. Canonical values divide
 -- exactly in 64 bits; the only overflow is min / -1, caught by a range check for narrow types
 -- and explicitly for i64 (the hardware returns min without trapping).
 divide :: IntTy -> ArithOp -> G ()
 divide it@(IntTy sgn n) aop = do
-  jumpIf "cbz" ["x10"] "_keel_panic_div"
+  jumpIfCbz False 10 "_keel_panic_div"
   when (sgn && n == 64 && aop == Div) $ do
     lOk <- newLabel
-    ins "cmn x10, #1"
-    ins ("b.ne " ++ lOk)
-    movImm "x11" (fst (intRange it))
-    ins "cmp x9, x11"
-    jumpIf "b.eq" [] "_keel_panic_overflow"
-    line (lOk ++ ":")
-  let d = if sgn then "sdiv" else "udiv"
+    inst (ACmpImm True True 10 1)
+    inst (ABCond cNE lOk)
+    movImmR 11 (fst (intRange it))
+    inst (ACmpReg True 9 11 0 0)
+    jumpIfCond cEQ "_keel_panic_overflow"
+    emitLabel lOk
   case aop of
-    Div -> ins (d ++ " x0, x9, x10")
-    _ -> ins (d ++ " x11, x9, x10") >> ins "msub x0, x11, x10, x9"
+    Div -> inst (ADiv sgn 0 9 10)
+    _ -> inst (ADiv sgn 11 9 10) >> inst (AMsub 0 11 10 9)
   when (sgn && n < 64 && aop == Div) $ do
-    movImm "x11" (snd (intRange it))
-    ins "cmp x0, x11"
-    jumpIf "b.gt" [] "_keel_panic_overflow"
+    movImmR 11 (snd (intRange it))
+    inst (ACmpReg True 0 11 0 0)
+    jumpIfCond cGT "_keel_panic_overflow"
 
 -- | Re-extend x0 to the canonical form of an integer type (no-op for 64-bit types).
 canonical :: IntTy -> G ()
 canonical it@(IntTy sgn n)
   | n == 64 = pure ()
-  | sgn = ins ((case n of 8 -> "sxtb"; 16 -> "sxth"; _ -> "sxtw") ++ " x0, w0")
-  | otherwise = ins ("and x0, x0, #" ++ show (snd (intRange it)))
+  | sgn = inst (ASxt (case n of 8 -> 7; 16 -> 15; _ -> 31) 0 0)
+  | otherwise = inst (ALogicImm True 0 0 0 (fromIntegral (snd (intRange it))))
 
 -- | Bitwise operations with x9, x10 as operands and the result in x0, matching the evaluator:
 -- a shift by a negative amount is a shift by 0, and by 64 or more shifts everything out.
 bitwise :: IntTy -> BitOp -> G ()
 bitwise it@(IntTy sgn n) bop = case bop of
-  And -> ins "and x0, x9, x10"
-  Or -> ins "orr x0, x9, x10"
-  Xor -> ins "eor x0, x9, x10"
-  Shl -> shift "lsl" >> when (n < 64) extend
-  Shr -> shift (if sgn then "asr" else "lsr")
+  And -> inst (ALogicReg True 0 0 9 10)
+  Or -> inst (ALogicReg True 1 0 9 10)
+  Xor -> inst (ALogicReg True 2 0 9 10)
+  Shl -> shift 0 >> when (n < 64) extend
+  Shr -> shift (if sgn then 2 else 1)
   where
     (_, hi) = intRange it
     extend
-      | sgn = ins ((case n of 8 -> "sxtb"; 16 -> "sxth"; _ -> "sxtw") ++ " x0, w0")
-      | otherwise = ins ("and x0, x0, #" ++ show hi)
-    shift instr = do
+      | sgn = inst (ASxt (case n of 8 -> 7; 16 -> 15; _ -> 31) 0 0)
+      | otherwise = inst (ALogicImm True 0 0 0 (fromIntegral hi))
+    shift kind = do
       lBig <- newLabel
       lDone <- newLabel
-      when sgn $ ins "cmp x10, #0" >> ins "csel x10, xzr, x10, lt"
-      ins "cmp x10, #63"
-      ins ("b.hi " ++ lBig)
-      ins (instr ++ " x0, x9, x10")
-      ins ("b " ++ lDone)
-      line (lBig ++ ":")
-      if instr == "asr" then ins "asr x0, x9, #63" else ins "mov x0, #0"
-      line (lDone ++ ":")
+      when sgn $ inst (ACmpImm True False 10 0) >> inst (ACsel 10 31 10 cLT)
+      inst (ACmpImm True False 10 63)
+      inst (ABCond cHI lBig)
+      inst (AShiftReg True kind 0 9 10)
+      inst (AB lDone)
+      emitLabel lBig
+      if kind == 2 then inst (AShiftImm True 2 0 9 63) else inst (AMovImm True 0 0)
+      emitLabel lDone
 
 -- Results ---------------------------------------------------------------------------------
 
@@ -1752,11 +1912,11 @@ emitPrinter decls printers lbl t = do
         line (lNext ++ ":")
       line (lDone ++ ":")
     TData d tys | Just (ps, cs) <- dataOf decls d -> do
-      let inst = substTy (M.fromList (zip ps tys)) M.empty
+      let subst = substTy (M.fromList (zip ps tys)) M.empty
       layouts <- gets gsLayouts
       lIdx <- gets gsLayoutIdx
       -- Constructors never built at this type have no layout, and no block to print.
-      let built = [(c, fts, lid, h, ws) | (c, fs) <- cs, let fts = map inst fs, let (key, h, ws) = dataLayoutKey 64 (conNumbers decls M.! c) (map rep fts), Just lid <- [M.lookup key layouts]]
+      let built = [(c, fts, lid, h, ws) | (c, fs) <- cs, let fts = map subst fs, let (key, h, ws) = dataLayoutKey 64 (conNumbers decls M.! c) (map rep fts), Just lid <- [M.lookup key layouts]]
       lDone <- newLabel
       labels <- mapM (const newLabel) built
       ins "ldr x9, [sp, #16]"

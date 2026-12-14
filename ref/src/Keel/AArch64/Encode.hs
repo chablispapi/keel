@@ -1,12 +1,118 @@
--- | Direct AArch64 (ARMv8) 32-bit instruction encoder for the instruction subset emitted by
--- "Keel.AArch64" (Phase 2 of the compiler speed plan).
-module Keel.AArch64.Encode (RelocKind (..), Encoded (..), encodeInst) where
+-- | Direct AArch64 (ARMv8) 32-bit instruction encoder and typed instruction IR for
+-- "Keel.AArch64" (Phases 2 & 3b of the compiler speed plan).
+module Keel.AArch64.Encode
+  ( RelocKind (..)
+  , Encoded (..)
+  , Reg
+  , Sec (..)
+  , AInst (..)
+  , AsmItem (..)
+  , cEQ, cNE, cCS, cHS, cCC, cLO, cMI, cPL, cVS, cVC, cHI, cLS, cGE, cLT, cGT, cLE, cAL
+  , encodeInst
+  , encodeAInst
+  , renderAInst
+  , renderAsmItem
+  , itemKeelRef
+  , forceAsmItem
+  ) where
 
 import Data.Bits (Bits (..), complement, popCount, shiftL, shiftR, (.&.), (.|.))
 import Data.Char (isDigit, isHexDigit, isSpace)
-import Data.Int (Int64)
-import Data.Word (Word32, Word64)
+import Data.Int (Int32, Int64)
+import Data.List (isPrefixOf)
+import Data.Word (Word16, Word32, Word64, Word8)
 import Numeric (readHex)
+
+-- | Register number: 0..30 for x0..x30 / w0..w30 / d0..d30, 31 for sp or xzr/wzr.
+type Reg = Word8
+
+-- | Mach-O section kind for typed assembly items.
+data Sec = SecText | SecData | SecCstring
+  deriving (Eq, Ord, Show)
+
+-- | ARM64 condition codes (4-bit values).
+cEQ, cNE, cCS, cHS, cCC, cLO, cMI, cPL, cVS, cVC, cHI, cLS, cGE, cLT, cGT, cLE, cAL :: Word8
+cEQ = 0x0
+cNE = 0x1
+cCS = 0x2
+cHS = 0x2
+cCC = 0x3
+cLO = 0x3
+cMI = 0x4
+cPL = 0x5
+cVS = 0x6
+cVC = 0x7
+cHI = 0x8
+cLS = 0x9
+cGE = 0xa
+cLT = 0xb
+cGT = 0xc
+cLE = 0xd
+cAL = 0xe
+
+-- | Typed AArch64 instruction for hot function codegen (encodes directly to Word32 without
+-- formatting or parsing text).
+data AInst
+  = ARet
+  | ABr !Bool !Reg -- ^ (isLink, rn): br / blr
+  | AB !String
+  | ABl !String
+  | ABCond !Word8 !String
+  | ACbz !Bool !Bool !Reg !String -- ^ (is64, isNz, rt, sym)
+  | ATbz !Bool !Reg !Word8 !String -- ^ (isNz, rt, bit, sym)
+  | AAdrp !Reg !String
+  | AAddPageOff !Reg !Reg !String
+  | AMov !Bool !Reg !Reg -- ^ (is64, rd, rm); reg 31 = xzr/wzr
+  | AMovSp !Reg !Reg -- ^ (rd, rn) involving SP (encodes as add rd, rn, #0)
+  | AMovImm !Bool !Reg !Int64
+  | AMovZ !Reg !Word16 !Word8 -- ^ (rd, imm16, hw in 0..3)
+  | AMovN !Reg !Word16 !Word8
+  | AMovK !Reg !Word16 !Word8
+  | AAddSubImm !Bool !Bool !Bool !Reg !Reg !Int32 -- ^ (is64, isSub, isS, rd, rn, imm12)
+  | AAddSubReg !Bool !Bool !Bool !Reg !Reg !Reg !Word8 !Word8 -- ^ (is64, isSub, isS, rd, rn, rm, shType, shAmt)
+  | ASubSpReg !Reg -- ^ sub sp, sp, xM
+  | ACmpImm !Bool !Bool !Reg !Int32 -- ^ (is64, isCmn, rn, imm12)
+  | ACmpReg !Bool !Reg !Reg !Word8 !Word8 -- ^ (is64, rn, rm, shType, shAmt)
+  | ALogicReg !Bool !Word8 !Reg !Reg !Reg -- ^ (is64, opc 0=and 1=orr 2=eor, rd, rn, rm)
+  | ALogicImm !Bool !Word8 !Reg !Reg !Word64 -- ^ (is64, opc, rd, rn, mask)
+  | ATstImm !Bool !Reg !Word64 -- ^ (is64, rn, mask)
+  | AShiftImm !Bool !Word8 !Reg !Reg !Word8 -- ^ (is64, kind 0=lsl 1=lsr 2=asr, rd, rn, k)
+  | AShiftReg !Bool !Word8 !Reg !Reg !Reg -- ^ (is64, kind, rd, rn, rm)
+  | ASxt !Word8 !Reg !Reg -- ^ (imms 7=b 15=h 31=w, rd, rn)
+  | AMul !Reg !Reg !Reg
+  | AMsub !Reg !Reg !Reg !Reg
+  | AMulH !Bool !Reg !Reg !Reg -- ^ (isSigned, rd, rn, rm)
+  | ADiv !Bool !Reg !Reg !Reg -- ^ (isSigned, rd, rn, rm)
+  | ACset !Reg !Word8
+  | ACsel !Reg !Reg !Reg !Word8
+  | ALdrImm !Word8 !Reg !Reg !Int32 -- ^ (kind: 0=x, 1=w, 2=sw, 3=b, 4=sb; rt, rn, off)
+  | AStrImm !Word8 !Reg !Reg !Int32 -- ^ (kind: 0=x, 1=w, 3=b; rt, rn, off)
+  | ALdStReg !Bool !Reg !Reg !Reg !Bool -- ^ (isLoad, rt, rn, rm, scaled)
+  | ALdpStp !Bool !Word8 !Reg !Reg !Reg !Int32 -- ^ (isLoad, mode: 0=signed 1=pre 2=post, rt1, rt2, rn, off)
+  | AFmovToD !Reg !Reg -- ^ fmov dD, xN
+  | AFmovFromD !Reg !Reg -- ^ fmov xD, dN
+  | AFpBin !Word8 !Reg !Reg !Reg -- ^ (0=fadd 1=fsub 2=fmul 3=fdiv, dD, dN, dM)
+  | AFsqrt !Reg !Reg
+  | AFcmp !Reg !Reg
+  | ACvtToFp !Bool !Reg !Reg -- ^ (isSigned, dD, xN)
+  | ACvtFromFp !Bool !Reg !Reg -- ^ (isSigned, xD, dN)
+  deriving (Eq, Show)
+
+-- | One typed assembly item emitted by "Keel.AArch64" and consumed directly by "Keel.MachO"
+-- (or rendered to text by 'renderAsmItem' for @keelc asm@ and @-g@ DWARF builds).
+data AsmItem
+  = AInst !AInst
+  | ALabel !String
+  | ALabelComment !String !String
+  | ASec !Sec
+  | AAlign !Int
+  | AQuad !Word64
+  | AQuadComment !Word64 !String
+  | AQuadSym !String !Int64
+  | ALongDiffDiv8 !String !String
+  | AWord32 !Word32
+  | ARaw !String
+  deriving (Eq, Show)
 
 -- | Relocation kinds needed by the Mach-O ARM64 object writer.
 data RelocKind
@@ -753,3 +859,439 @@ encodeLogicalImm sf val0
                   imms = fromIntegral (((negate (2 * e)) .&. 0x3f) .|. (ones - 1)) :: Word32
                in Just (nBit, immr, imms)
             [] -> Nothing
+
+-- Direct typed instruction encoder -------------------------------------------------------------
+
+-- | Encode a typed 'AInst' directly to a 32-bit machine word + optional relocation.
+encodeAInst :: (String -> Maybe Int) -> Int -> AInst -> Either String Encoded
+encodeAInst resolveSym pc inst = case inst of
+  ARet -> plain 0xd65f03c0
+  ABr isLink rn ->
+    plain ((if isLink then 0xd63f0000 else 0xd61f0000) .|. shiftL (fromIntegral rn) 5)
+  AB sym -> encodeBDirect False sym
+  ABl sym -> encodeBDirect True sym
+  ABCond cc sym ->
+    case resolveSym sym of
+      Nothing -> Left ("unresolved local branch target: " ++ sym)
+      Just target ->
+        let disp = (target - pc) `shiftR` 2
+         in if disp < -0x40000 || disp >= 0x40000
+              then Left ("b.cond out of range: " ++ sym)
+              else plain (0x54000000 .|. shiftL (fromIntegral disp .&. 0x7ffff) 5 .|. fromIntegral cc)
+  ACbz sf isNz rt sym ->
+    case resolveSym sym of
+      Nothing -> Left ("unresolved cbz target: " ++ sym)
+      Just target ->
+        let disp = (target - pc) `shiftR` 2
+         in if disp < -0x40000 || disp >= 0x40000
+              then Left ("cbz out of range: " ++ sym)
+              else plain (sfBit sf .|. (if isNz then 0x35000000 else 0x34000000) .|. shiftL (fromIntegral disp .&. 0x7ffff) 5 .|. fromIntegral rt)
+  ATbz isNz rt b sym ->
+    case resolveSym sym of
+      Nothing -> Left ("unresolved tbz target: " ++ sym)
+      Just target ->
+        let disp = (target - pc) `shiftR` 2
+            b5 = fromIntegral ((b `shiftR` 5) .&. 1) :: Word32
+            b40 = fromIntegral (b .&. 0x1f) :: Word32
+         in if disp < -0x2000 || disp >= 0x2000
+              then Left ("tbz out of range: " ++ sym)
+              else plain (shiftL b5 31 .|. (if isNz then 0x37000000 else 0x36000000) .|. shiftL b40 19 .|. shiftL (fromIntegral disp .&. 0x3fff) 5 .|. fromIntegral rt)
+  AAdrp rd sym ->
+    withRel (0x90000000 .|. fromIntegral rd) RelPage21 sym
+  AAddPageOff rd rn sym ->
+    withRel (0x91000000 .|. shiftL (fromIntegral rn) 5 .|. fromIntegral rd) RelPageOff12 sym
+  AMov sf rd rm ->
+    plain (sfBit sf .|. 0x2a0003e0 .|. shiftL (fromIntegral rm) 16 .|. fromIntegral rd)
+  AMovSp rd rn ->
+    plain (0x91000000 .|. shiftL (fromIntegral rn) 5 .|. fromIntegral rd)
+  AMovImm sf rd v ->
+    encodeMovImmDirect sf (fromIntegral rd) v
+  AMovZ rd imm16 hw ->
+    plain (0xd2800000 .|. shiftL (fromIntegral hw) 21 .|. shiftL (fromIntegral imm16) 5 .|. fromIntegral rd)
+  AMovN rd imm16 hw ->
+    plain (0x92800000 .|. shiftL (fromIntegral hw) 21 .|. shiftL (fromIntegral imm16) 5 .|. fromIntegral rd)
+  AMovK rd imm16 hw ->
+    plain (0xf2800000 .|. shiftL (fromIntegral hw) 21 .|. shiftL (fromIntegral imm16) 5 .|. fromIntegral rd)
+  AAddSubImm sf isSub isS rd rn v ->
+    encodeAddSubImmDirect sf isSub isS (fromIntegral rd) (fromIntegral rn) v
+  AAddSubReg sf isSub isS rd rn rm shType shAmt ->
+    plain
+      ( sfBit sf
+          .|. opBit isSub
+          .|. sBit isS
+          .|. 0x0b000000
+          .|. shiftL (fromIntegral shType) 22
+          .|. shiftL (fromIntegral rm) 16
+          .|. shiftL (fromIntegral shAmt) 10
+          .|. shiftL (fromIntegral rn) 5
+          .|. fromIntegral rd
+      )
+  ASubSpReg rm ->
+    plain (0xcb2063ff .|. shiftL (fromIntegral rm) 16)
+  ACmpImm sf isCmn rn v ->
+    encodeAddSubImmDirect sf (not isCmn) True 31 (fromIntegral rn) v
+  ACmpReg sf rn rm shType shAmt ->
+    plain
+      ( sfBit sf
+          .|. 0x6b00001f
+          .|. shiftL (fromIntegral shType) 22
+          .|. shiftL (fromIntegral rm) 16
+          .|. shiftL (fromIntegral shAmt) 10
+          .|. shiftL (fromIntegral rn) 5
+      )
+  ALogicReg sf opc rd rn rm ->
+    plain
+      ( sfBit sf
+          .|. shiftL (fromIntegral opc) 29
+          .|. 0x0a000000
+          .|. shiftL (fromIntegral rm) 16
+          .|. shiftL (fromIntegral rn) 5
+          .|. fromIntegral rd
+      )
+  ALogicImm sf opc rd rn mask ->
+    let w = if sf then mask else mask .&. 0xffffffff
+     in case encodeLogicalImm sf w of
+          Just (nBit, immr, imms) ->
+            plain
+              ( sfBit sf
+                  .|. shiftL (fromIntegral opc) 29
+                  .|. 0x12000000
+                  .|. shiftL nBit 22
+                  .|. shiftL immr 16
+                  .|. shiftL imms 10
+                  .|. shiftL (fromIntegral rn) 5
+                  .|. fromIntegral rd
+              )
+          Nothing -> Left ("logical immediate unencodable: " ++ renderAInst inst)
+  ATstImm sf rn mask ->
+    let w = if sf then mask else mask .&. 0xffffffff
+     in case encodeLogicalImm sf w of
+          Just (nBit, immr, imms) ->
+            plain (sfBit sf .|. 0x7200001f .|. shiftL nBit 22 .|. shiftL immr 16 .|. shiftL imms 10 .|. shiftL (fromIntegral rn) 5)
+          Nothing -> Left ("tst immediate unencodable: " ++ renderAInst inst)
+  AShiftImm sf kind rd rn k ->
+    let w = if sf then 64 else 32 :: Int
+        ki = fromIntegral k :: Int
+        nBit = if sf then 1 else 0 :: Word32
+        (opc, immr, imms) = case kind of
+          0 -> (2 :: Word32, fromIntegral ((w - ki) `mod` w), fromIntegral (w - 1 - ki))
+          1 -> (2, fromIntegral ki, fromIntegral (w - 1))
+          _ -> (0, fromIntegral ki, fromIntegral (w - 1))
+     in plain
+          ( sfBit sf
+              .|. shiftL opc 29
+              .|. 0x13000000
+              .|. shiftL nBit 22
+              .|. shiftL immr 16
+              .|. shiftL imms 10
+              .|. shiftL (fromIntegral rn) 5
+              .|. fromIntegral rd
+          )
+  AShiftReg sf kind rd rn rm ->
+    plain
+      ( sfBit sf
+          .|. 0x1ac02000
+          .|. shiftL (fromIntegral rm) 16
+          .|. shiftL (fromIntegral kind) 10
+          .|. shiftL (fromIntegral rn) 5
+          .|. fromIntegral rd
+      )
+  ASxt imms rd rn ->
+    plain (0x93400000 .|. shiftL (fromIntegral imms) 10 .|. shiftL (fromIntegral rn) 5 .|. fromIntegral rd)
+  AMul rd rn rm ->
+    plain (0x9b007c00 .|. shiftL (fromIntegral rm) 16 .|. shiftL (fromIntegral rn) 5 .|. fromIntegral rd)
+  AMsub rd rn rm ra ->
+    plain (0x9b008000 .|. shiftL (fromIntegral rm) 16 .|. shiftL (fromIntegral ra) 10 .|. shiftL (fromIntegral rn) 5 .|. fromIntegral rd)
+  AMulH sgn rd rn rm ->
+    plain ((if sgn then 0x9b407c00 else 0x9bc07c00) .|. shiftL (fromIntegral rm) 16 .|. shiftL (fromIntegral rn) 5 .|. fromIntegral rd)
+  ADiv sgn rd rn rm ->
+    plain (0x9ac00800 .|. (if sgn then 0x400 else 0) .|. shiftL (fromIntegral rm) 16 .|. shiftL (fromIntegral rn) 5 .|. fromIntegral rd)
+  ACset rd cc ->
+    let cInv = fromIntegral cc `xor` 1 :: Word32
+     in plain (0x9a9f07e0 .|. shiftL cInv 12 .|. fromIntegral rd)
+  ACsel rd rn rm cc ->
+    plain (0x9a800000 .|. shiftL (fromIntegral rm) 16 .|. shiftL (fromIntegral cc) 12 .|. shiftL (fromIntegral rn) 5 .|. fromIntegral rd)
+  ALdrImm kind rt rn off ->
+    let (sz, opc) = case kind of
+          0 -> (3 :: Int, 1 :: Word32)
+          1 -> (2, 1)
+          2 -> (2, 2)
+          3 -> (0, 1)
+          _ -> (0, 2)
+     in encodeMemImmDirect sz opc (fromIntegral rt) (fromIntegral rn) (fromIntegral off)
+  AStrImm kind rt rn off ->
+    let sz = case kind of
+          0 -> 3 :: Int
+          1 -> 2
+          _ -> 0
+     in encodeMemImmDirect sz 0 (fromIntegral rt) (fromIntegral rn) (fromIntegral off)
+  ALdStReg isLoad rt rn rm scaled ->
+    let opc = if isLoad then 1 else 0 :: Word32
+        sFlag = if scaled then 1 else 0 :: Word32
+     in plain (0xf8206800 .|. shiftL opc 22 .|. shiftL (fromIntegral rm) 16 .|. shiftL sFlag 12 .|. shiftL (fromIntegral rn) 5 .|. fromIntegral rt)
+  ALdpStp isLoad mode rt1 rt2 rn off ->
+    let lBit = if isLoad then 0x00400000 else 0 :: Word32
+        mBits = case mode of
+          0 -> 0x01000000 :: Word32
+          1 -> 0x01800000
+          _ -> 0x00800000
+        off64 = fromIntegral off :: Int64
+     in if off64 `mod` 8 /= 0 || off64 `div` 8 < -64 || off64 `div` 8 >= 64
+          then Left ("ldp/stp offset out of range: " ++ renderAInst inst)
+          else
+            let imm7 = fromIntegral (off64 `div` 8) .&. 0x7f :: Word32
+             in plain (0xa8000000 .|. mBits .|. lBit .|. shiftL imm7 15 .|. shiftL (fromIntegral rt2) 10 .|. shiftL (fromIntegral rn) 5 .|. fromIntegral rt1)
+  AFmovToD rd rn ->
+    plain (0x9e670000 .|. shiftL (fromIntegral rn) 5 .|. fromIntegral rd)
+  AFmovFromD rd rn ->
+    plain (0x9e660000 .|. shiftL (fromIntegral rn) 5 .|. fromIntegral rd)
+  AFpBin op rd rn rm ->
+    let base = case op of
+          0 -> 0x1e602800 :: Word32
+          1 -> 0x1e603800
+          2 -> 0x1e600800
+          _ -> 0x1e601800
+     in plain (base .|. shiftL (fromIntegral rm) 16 .|. shiftL (fromIntegral rn) 5 .|. fromIntegral rd)
+  AFsqrt rd rn ->
+    plain (0x1e61c000 .|. shiftL (fromIntegral rn) 5 .|. fromIntegral rd)
+  AFcmp rn rm ->
+    plain (0x1e602000 .|. shiftL (fromIntegral rm) 16 .|. shiftL (fromIntegral rn) 5)
+  ACvtToFp sgn rd rn ->
+    plain (0x80000000 .|. (if sgn then 0x1e620000 else 0x1e630000) .|. shiftL (fromIntegral rn) 5 .|. fromIntegral rd)
+  ACvtFromFp sgn rd rn ->
+    plain (0x80000000 .|. (if sgn then 0x1e780000 else 0x1e790000) .|. shiftL (fromIntegral rn) 5 .|. fromIntegral rd)
+  where
+    encodeBDirect isBl sym =
+      let base = if isBl then 0x94000000 else 0x14000000
+       in case resolveSym sym of
+            Just target ->
+              let disp = (target - pc) `shiftR` 2
+               in if disp < -0x2000000 || disp >= 0x2000000
+                    then Left ("branch26 out of range: " ++ sym)
+                    else plain (base .|. (fromIntegral disp .&. 0x03ffffff))
+            Nothing -> withRel base RelBranch26 sym
+
+    encodeMovImmDirect sf rd v =
+      let w :: Word64
+          w = if sf then fromIntegral v else fromIntegral v .&. 0xffffffff
+          wNot = if sf then complement w else complement w .&. 0xffffffff
+          tryShift sh
+            | (w .&. complement (shiftL 0xffff sh)) == 0 = Just (2 :: Word32, fromIntegral (shiftR w sh) :: Word32, fromIntegral (sh `div` 16) :: Word32)
+            | (wNot .&. complement (shiftL 0xffff sh)) == 0 = Just (0 :: Word32, fromIntegral (shiftR wNot sh) :: Word32, fromIntegral (sh `div` 16) :: Word32)
+            | otherwise = Nothing
+          shifts = if sf then [0, 16, 32, 48] else [0, 16]
+       in case [r | sh <- shifts, Just r <- [tryShift sh]] of
+            (opc, imm16, hw) : _ ->
+              plain (sfBit sf .|. shiftL opc 29 .|. 0x12800000 .|. shiftL hw 21 .|. shiftL imm16 5 .|. rd)
+            [] -> case encodeLogicalImm sf w of
+              Just (nBit, immr, imms) ->
+                plain (sfBit sf .|. 0x320003e0 .|. shiftL nBit 22 .|. shiftL immr 16 .|. shiftL imms 10 .|. rd)
+              Nothing -> Left ("mov immediate cannot be encoded in one instruction: " ++ renderAInst inst)
+
+    encodeAddSubImmDirect :: Bool -> Bool -> Bool -> Word32 -> Word32 -> Int32 -> Either String Encoded
+    encodeAddSubImmDirect sf isSub isS rd rn v
+      | v >= 0 && v < 4096 =
+          plain (sfBit sf .|. opBit isSub .|. sBit isS .|. 0x11000000 .|. shiftL (fromIntegral v) 10 .|. shiftL rn 5 .|. rd)
+      | v < 0 && (-v) < 4096 =
+          plain (sfBit sf .|. opBit (not isSub) .|. sBit isS .|. 0x11000000 .|. shiftL (fromIntegral (-v)) 10 .|. shiftL rn 5 .|. rd)
+      | otherwise = Left ("add/sub immediate out of range: " ++ renderAInst inst)
+
+    encodeMemImmDirect sz opc rt rn off =
+      let scale = shiftL 1 sz :: Int64
+       in if off >= 0 && (off `mod` scale) == 0 && (off `div` scale) < 4096
+            then
+              let imm12 = fromIntegral (off `div` scale) :: Word32
+               in plain (shiftL (fromIntegral sz) 30 .|. 0x39000000 .|. shiftL opc 22 .|. shiftL imm12 10 .|. shiftL rn 5 .|. rt)
+            else
+              if off >= -256 && off < 256
+                then plain (shiftL (fromIntegral sz) 30 .|. 0x38000000 .|. shiftL opc 22 .|. shiftL (fromIntegral off .&. 0x1ff) 12 .|. shiftL rn 5 .|. rt)
+                else Left ("unscaled offset out of range: " ++ renderAInst inst)
+
+-- Rendering and inspection ---------------------------------------------------------------------
+
+-- | Render a typed 'AsmItem' back to canonical ARM64 assembly text (used for @keelc asm@ and
+-- @-g@ DWARF builds).
+renderAsmItem :: AsmItem -> String
+renderAsmItem item = case item of
+  AInst i -> '\t' : renderAInst i
+  ALabel l -> l ++ ":"
+  ALabelComment l c -> l ++ ":\t\t\t// " ++ c
+  ASec SecText -> "\t.section __TEXT,__text,regular,pure_instructions"
+  ASec SecData -> "\t.section __DATA,__data"
+  ASec SecCstring -> "\t.section __TEXT,__cstring,cstring_literals"
+  AAlign n -> "\t.p2align " ++ show n
+  AQuad w -> "\t.quad " ++ show w
+  AQuadComment w c -> "\t.quad " ++ show w ++ "\t\t// " ++ c
+  AQuadSym s 0 -> "\t.quad " ++ s
+  AQuadSym s o -> "\t.quad " ++ s ++ "+" ++ show o
+  ALongDiffDiv8 a b -> "\t.long (" ++ a ++ " - " ++ b ++ ")/8"
+  AWord32 w -> "\t.word " ++ show w
+  ARaw s -> s
+
+renderAInst :: AInst -> String
+renderAInst inst = case inst of
+  ARet -> "ret"
+  ABr isLink rn -> (if isLink then "blr " else "br ") ++ regName True rn
+  AB sym -> "b " ++ sym
+  ABl sym -> "bl " ++ sym
+  ABCond cc sym -> "b." ++ condName cc ++ " " ++ sym
+  ACbz sf isNz rt sym -> (if isNz then "cbnz " else "cbz ") ++ regName sf rt ++ ", " ++ sym
+  ATbz isNz rt b sym -> (if isNz then "tbnz " else "tbz ") ++ regName (b >= 32) rt ++ ", #" ++ show b ++ ", " ++ sym
+  AAdrp rd sym -> "adrp " ++ regName True rd ++ ", " ++ sym ++ "@PAGE"
+  AAddPageOff rd rn sym -> "add " ++ regName True rd ++ ", " ++ regName True rn ++ ", " ++ sym ++ "@PAGEOFF"
+  AMov sf rd rm -> "mov " ++ regName sf rd ++ ", " ++ regName sf rm
+  AMovSp rd rn -> "mov " ++ regSpName True rd ++ ", " ++ regSpName True rn
+  AMovImm sf rd v -> "mov " ++ regName sf rd ++ ", #" ++ show v
+  AMovZ rd imm16 hw -> "movz " ++ regName True rd ++ ", #" ++ show imm16 ++ renderHw hw
+  AMovN rd imm16 hw -> "movn " ++ regName True rd ++ ", #" ++ show imm16 ++ renderHw hw
+  AMovK rd imm16 hw -> "movk " ++ regName True rd ++ ", #" ++ show imm16 ++ renderHw hw
+  AAddSubImm sf isSub isS rd rn v ->
+    let mn = (if isSub then "sub" else "add") ++ (if isS then "s" else "")
+        rdS = if isS then regName sf rd else regSpName sf rd
+     in mn ++ " " ++ rdS ++ ", " ++ regSpName sf rn ++ ", #" ++ show v
+  AAddSubReg sf isSub isS rd rn rm shType shAmt ->
+    let mn = (if isSub then "sub" else "add") ++ (if isS then "s" else "")
+     in mn ++ " " ++ regName sf rd ++ ", " ++ regName sf rn ++ ", " ++ regName sf rm ++ renderShift shType shAmt
+  ASubSpReg rm -> "sub sp, sp, " ++ regName True rm
+  ACmpImm sf isCmn rn v -> (if isCmn then "cmn " else "cmp ") ++ regSpName sf rn ++ ", #" ++ show v
+  ACmpReg sf rn rm shType shAmt -> "cmp " ++ regName sf rn ++ ", " ++ regName sf rm ++ renderShift shType shAmt
+  ALogicReg sf opc rd rn rm ->
+    logicMn opc ++ " " ++ regName sf rd ++ ", " ++ regName sf rn ++ ", " ++ regName sf rm
+  ALogicImm sf opc rd rn mask ->
+    logicMn opc ++ " " ++ regSpName sf rd ++ ", " ++ regName sf rn ++ ", #" ++ show mask
+  ATstImm sf rn mask -> "tst " ++ regName sf rn ++ ", #" ++ show mask
+  AShiftImm sf kind rd rn k ->
+    shiftMn kind ++ " " ++ regName sf rd ++ ", " ++ regName sf rn ++ ", #" ++ show k
+  AShiftReg sf kind rd rn rm ->
+    shiftMn kind ++ " " ++ regName sf rd ++ ", " ++ regName sf rn ++ ", " ++ regName sf rm
+  ASxt imms rd rn ->
+    (case imms of 7 -> "sxtb "; 15 -> "sxth "; _ -> "sxtw ") ++ regName True rd ++ ", " ++ regName False rn
+  AMul rd rn rm -> "mul " ++ regName True rd ++ ", " ++ regName True rn ++ ", " ++ regName True rm
+  AMsub rd rn rm ra -> "msub " ++ regName True rd ++ ", " ++ regName True rn ++ ", " ++ regName True rm ++ ", " ++ regName True ra
+  AMulH sgn rd rn rm -> (if sgn then "smulh " else "umulh ") ++ regName True rd ++ ", " ++ regName True rn ++ ", " ++ regName True rm
+  ADiv sgn rd rn rm -> (if sgn then "sdiv " else "udiv ") ++ regName True rd ++ ", " ++ regName True rn ++ ", " ++ regName True rm
+  ACset rd cc -> "cset " ++ regName True rd ++ ", " ++ condName cc
+  ACsel rd rn rm cc -> "csel " ++ regName True rd ++ ", " ++ regName True rn ++ ", " ++ regName True rm ++ ", " ++ condName cc
+  ALdrImm kind rt rn off ->
+    (case kind of
+      0 -> "ldr " ++ regName True rt
+      1 -> "ldr " ++ regName False rt
+      2 -> "ldrsw " ++ regName True rt
+      3 -> "ldrb " ++ regName False rt
+      _ -> "ldrsb " ++ regName True rt)
+      ++ ", "
+      ++ renderMemImm rn off
+  AStrImm kind rt rn off ->
+    (case kind of
+      0 -> "str " ++ regName True rt
+      1 -> "str " ++ regName False rt
+      _ -> "strb " ++ regName False rt)
+      ++ ", "
+      ++ renderMemImm rn off
+  ALdStReg isLoad rt rn rm scaled ->
+    (if isLoad then "ldr " else "str ")
+      ++ regName True rt
+      ++ ", ["
+      ++ regSpName True rn
+      ++ ", "
+      ++ regName True rm
+      ++ (if scaled then ", lsl #3]" else "]")
+  ALdpStp isLoad mode rt1 rt2 rn off ->
+    let mn = if isLoad then "ldp " else "stp "
+        mem = case mode of
+          0 -> renderMemImm rn off
+          1 -> renderMemImm rn off ++ "!"
+          _ -> "[" ++ regSpName True rn ++ "], #" ++ show off
+     in mn ++ regName True rt1 ++ ", " ++ regName True rt2 ++ ", " ++ mem
+  AFmovToD rd rn -> "fmov d" ++ show rd ++ ", " ++ regName True rn
+  AFmovFromD rd rn -> "fmov " ++ regName True rd ++ ", d" ++ show rn
+  AFpBin op rd rn rm ->
+    (case op of 0 -> "fadd "; 1 -> "fsub "; 2 -> "fmul "; _ -> "fdiv ")
+      ++ "d" ++ show rd ++ ", d" ++ show rn ++ ", d" ++ show rm
+  AFsqrt rd rn -> "fsqrt d" ++ show rd ++ ", d" ++ show rn
+  AFcmp rn rm -> "fcmp d" ++ show rn ++ ", d" ++ show rm
+  ACvtToFp sgn rd rn -> (if sgn then "scvtf d" else "ucvtf d") ++ show rd ++ ", " ++ regName True rn
+  ACvtFromFp sgn rd rn -> (if sgn then "fcvtzs " else "fcvtzu ") ++ regName True rd ++ ", d" ++ show rn
+  where
+    renderHw 0 = ""
+    renderHw hw = ", lsl #" ++ show (16 * fromIntegral hw :: Int)
+    renderShift _ 0 = ""
+    renderShift st amt = ", " ++ shiftMn st ++ " #" ++ show amt
+    logicMn 0 = "and"
+    logicMn 1 = "orr"
+    logicMn _ = "eor"
+    shiftMn 0 = "lsl"
+    shiftMn 1 = "lsr"
+    shiftMn _ = "asr"
+
+regName :: Bool -> Reg -> String
+regName True 31 = "xzr"
+regName False 31 = "wzr"
+regName True r = 'x' : show r
+regName False r = 'w' : show r
+
+regSpName :: Bool -> Reg -> String
+regSpName True 31 = "sp"
+regSpName False 31 = "wsp"
+regSpName sf r = regName sf r
+
+renderMemImm :: Reg -> Int32 -> String
+renderMemImm rn 0 = "[" ++ regSpName True rn ++ "]"
+renderMemImm rn off = "[" ++ regSpName True rn ++ ", #" ++ show off ++ "]"
+
+condName :: Word8 -> String
+condName cc = case cc of
+  0x0 -> "eq"
+  0x1 -> "ne"
+  0x2 -> "hs"
+  0x3 -> "lo"
+  0x4 -> "mi"
+  0x5 -> "pl"
+  0x6 -> "vs"
+  0x7 -> "vc"
+  0x8 -> "hi"
+  0x9 -> "ls"
+  0xa -> "ge"
+  0xb -> "lt"
+  0xc -> "gt"
+  0xd -> "le"
+  _ -> "al"
+
+-- | Extract a @_keel_…@ runtime symbol referenced by a typed 'AsmItem', if any (O(1) without
+-- scanning characters). 'ARaw' items must be scanned separately.
+itemKeelRef :: AsmItem -> Maybe String
+itemKeelRef item = case item of
+  AInst i -> case i of
+    AB s | "_keel_" `isPrefixOf` s -> Just s
+    ABl s | "_keel_" `isPrefixOf` s -> Just s
+    ABCond _ s | "_keel_" `isPrefixOf` s -> Just s
+    ACbz _ _ _ s | "_keel_" `isPrefixOf` s -> Just s
+    ATbz _ _ _ s | "_keel_" `isPrefixOf` s -> Just s
+    AAdrp _ s | "_keel_" `isPrefixOf` s -> Just s
+    AAddPageOff _ _ s | "_keel_" `isPrefixOf` s -> Just s
+    _ -> Nothing
+  AQuadSym s _ | "_keel_" `isPrefixOf` s -> Just s
+  _ -> Nothing
+
+-- | Force an 'AsmItem' (including its symbol strings) for parallel workers.
+forceAsmItem :: AsmItem -> ()
+forceAsmItem item = case item of
+  AInst i -> case i of
+    AB s -> forceS s
+    ABl s -> forceS s
+    ABCond _ s -> forceS s
+    ACbz _ _ _ s -> forceS s
+    ATbz _ _ _ s -> forceS s
+    AAdrp _ s -> forceS s
+    AAddPageOff _ _ s -> forceS s
+    _ -> ()
+  ALabel s -> forceS s
+  ALabelComment l c -> forceS l `seq` forceS c
+  AQuadComment _ c -> forceS c
+  AQuadSym s _ -> forceS s
+  ALongDiffDiv8 a b -> forceS a `seq` forceS b
+  ARaw s -> forceS s
+  _ -> ()
+  where
+    forceS [] = ()
+    forceS (c : cs) = c `seq` forceS cs

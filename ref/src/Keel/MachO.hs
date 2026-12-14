@@ -3,7 +3,7 @@
 --
 -- Eliminates spawning @clang -c@ on hundreds of thousands of lines of text assembly while
 -- letting the system linker (@cc -Wl,-x -Wl,-dead_strip@) perform linking and ad-hoc signing.
-module Keel.MachO (assembleMachO) where
+module Keel.MachO (assembleMachO, assembleMachOItems) where
 
 import Data.Bits (shiftL, (.&.), (.|.))
 import Data.ByteString qualified as B
@@ -15,15 +15,22 @@ import Data.List (isPrefixOf)
 import Data.Map.Strict qualified as M
 import Data.Set qualified as S
 import Data.Word (Word32, Word64, Word8)
-import Keel.AArch64.Encode (Encoded (..), RelocKind (..), encodeInst)
+import Keel.AArch64.Encode (AInst (..), AsmItem (..), Encoded (..), RelocKind (..), encodeAInst, encodeInst)
+import Keel.AArch64.Encode qualified as E
 import Keel.Par (parMapChunks)
 import Numeric (readHex, readOct)
 
 data Sec = SecText | SecData | SecBss
   deriving (Eq, Ord, Show)
 
+data TextItem
+  = TInst !AInst
+  | TRaw !String
+
 data DataItem
   = DBytes !B.ByteString
+  | DWord64 !Word64
+  | DWord32 !Word32
   | DZero !Int
   | DQuadSym !String !Int64
   | DLongDiffDiv8 !String !String
@@ -33,7 +40,7 @@ data ParseSt = ParseSt
   , psTextOff :: !Int
   , psDataOff :: !Int
   , psBssOff :: !Int
-  , psText :: ![(Int, String)] -- reversed
+  , psText :: ![(Int, TextItem)] -- reversed
   , psData :: ![(Int, DataItem)] -- reversed
   , psSyms :: !(M.Map String (Sec, Int))
   , psGlobl :: !(S.Set String)
@@ -41,8 +48,13 @@ data ParseSt = ParseSt
 
 -- | Assemble canonical AArch64 Mach-O assembly lines into a 64-bit ARM64 Mach-O @.o@ file.
 assembleMachO :: [String] -> Either String B.ByteString
-assembleMachO rawLines = do
-  st <- foldM' parseLine initSt rawLines
+assembleMachO = assembleMachOItems . map ARaw
+
+-- | Assemble typed 'AsmItem's directly into a 64-bit ARM64 Mach-O @.o@ file without
+-- formatting or parsing hot instructions and data blocks.
+assembleMachOItems :: [AsmItem] -> Either String B.ByteString
+assembleMachOItems items = do
+  st <- foldM' stepItem initSt items
   let textItems = reverse (psText st)
       dataItems = reverse (psData st)
       syms = psSyms st
@@ -55,9 +67,13 @@ assembleMachO rawLines = do
         _ -> Nothing
 
   -- Pass 2a: encode all __text instructions in parallel.
-  let encOne (pc, txt) = case encodeInst resolveText pc txt of
-        Left e -> Left e
-        Right (Encoded w mRel) -> Right (w, fmap (\(k, s) -> (pc, k, s)) mRel)
+  let encOne (pc, ti) =
+        let res = case ti of
+              TInst i -> encodeAInst resolveText pc i
+              TRaw txt -> encodeInst resolveText pc txt
+         in case res of
+              Left e -> Left e
+              Right (Encoded w mRel) -> Right (w, fmap (\(k, s) -> (pc, k, s)) mRel)
       forceEnc (Left e) = length e `seq` ()
       forceEnc (Right (w, mRel)) = w `seq` case mRel of Nothing -> (); Just (o, _, s) -> o `seq` length s `seq` ()
   encoded <- sequence (parMapChunks forceEnc encOne textItems)
@@ -230,7 +246,49 @@ assembleMachO rawLines = do
 initSt :: ParseSt
 initSt = ParseSt SecText 0 0 0 [] [] M.empty S.empty
 
--- Pass 1: parse lines and compute section offsets ---------------------------------------------
+-- Pass 1: step typed items / parse raw lines and compute section offsets ----------------------
+
+stepItem :: ParseSt -> AsmItem -> Either String ParseSt
+stepItem st item = case item of
+  AInst i ->
+    let off = psTextOff st
+     in Right st {psTextOff = off + 4, psText = (off, TInst i) : psText st}
+  ALabel lbl -> Right (defineLabel st lbl)
+  ALabelComment lbl _ -> Right (defineLabel st lbl)
+  ASec E.SecText -> Right st {psSec = SecText}
+  ASec E.SecData -> Right st {psSec = SecData}
+  ASec E.SecCstring -> Right st {psSec = SecData}
+  AAlign p -> alignSec st p
+  AQuad w -> Right (addData st (DWord64 w) 8)
+  AQuadComment w _ -> Right (addData st (DWord64 w) 8)
+  AQuadSym sym o -> Right (addData st (DQuadSym sym o) 8)
+  ALongDiffDiv8 a b -> Right (addData st (DLongDiffDiv8 a b) 4)
+  AWord32 w -> Right (addData st (DWord32 w) 4)
+  ARaw raw -> parseLine st raw
+
+alignSec :: ParseSt -> Int -> Either String ParseSt
+alignSec st p =
+  let al = shiftL 1 p :: Int
+   in case psSec st of
+        SecText ->
+          let off = psTextOff st
+              pad = (al - (off `mod` al)) `mod` al
+           in if pad == 0
+                then Right st
+                else
+                  if pad `mod` 4 == 0
+                    then
+                      let nops = [(off + 4 * i, TInst (AMov True 31 31)) | i <- [0 .. pad `div` 4 - 1]]
+                       in Right st {psTextOff = off + pad, psText = reverse nops ++ psText st}
+                    else Left ("unaligned text pad: .p2align " ++ show p)
+        SecData ->
+          let off = psDataOff st
+              pad = (al - (off `mod` al)) `mod` al
+           in Right (if pad == 0 then st else st {psDataOff = off + pad, psData = (off, DZero pad) : psData st})
+        SecBss ->
+          let off = psBssOff st
+              pad = (al - (off `mod` al)) `mod` al
+           in Right st {psBssOff = off + pad}
 
 parseLine :: ParseSt -> String -> Either String ParseSt
 parseLine st raw =
@@ -266,27 +324,7 @@ parseDirectiveOrInst st s
        in Right st {psGlobl = S.insert sym (psGlobl st)}
   | ".p2align" `isPrefixOf` s = do
       p <- parseIntSimple (trim (drop 8 s))
-      let al = shiftL 1 (fromIntegral p) :: Int
-      case psSec st of
-        SecText ->
-          let off = psTextOff st
-              pad = (al - (off `mod` al)) `mod` al
-           in if pad == 0
-                then Right st
-                else
-                  if pad `mod` 4 == 0
-                    then
-                      let nops = [(off + 4 * i, "mov xzr, xzr") | i <- [0 .. pad `div` 4 - 1]]
-                       in Right st {psTextOff = off + pad, psText = reverse nops ++ psText st}
-                    else Left ("unaligned text pad: " ++ s)
-        SecData ->
-          let off = psDataOff st
-              pad = (al - (off `mod` al)) `mod` al
-           in Right (if pad == 0 then st else st {psDataOff = off + pad, psData = (off, DZero pad) : psData st})
-        SecBss ->
-          let off = psBssOff st
-              pad = (al - (off `mod` al)) `mod` al
-           in Right st {psBssOff = off + pad}
+      alignSec st (fromIntegral p)
   | ".zerofill" `isPrefixOf` s =
       let args = map trim (splitComma (trim (drop 9 s)))
        in case args of
@@ -329,7 +367,7 @@ parseDirectiveOrInst st s
       case psSec st of
         SecText ->
           let off = psTextOff st
-           in Right st {psTextOff = off + 4, psText = (off, s) : psText st}
+           in Right st {psTextOff = off + 4, psText = (off, TRaw s) : psText st}
         _ -> Left ("instruction outside __text: " ++ s)
 
 parseOneQuad :: ParseSt -> String -> Either String ParseSt
@@ -356,6 +394,8 @@ encodeData syms = go mempty []
     go b rels [] = Right (b, reverse rels)
     go b rels ((off, item) : rest) = case item of
       DBytes bs -> go (b <> BB.byteString bs) rels rest
+      DWord64 w -> go (b <> BB.word64LE w) rels rest
+      DWord32 w -> go (b <> BB.word32LE w) rels rest
       DZero n -> go (b <> zeroBytes n) rels rest
       DQuadSym sym addend -> go (b <> BB.int64LE addend) ((off, sym) : rels) rest
       DLongDiffDiv8 a bSym -> case (M.lookup a syms, M.lookup bSym syms) of

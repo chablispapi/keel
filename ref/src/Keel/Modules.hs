@@ -16,11 +16,14 @@
 module Keel.Modules (loadModules, loadModulesWith, importPath) where
 
 import Control.Monad (foldM, forM, forM_, when)
+import Data.ByteString qualified as B
 import Data.List (intercalate, nub)
 import Data.Map.Strict qualified as M
 import Data.Maybe (listToMaybe)
 import Data.Set qualified as S
-import Keel.Parser (parseModule)
+import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
+import Keel.Parser (parseModule, parseModuleBS)
 import Keel.Prelude (declared, preludeDecls, withPrelude)
 import Keel.Syntax
 import Paths_keel_ref (getDataFileName)
@@ -30,28 +33,42 @@ import System.FilePath (takeBaseName, takeDirectory, (<.>), (</>))
 -- | Load a program from its entry file. Returns the program (with the prelude) and every
 -- source file read, for error messages.
 loadModules :: FilePath -> IO (Either String (Program, M.Map FilePath String))
-loadModules = loadModulesWith $ \path -> do
-  exists <- doesFileExist path
-  if exists then Just <$> readFile path else pure Nothing
+loadModules entry = do
+  r <- visitBS M.empty [] (takeBaseName entry) entry Nothing
+  pure (finalize entry r)
+  where
+    root = takeDirectory entry
+    visitBS loaded stack name path from
+      | name `elem` stack = pure (Left ("import cycle: " ++ intercalate " → " (reverse (name : stack))))
+      | M.member name loaded = pure (Right (loaded, []))
+      | otherwise = do
+          exists <- doesFileExist path
+          if not exists
+            then pure (Left (at from ++ "module " ++ name ++ " not found (looked for " ++ path ++ ")"))
+            else do
+              bs <- B.readFile path
+              case parseModuleBS path bs of
+                Left e -> pure (Left e)
+                Right m -> do
+                  -- Decode lazily so error messages have the source text without decoding on the happy path.
+                  let loaded0 = M.insert name (path, T.unpack (TE.decodeUtf8 bs), m) loaded
+                  foldM
+                    ( \acc (imp, _, pos) -> case acc of
+                        Left e -> pure (Left e)
+                        Right (l, order) -> do
+                          path' <- importPath root imp
+                          r <- visitBS l (name : stack) imp path' (Just pos)
+                          pure (fmap (\(l', o) -> (l', order ++ o)) r)
+                    )
+                    (Right (loaded0, []))
+                    (modImports m)
+                    >>= pure . fmap (\(l, order) -> (l, order ++ [name]))
 
 -- | 'loadModules' with a file reader: the language server reads unsaved editor buffers.
 loadModulesWith :: (FilePath -> IO (Maybe String)) -> FilePath -> IO (Either String (Program, M.Map FilePath String))
 loadModulesWith readSource entry = do
   r <- visit M.empty [] (takeBaseName entry) entry Nothing
-  pure $ do
-    (loaded, order) <- r
-    let mods = [(name, loaded M.! name) | name <- order]
-    forM_ [path | (name, (path, _, m)) <- mods, name /= takeBaseName entry, Just _ <- [modMain m]] $ \path ->
-      Left (path ++ ": only the entry file may define main")
-    lib <- preludeDecls
-    let names private = M.fromList [(name, S.unions [declared d | (p, d) <- modDecls m, p == private]) | (name, (_, _, m)) <- mods]
-        scope = Scope (names False) (names True) (S.unions (map declared lib)) (takeBaseName entry)
-    resolved <- forM mods $ \(name, (path, _, m)) -> resolveModule scope name path m
-    main <- case [m | (name, (_, Just m)) <- zip order resolved, name == takeBaseName entry] of
-      m : _ -> Right m
-      [] -> Left (entry ++ ": no main")
-    let program = withPrelude lib (Program (concatMap fst resolved) main)
-    pure (program, M.fromList [(path, src) | (_, (path, src, _)) <- mods])
+  pure (finalize entry r)
   where
     root = takeDirectory entry
 
@@ -86,6 +103,22 @@ loadModulesWith readSource entry = do
                     (Right (loaded0, []))
                     (modImports m)
                     >>= pure . fmap (\(l, order) -> (l, order ++ [name]))
+
+finalize :: FilePath -> Either String (M.Map String (FilePath, String, Module), [String]) -> Either String (Program, M.Map FilePath String)
+finalize entry r = do
+  (loaded, order) <- r
+  let mods = [(name, loaded M.! name) | name <- order]
+  forM_ [path | (name, (path, _, m)) <- mods, name /= takeBaseName entry, Just _ <- [modMain m]] $ \path ->
+    Left (path ++ ": only the entry file may define main")
+  lib <- preludeDecls
+  let names private = M.fromList [(name, S.unions [declared d | (p, d) <- modDecls m, p == private]) | (name, (_, _, m)) <- mods]
+      scope = Scope (names False) (names True) (S.unions (map declared lib)) (takeBaseName entry)
+  resolved <- forM mods $ \(name, (path, _, m)) -> resolveModule scope name path m
+  main <- case [m | (name, (_, Just m)) <- zip order resolved, name == takeBaseName entry] of
+    m : _ -> Right m
+    [] -> Left (entry ++ ": no main")
+  let program = withPrelude lib (Program (concatMap fst resolved) main)
+  pure (program, M.fromList [(path, src) | (_, (path, src, _)) <- mods])
 
 -- | The file of an import: @drivers.uart@ is @ROOT/drivers/uart.kl@, and @std.map@ is the
 -- standard library's @map.kl@.

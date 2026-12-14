@@ -1,5 +1,10 @@
--- | Parser for Keel surface syntax (@.kl@ files), producing the surface program that
--- "Keel.Infer" completes. Grammar summary (spec/surface.md has the full description):
+{-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE ImportQualifiedPost #-}
+{-# LANGUAGE OverloadedStrings #-}
+
+-- | Fast ByteString lexer and recursive-descent parser for Keel surface syntax (@.kl@ files),
+-- producing the surface program that "Keel.Infer" completes. Grammar summary (spec/surface.md
+-- has the full description):
 --
 -- > [linear] data List a = Nil | Cons(a, Box (List a))
 -- > codata Ord a { lt : a -> a -> Bool }
@@ -8,18 +13,17 @@
 -- > def map : forall a b 'e. (a ->{'e} b) -> List a ->{'e, Diverge} List b =
 -- >   \f xs. case xs of { Nil -> Nil | Cons(x, rest) -> Cons(f x, box (map f (unbox rest))) }
 -- > main = ...
-module Keel.Parser (parseProgram, parseModule, parseLibrary) where
+module Keel.Parser (parseProgram, parseModule, parseModuleBS, parseLibrary) where
 
-import Control.Monad (when)
-import Data.Char (isUpper)
-import Data.Maybe (fromMaybe)
-import Data.Functor (($>))
+import Data.Bits ((.&.))
+import Data.ByteString qualified as B
+import Data.ByteString.Char8 qualified as BC
+import Data.Char (chr)
 import Data.Set qualified as S
+import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
+import Data.Word (Word8)
 import Keel.Syntax
-import Text.Parsec hiding (lower, upper)
-import Text.Parsec.Error (errorMessages, showErrorMessages)
-import Text.Parsec.String (Parser)
-import Text.Parsec.Token qualified as Tok
 
 -- | A single-file program: no imports, a @main@.
 parseProgram :: FilePath -> String -> Either String Program
@@ -32,265 +36,956 @@ parseProgram path src = do
 
 -- | One source file of a multi-file program (see "Keel.Modules").
 parseModule :: FilePath -> String -> Either String Module
-parseModule path src = either (Left . parseError) Right (parse (whiteSpace *> moduleP <* eof) path src)
+parseModule path src = parseModuleBS path (TE.encodeUtf8 (T.pack src))
+
+-- | Parse a UTF-8 'B.ByteString' module directly (used by "Keel.Modules" to avoid String decoding).
+parseModuleBS :: FilePath -> B.ByteString -> Either String Module
+parseModuleBS path bs = runP path (lexBS bs) (moduleP <* expectEof)
 
 -- | Declarations without a @main@ (the prelude).
 parseLibrary :: FilePath -> String -> Either String [Decl]
-parseLibrary path src = either (Left . parseError) Right (parse (whiteSpace *> many (fst <$> decl) <* eof) path src)
-
--- | @file:line:col: parse error@ and parsec's messages, like the loader's other errors.
-parseError :: ParseError -> String
-parseError e =
-  sourceName p ++ ":" ++ show (sourceLine p) ++ ":" ++ show (sourceColumn p) ++ ": parse error"
-    ++ showErrorMessages "or" "unknown parse error" "expecting" "unexpected" "end of input" (errorMessages e)
+parseLibrary path src = runP path (lexBS (TE.encodeUtf8 (T.pack src))) (manyDecls <* expectEof)
   where
-    p = errorPos e
+    manyDecls = do
+      ok <- startsDecl
+      if ok then (:) <$> (fst <$> decl) <*> manyDecls else pure []
 
--- Lexer -------------------------------------------------------------------------------------
+-- Tokens & Lexer ----------------------------------------------------------------------------
 
-lexer :: Tok.TokenParser ()
-lexer =
-  Tok.makeTokenParser
-    Tok.LanguageDef
-      { Tok.commentStart = "{-"
-      , Tok.commentEnd = "-}"
-      , Tok.commentLine = "--"
-      , Tok.nestedComments = True
-      , Tok.identStart = letter <|> char '_'
-      , Tok.identLetter = alphaNum <|> char '_'
-      , Tok.opStart = oneOf "-+*=<&|:;.,\\%?>"
-      , Tok.opLetter = oneOf "-+*=<>&|:%?"
-      , Tok.reservedNames =
-          [ "data", "linear", "codata", "effect", "def", "main", "forall", "let", "in", "var"
-          , "if", "then", "else", "case", "of", "cocase", "handle", "with", "box", "unbox"
-          , "true", "false", "mut", "Box", "Unit", "Bool", "Free", "Lin"
-          , "bitdata", "land", "lor", "lxor", "lsl", "lsr", "as", "import", "private", "cell"
+data Kw
+  = KwData | KwLinear | KwCodata | KwEffect | KwDef | KwMain | KwForall | KwLet | KwIn | KwVar
+  | KwIf | KwThen | KwElse | KwCase | KwOf | KwCocase | KwHandle | KwWith | KwBox | KwUnbox
+  | KwTrue | KwFalse | KwMut | KwTBox | KwUnit | KwBool | KwFree | KwLin
+  | KwBitdata | KwLand | KwLor | KwLxor | KwLsl | KwLsr | KwAs | KwImport | KwPrivate | KwCell
+  deriving (Eq, Show)
+
+data Sym
+  = SParenL | SParenR | SBraceL | SBraceR | SBrackL | SBrackR
+  | SComma | SSemi | SColon | SDot | SDotDot | SBackslash | SBar
+  | SEq | SEqEq | SBangEq | SLt | SLtEq | SGt | SGtEq
+  | SArrow | SFatArrow | SAssign | SAmp | SAmpAmp | SBarBar | SBang | SAt
+  | SPlus | SPlusWrap | SPlusSat | SPlusOpt
+  | SMinus | SMinusWrap | SMinusSat | SMinusOpt
+  | SStar | SStarWrap | SStarSat | SStarOpt
+  | SSlash | SPercent
+  | SOther !String
+  deriving (Eq, Show)
+
+data TokKind
+  = TIdent !String
+  | TUpper !String
+  | TKw !Kw
+  | TEffVar !String
+  | TIntLit !Integer !(Maybe IntTy)
+  | TFloatLit !Integer !Integer
+  | TChar !Word8
+  | TStr ![Word8]
+  | TSym !Sym
+  | TLexErr !String
+  | TEOF
+  deriving (Eq, Show)
+
+data Tok = Tok
+  { tokKind :: !TokKind
+  , tokLine :: !Int
+  , tokCol :: !Int
+  , tokEndCol :: !Int
+  }
+
+isAlphaByte :: Word8 -> Bool
+isAlphaByte w = (w >= 65 && w <= 90) || (w >= 97 && w <= 122)
+
+isDigitByte :: Word8 -> Bool
+isDigitByte w = w >= 48 && w <= 57
+
+isHexByte :: Word8 -> Bool
+isHexByte w = isDigitByte w || (w >= 65 && w <= 70) || (w >= 97 && w <= 102)
+
+isOctByte :: Word8 -> Bool
+isOctByte w = w >= 48 && w <= 55
+
+isIdentStart :: Word8 -> Bool
+isIdentStart w = isAlphaByte w || w == 95 -- '_'
+
+isIdentCont :: Word8 -> Bool
+isIdentCont w = isAlphaByte w || isDigitByte w || w == 95
+
+isOpLetter :: Word8 -> Bool
+isOpLetter w =
+  w == 45 || w == 43 || w == 42 || w == 61 || w == 60 || w == 62
+    || w == 38 || w == 124 || w == 58 || w == 37 || w == 63
+-- "-+*=<>&|:%?"
+
+isSpaceByte :: Word8 -> Bool
+isSpaceByte w = w == 32 || w == 10 || w == 13 || w == 9 || w == 11 || w == 12
+
+hexVal :: Word8 -> Integer
+hexVal w
+  | w >= 97 = fromIntegral (w - 87)
+  | w >= 65 = fromIntegral (w - 55)
+  | otherwise = fromIntegral (w - 48)
+
+{-# INLINE lookupKw #-}
+lookupKw :: B.ByteString -> Maybe Kw
+lookupKw s = case B.length s of
+  2 -> case s of
+    "in" -> Just KwIn
+    "if" -> Just KwIf
+    "of" -> Just KwOf
+    "as" -> Just KwAs
+    _ -> Nothing
+  3 -> case s of
+    "def" -> Just KwDef
+    "let" -> Just KwLet
+    "var" -> Just KwVar
+    "mut" -> Just KwMut
+    "box" -> Just KwBox
+    "Box" -> Just KwTBox
+    "Lin" -> Just KwLin
+    "lor" -> Just KwLor
+    "lsl" -> Just KwLsl
+    "lsr" -> Just KwLsr
+    _ -> Nothing
+  4 -> case s of
+    "data" -> Just KwData
+    "main" -> Just KwMain
+    "then" -> Just KwThen
+    "else" -> Just KwElse
+    "case" -> Just KwCase
+    "with" -> Just KwWith
+    "true" -> Just KwTrue
+    "Unit" -> Just KwUnit
+    "Bool" -> Just KwBool
+    "Free" -> Just KwFree
+    "land" -> Just KwLand
+    "lxor" -> Just KwLxor
+    "cell" -> Just KwCell
+    _ -> Nothing
+  5 -> case s of
+    "unbox" -> Just KwUnbox
+    "false" -> Just KwFalse
+    _ -> Nothing
+  6 -> case s of
+    "linear" -> Just KwLinear
+    "codata" -> Just KwCodata
+    "effect" -> Just KwEffect
+    "forall" -> Just KwForall
+    "cocase" -> Just KwCocase
+    "handle" -> Just KwHandle
+    "import" -> Just KwImport
+    _ -> Nothing
+  7 -> case s of
+    "bitdata" -> Just KwBitdata
+    "private" -> Just KwPrivate
+    _ -> Nothing
+  _ -> Nothing
+
+{-# INLINE lookupIntTyBS #-}
+lookupIntTyBS :: B.ByteString -> Maybe IntTy
+lookupIntTyBS s = case s of
+  "i8" -> Just i8
+  "i16" -> Just i16
+  "i32" -> Just i32
+  "i64" -> Just i64
+  "u8" -> Just u8
+  "u16" -> Just u16
+  "u32" -> Just u32
+  "u64" -> Just u64
+  "usize" -> Just usize
+  _ -> Nothing
+
+{-# INLINE lookupIntTy #-}
+lookupIntTy :: String -> Maybe IntTy
+lookupIntTy s = case s of
+  "i8" -> Just i8
+  "i16" -> Just i16
+  "i32" -> Just i32
+  "i64" -> Just i64
+  "u8" -> Just u8
+  "u16" -> Just u16
+  "u32" -> Just u32
+  "u64" -> Just u64
+  "usize" -> Just usize
+  _ -> Nothing
+
+{-# INLINE classifyOp #-}
+classifyOp :: B.ByteString -> Sym
+classifyOp s = case s of
+  ":" -> SColon
+  "=" -> SEq
+  "|" -> SBar
+  "&" -> SAmp
+  "+" -> SPlus
+  "-" -> SMinus
+  "*" -> SStar
+  "%" -> SPercent
+  "<" -> SLt
+  ">" -> SGt
+  "==" -> SEqEq
+  "<=" -> SLtEq
+  ">=" -> SGtEq
+  "->" -> SArrow
+  "=>" -> SFatArrow
+  ":=" -> SAssign
+  "&&" -> SAmpAmp
+  "||" -> SBarBar
+  "+%" -> SPlusWrap
+  "+|" -> SPlusSat
+  "+?" -> SPlusOpt
+  "-%" -> SMinusWrap
+  "-|" -> SMinusSat
+  "-?" -> SMinusOpt
+  "*%" -> SStarWrap
+  "*|" -> SStarSat
+  "*?" -> SStarOpt
+  _ -> SOther (BC.unpack s)
+
+lexBS :: B.ByteString -> [Tok]
+lexBS bs = go 0 1 1
+  where
+    !len = B.length bs
+    {-# INLINE at #-}
+    at !i = B.index bs i
+
+    go !i !line !col
+      | i >= len = [Tok TEOF line col col]
+      | otherwise =
+          let !c = at i
+           in if isSpaceByte c
+                then skipSpace i line col
+                else if c == 45 && i + 1 < len && at (i + 1) == 45 -- "--"
+                  then skipLineComment (i + 2) line (col + 2)
+                else if c == 123 && i + 1 < len && at (i + 1) == 45 -- "{-"
+                  then skipBlockComment 1 (i + 2) line (col + 2)
+                else lexTok i line col c
+
+    skipSpace !i !line !col
+      | i >= len = [Tok TEOF line col col]
+      | otherwise =
+          let !c = at i
+           in if c == 10
+                then skipSpace (i + 1) (line + 1) 1
+                else if c == 9
+                  then skipSpace (i + 1) line (col + 8 - ((col - 1) `mod` 8))
+                else if isSpaceByte c
+                  then skipSpace (i + 1) line (col + 1)
+                else go i line col
+
+    skipLineComment !i !line !col
+      | i >= len = [Tok TEOF line col col]
+      | at i == 10 = go (i + 1) (line + 1) 1
+      | otherwise =
+          let !c = at i
+              !col' = if (c .&. 0xc0) /= 0x80 then col + 1 else col
+           in skipLineComment (i + 1) line col'
+
+    skipBlockComment :: Int -> Int -> Int -> Int -> [Tok]
+    skipBlockComment !depth !i !line !col
+      | i >= len = [Tok (TLexErr "unterminated block comment") line col col]
+      | at i == 10 = skipBlockComment depth (i + 1) (line + 1) 1
+      | at i == 123 && i + 1 < len && at (i + 1) == 45 =
+          skipBlockComment (depth + 1) (i + 2) line (col + 2)
+      | at i == 45 && i + 1 < len && at (i + 1) == 125 =
+          if depth == 1
+            then go (i + 2) line (col + 2)
+            else skipBlockComment (depth - 1) (i + 2) line (col + 2)
+      | otherwise =
+          let !c = at i
+              !col' = if (c .&. 0xc0) /= 0x80 then col + 1 else col
+           in skipBlockComment depth (i + 1) line col'
+
+    lexTok !i !line !col !c
+      -- Delimiters (single char, never combined with opLetter)
+      | c == 40 = Tok (TSym SParenL) line col (col + 1) : go (i + 1) line (col + 1)
+      | c == 41 = Tok (TSym SParenR) line col (col + 1) : go (i + 1) line (col + 1)
+      | c == 123 = Tok (TSym SBraceL) line col (col + 1) : go (i + 1) line (col + 1)
+      | c == 125 = Tok (TSym SBraceR) line col (col + 1) : go (i + 1) line (col + 1)
+      | c == 91 = Tok (TSym SBrackL) line col (col + 1) : go (i + 1) line (col + 1)
+      | c == 93 = Tok (TSym SBrackR) line col (col + 1) : go (i + 1) line (col + 1)
+      | c == 44 = Tok (TSym SComma) line col (col + 1) : go (i + 1) line (col + 1)
+      | c == 59 = Tok (TSym SSemi) line col (col + 1) : go (i + 1) line (col + 1)
+      | c == 92 = Tok (TSym SBackslash) line col (col + 1) : go (i + 1) line (col + 1)
+      | c == 64 = Tok (TSym SAt) line col (col + 1) : go (i + 1) line (col + 1)
+      | c == 47 = -- '/'
+          if i + 1 < len && isOpLetter (at (i + 1))
+            then lexOp i line col
+            else Tok (TSym SSlash) line col (col + 1) : go (i + 1) line (col + 1)
+      | c == 46 = -- '.' or '..'
+          if i + 1 < len && at (i + 1) == 46
+            then
+              if i + 2 < len && isOpLetter (at (i + 2))
+                then lexOp i line col
+                else Tok (TSym SDotDot) line col (col + 2) : go (i + 2) line (col + 2)
+            else
+              if i + 1 < len && isOpLetter (at (i + 1))
+                then lexOp i line col
+                else Tok (TSym SDot) line col (col + 1) : go (i + 1) line (col + 1)
+      | c == 33 = -- '!' or '!='
+          if i + 1 < len && at (i + 1) == 61 && not (i + 2 < len && isOpLetter (at (i + 2)))
+            then Tok (TSym SBangEq) line col (col + 2) : go (i + 2) line (col + 2)
+            else
+              if i + 1 < len && isOpLetter (at (i + 1))
+                then lexOp i line col
+                else Tok (TSym SBang) line col (col + 1) : go (i + 1) line (col + 1)
+      | isIdentStart c = lexIdent i line col
+      | isDigitByte c = lexNumber i line col
+      | c == 34 = lexString (i + 1) line col (col + 1) [] -- '"'
+      | c == 39 = lexQuote i line col -- '\''
+      | isOpLetter c = lexOp i line col
+      | otherwise = [Tok (TLexErr ("unexpected character " ++ show (chr (fromIntegral c)))) line col (col + 1)]
+
+    lexIdent !i0 !line !col =
+      let !i1 = scanIdent (i0 + 1)
+          !seg = B.take (i1 - i0) (B.drop i0 bs)
+          !ec = col + (i1 - i0)
+          !kind = case lookupKw seg of
+            Just kw -> TKw kw
+            Nothing ->
+              let !s = BC.unpack seg
+               in if at i0 >= 65 && at i0 <= 90 then TUpper s else TIdent s
+       in Tok kind line col ec : go i1 line ec
+
+    scanIdent !i
+      | i < len && isIdentCont (at i) = scanIdent (i + 1)
+      | otherwise = i
+
+    lexOp !i0 !line !col =
+      let !i1 = scanOp (i0 + 1)
+          !seg = B.take (i1 - i0) (B.drop i0 bs)
+          !ec = col + (i1 - i0)
+       in Tok (TSym (classifyOp seg)) line col ec : go i1 line ec
+
+    scanOp !i
+      | i < len && isOpLetter (at i) = scanOp (i + 1)
+      | otherwise = i
+
+    -- Either a character literal 'a' / '\n' or an effect variable 'e.
+    lexQuote !i0 !line !col
+      | i0 + 1 >= len = [Tok (TLexErr "unterminated character literal") line col (col + 1)]
+      | at (i0 + 1) == 92 = lexCharLit (i0 + 1) line col -- '\...'
+      | i0 + 2 < len && at (i0 + 2) == 39 && at (i0 + 1) /= 39 && at (i0 + 1) /= 10 =
+          let !ch = at (i0 + 1)
+           in if ch < 128
+                then Tok (TChar ch) line col (col + 3) : go (i0 + 3) line (col + 3)
+                else [Tok (TLexErr "a character literal must be ASCII; use a string") line col (col + 3)]
+      | isIdentCont (at (i0 + 1)) =
+          let !i1 = scanIdent (i0 + 1)
+              !s = BC.unpack (B.take (i1 - i0) (B.drop i0 bs))
+              !ec = col + (i1 - i0)
+           in Tok (TEffVar s) line col ec : go i1 line ec
+      | otherwise = [Tok (TLexErr "bad character or effect variable") line col (col + 1)]
+
+    lexCharLit !i !line !col0 =
+      case parseEscape i of
+        Left msg -> [Tok (TLexErr msg) line col0 (col0 + 1)]
+        Right (cp, i1)
+          | i1 < len && at i1 == 39 ->
+              if cp < 128
+                then
+                  let !ec = col0 + (i1 - i) + 2
+                   in Tok (TChar (fromIntegral cp)) line col0 ec : go (i1 + 1) line ec
+                else [Tok (TLexErr "a character literal must be ASCII; use a string") line col0 (col0 + 1)]
+          | otherwise -> [Tok (TLexErr "unterminated character literal") line col0 (col0 + 1)]
+
+    lexString !i !line !col0 !col !acc
+      | i >= len = [Tok (TLexErr "unterminated string literal") line col0 col]
+      | otherwise =
+          let !c = at i
+           in if c == 34 -- '"'
+                then Tok (TStr (reverse acc)) line col0 (col + 1) : go (i + 1) line (col + 1)
+                else if c == 10
+                  then [Tok (TLexErr "newline in string literal") line col (col + 1)]
+                else if c == 92 -- '\\'
+                  then
+                    if i + 1 < len && at (i + 1) == 38 -- '\&' empty escape
+                      then lexString (i + 2) line col0 (col + 2) acc
+                    else if i + 1 < len && isSpaceByte (at (i + 1)) -- string gap \ ... \
+                      then skipStrGap (i + 1) line col0 (col + 1) acc
+                    else case parseEscape i of
+                      Left msg -> [Tok (TLexErr msg) line col (col + 1)]
+                      Right (cp, i1) ->
+                        let !bsUtf8 = utf8Bytes cp
+                         in lexString i1 line col0 (col + (i1 - i)) (reverse bsUtf8 ++ acc)
+                else
+                  let !col' = if (c .&. 0xc0) /= 0x80 then col + 1 else col
+                   in lexString (i + 1) line col0 col' (c : acc)
+
+    skipStrGap !i !line !col0 !col !acc
+      | i >= len = [Tok (TLexErr "unterminated string gap") line col0 col]
+      | at i == 92 = lexString (i + 1) line col0 (col + 1) acc
+      | at i == 10 = skipStrGap (i + 1) (line + 1) col0 1 acc
+      | isSpaceByte (at i) = skipStrGap (i + 1) line col0 (col + 1) acc
+      | otherwise = [Tok (TLexErr "bad character in string gap") line col (col + 1)]
+
+    -- Parse a Haskell escape sequence starting at '\\' (index i). Returns (codepoint, nextIndex).
+    parseEscape !i
+      | i + 1 >= len = Left "unterminated escape"
+      | otherwise = case at (i + 1) of
+          110 -> Right (10, i + 2) -- \n
+          114 -> Right (13, i + 2) -- \r
+          116 -> Right (9, i + 2) -- \t
+          92 -> Right (92, i + 2) -- \\
+          34 -> Right (34, i + 2) -- \"
+          39 -> Right (39, i + 2) -- \'
+          97 -> Right (7, i + 2) -- \a
+          98 -> Right (8, i + 2) -- \b
+          102 -> Right (12, i + 2) -- \f
+          118 -> Right (11, i + 2) -- \v
+          120 -> scanEscNum 16 isHexByte (i + 2) -- \x...
+          111 -> scanEscNum 8 isOctByte (i + 2) -- \o...
+          c | isDigitByte c -> scanEscNum 10 isDigitByte (i + 1) -- \123
+          _ -> Left "unknown escape sequence"
+
+    scanEscNum :: Int -> (Word8 -> Bool) -> Int -> Either String (Int, Int)
+    scanEscNum !base !predB !i0 = goN i0 0 (0 :: Int)
+      where
+        goN !i !acc !cnt
+          | i < len && predB (at i) = goN (i + 1) (acc * base + fromIntegral (hexVal (at i))) (cnt + 1)
+          | cnt > 0 = Right (acc, i)
+          | otherwise = Left "empty numeric escape"
+
+    utf8Bytes :: Int -> [Word8]
+    utf8Bytes n
+      | n < 0x80 = [fromIntegral n]
+      | n < 0x800 = [fromIntegral (0xC0 + n `div` 64), fromIntegral (0x80 + n `mod` 64)]
+      | n < 0x10000 =
+          [ fromIntegral (0xE0 + n `div` 4096)
+          , fromIntegral (0x80 + (n `div` 64) `mod` 64)
+          , fromIntegral (0x80 + n `mod` 64)
           ]
-      , Tok.reservedOpNames = []
-      , Tok.caseSensitive = True
-      }
+      | otherwise =
+          [ fromIntegral (0xF0 + n `div` 262144)
+          , fromIntegral (0x80 + (n `div` 4096) `mod` 64)
+          , fromIntegral (0x80 + (n `div` 64) `mod` 64)
+          , fromIntegral (0x80 + n `mod` 64)
+          ]
 
-whiteSpace :: Parser ()
-whiteSpace = Tok.whiteSpace lexer
+    lexNumber !i0 !line !col =
+      if at i0 == 48 && i0 + 1 < len && at (i0 + 1) == 120 && i0 + 2 < len && isHexByte (at (i0 + 2))
+        then
+          let !(val, _, i1) = scanDigits 16 isHexByte (i0 + 2) 0 0
+           in finishInt i0 i1 val line col
+        else
+          let !(val, _, i1) = scanDigits 10 isDigitByte i0 0 0
+              !hasFrac = i1 + 1 < len && at i1 == 46 && isDigitByte (at (i1 + 1))
+              !(fracVal, fracDigits, i2) =
+                if hasFrac
+                  then scanDigits 10 isDigitByte (i1 + 1) 0 0
+                  else (0, 0, i1)
+              !(hasExp, expVal, i3) = scanExp i2
+           in if hasFrac || hasExp
+                then
+                  if i3 < len && isAlphaNumByte (at i3)
+                    then [Tok (TLexErr "unexpected character after float literal") line (col + (i3 - i0)) (col + (i3 - i0) + 1)]
+                    else
+                      let !m = val * (10 ^ fracDigits) + fracVal
+                          !e = expVal - fromIntegral fracDigits
+                          !ec = col + (i3 - i0)
+                       in Tok (TFloatLit m e) line col ec : go i3 line ec
+                else finishInt i0 i1 val line col
 
-reserved, op :: String -> Parser ()
-reserved = Tok.reserved lexer
-op name = Tok.lexeme lexer (try (string name >> notFollowedBy (oneOf "-+*=<>&|:%?")))
+    scanExp !i
+      | i < len && (at i == 101 || at i == 69) =
+          let !(neg, j) =
+                if i + 1 < len && at (i + 1) == 45
+                  then (True, i + 2)
+                  else if i + 1 < len && at (i + 1) == 43
+                    then (False, i + 2)
+                    else (False, i + 1)
+           in if j < len && isDigitByte (at j)
+                then
+                  let !(ev, _, k) = scanDigits 10 isDigitByte j 0 0
+                   in (True, if neg then negate ev else ev, k)
+                else (False, 0, i)
+      | otherwise = (False, 0, i)
 
-ident :: Parser String
-ident = Tok.identifier lexer
+    finishInt !i0 !i1 !val !line !col =
+      if i1 < len && isAlphaByte (at i1)
+        then
+          let !i2 = scanAlphaNum i1
+              !suf = B.take (i2 - i1) (B.drop i1 bs)
+              !ec = col + (i2 - i0)
+           in case lookupIntTyBS suf of
+                Just it -> Tok (TIntLit val (Just it)) line col ec : go i2 line ec
+                Nothing -> [Tok (TLexErr ("unexpected suffix " ++ BC.unpack suf)) line (col + (i1 - i0)) ec]
+        else
+          let !ec = col + (i1 - i0)
+           in Tok (TIntLit val Nothing) line col ec : go i1 line ec
 
--- | Names starting with a capital: types, constructors, effect labels.
-upper :: Parser String
-upper = try (do n <- ident; if capitalized n then pure n else unexpected ("lowercase name " ++ n))
+    isAlphaNumByte !w = isAlphaByte w || isDigitByte w
 
-lower :: Parser String
-lower = try (do n <- ident; if capitalized n then unexpected ("capitalized name " ++ n) else pure n)
+    scanAlphaNum !i
+      | i < len && isAlphaNumByte (at i) = scanAlphaNum (i + 1)
+      | otherwise = i
 
-capitalized :: String -> Bool
-capitalized (c : _) = isUpper c
-capitalized [] = False
+    scanDigits :: Integer -> (Word8 -> Bool) -> Int -> Integer -> Int -> (Integer, Int, Int)
+    scanDigits !base !predB !i !acc !cnt
+      | i < len && predB (at i) = scanDigits base predB (i + 1) (acc * base + hexVal (at i)) (cnt + 1)
+      | i + 1 < len && at i == 95 && predB (at (i + 1)) = scanDigits base predB (i + 1) acc cnt
+      | otherwise = (acc, cnt, i)
 
-effVar :: Parser String
-effVar = Tok.lexeme lexer (try (char '\'' >> ('\'' :) <$> many1 (alphaNum <|> char '_')))
+-- Parser Monad ------------------------------------------------------------------------------
 
-parens, braces, brackets :: Parser a -> Parser a
-parens = Tok.parens lexer
-braces = Tok.braces lexer
-brackets = Tok.brackets lexer
+newtype P a = P {unP :: FilePath -> [Tok] -> Either String (a, [Tok])}
 
-comma, semi :: Parser ()
-comma = () <$ Tok.comma lexer
-semi = () <$ Tok.semi lexer
+instance Functor P where
+  {-# INLINE fmap #-}
+  fmap f (P p) = P $ \fp ts -> case p fp ts of
+    Left e -> Left e
+    Right (a, ts') -> Right (f a, ts')
+
+instance Applicative P where
+  {-# INLINE pure #-}
+  pure a = P $ \_ ts -> Right (a, ts)
+  {-# INLINE (<*>) #-}
+  P pf <*> P pa = P $ \fp ts -> case pf fp ts of
+    Left e -> Left e
+    Right (f, ts1) -> case pa fp ts1 of
+      Left e -> Left e
+      Right (a, ts2) -> Right (f a, ts2)
+
+instance Monad P where
+  {-# INLINE (>>=) #-}
+  P pa >>= f = P $ \fp ts -> case pa fp ts of
+    Left e -> Left e
+    Right (a, ts1) -> unP (f a) fp ts1
+
+runP :: FilePath -> [Tok] -> P a -> Either String a
+runP fp ts (P p) = fst <$> p fp ts
+
+{-# INLINE failAt #-}
+failAt :: String -> P a
+failAt msg = P $ \fp ts -> case ts of
+  Tok (TLexErr lm) l c _ : _ -> Left (fp ++ ":" ++ show l ++ ":" ++ show c ++ ": parse error: " ++ lm)
+  Tok _ l c _ : _ -> Left (fp ++ ":" ++ show l ++ ":" ++ show c ++ ": parse error: " ++ msg)
+  [] -> Left (fp ++ ":1:1: parse error: " ++ msg)
+
+{-# INLINE peek #-}
+peek :: P Tok
+peek = P $ \_ ts -> case ts of
+  t : _ -> Right (t, ts)
+  [] -> Right (Tok TEOF 1 1 1, [])
+
+{-# INLINE peek2 #-}
+peek2 :: P (Tok, Tok)
+peek2 = P $ \_ ts -> case ts of
+  t1 : t2 : _ -> Right ((t1, t2), ts)
+  [t1] -> Right ((t1, Tok TEOF (tokLine t1) (tokEndCol t1) (tokEndCol t1)), ts)
+  [] -> Right ((Tok TEOF 1 1 1, Tok TEOF 1 1 1), [])
+
+{-# INLINE peek3 #-}
+peek3 :: P (Tok, Tok, Tok)
+peek3 = P $ \_ ts -> case ts of
+  t1 : t2 : t3 : _ -> Right ((t1, t2, t3), ts)
+  [t1, t2] -> Right ((t1, t2, Tok TEOF (tokLine t2) (tokEndCol t2) (tokEndCol t2)), ts)
+  [t1] -> let e = Tok TEOF (tokLine t1) (tokEndCol t1) (tokEndCol t1) in Right ((t1, e, e), ts)
+  [] -> let e = Tok TEOF 1 1 1 in Right ((e, e, e), [])
+
+{-# INLINE advance #-}
+advance :: P Tok
+advance = P $ \fp ts -> case ts of
+  Tok (TLexErr lm) l c _ : _ -> Left (fp ++ ":" ++ show l ++ ":" ++ show c ++ ": parse error: " ++ lm)
+  t : rest -> Right (t, rest)
+  [] -> Left (fp ++ ":1:1: parse error: unexpected end of input")
+
+{-# INLINE getPos #-}
+getPos :: P Pos
+getPos = P $ \fp ts -> case ts of
+  Tok _ l c _ : _ -> Right ((fp, l, c), ts)
+  [] -> Right ((fp, 1, 1), [])
+
+{-# INLINE expectEof #-}
+expectEof :: P ()
+expectEof = do
+  t <- peek
+  case tokKind t of
+    TEOF -> pure ()
+    TLexErr lm -> failAt lm
+    _ -> failAt ("unexpected " ++ showTok (tokKind t))
+
+{-# INLINE expectKw #-}
+expectKw :: Kw -> P ()
+expectKw kw = do
+  t <- peek
+  case tokKind t of
+    TKw k | k == kw -> () <$ advance
+    _ -> failAt ("expecting keyword " ++ show kw)
+
+{-# INLINE expectSym #-}
+expectSym :: Sym -> P ()
+expectSym sym = do
+  t <- peek
+  case tokKind t of
+    TSym s | s == sym -> () <$ advance
+    _ -> failAt ("expecting " ++ showSym sym)
+
+{-# INLINE optSym #-}
+optSym :: Sym -> P Bool
+optSym sym = do
+  t <- peek
+  case tokKind t of
+    TSym s | s == sym -> True <$ advance
+    _ -> pure False
+
+{-# INLINE optKw #-}
+optKw :: Kw -> P Bool
+optKw kw = do
+  t <- peek
+  case tokKind t of
+    TKw k | k == kw -> True <$ advance
+    _ -> pure False
+
+{-# INLINE lower #-}
+lower :: P String
+lower = do
+  t <- peek
+  case tokKind t of
+    TIdent s -> s <$ advance
+    _ -> failAt "expecting lowercase identifier"
+
+{-# INLINE upper #-}
+upper :: P String
+upper = do
+  t <- peek
+  case tokKind t of
+    TUpper s -> s <$ advance
+    _ -> failAt "expecting uppercase identifier"
+
+parens, braces, brackets :: P a -> P a
+parens p = expectSym SParenL *> p <* expectSym SParenR
+braces p = expectSym SBraceL *> p <* expectSym SBraceR
+brackets p = expectSym SBrackL *> p <* expectSym SBrackR
+
+sepBy1 :: P a -> Sym -> P [a]
+sepBy1 p sep = do
+  x <- p
+  xs <- go
+  pure (x : xs)
+  where
+    go = do
+      ok <- optSym sep
+      if ok then (:) <$> p <*> go else pure []
+
+sepBy :: P a -> Sym -> Sym -> P [a]
+sepBy p sep close = do
+  t <- peek
+  if tokKind t == TSym close
+    then pure []
+    else sepBy1 p sep
+
+sepEndBy :: P a -> Sym -> Sym -> P [a]
+sepEndBy p sep close = go
+  where
+    go = do
+      t <- peek
+      if tokKind t == TSym close
+        then pure []
+        else do
+          x <- p
+          ok <- optSym sep
+          if ok then (x :) <$> go else pure [x]
+
+showTok :: TokKind -> String
+showTok (TIdent s) = show s
+showTok (TUpper s) = show s
+showTok (TKw k) = show k
+showTok (TEffVar s) = s
+showTok (TIntLit n _) = show n
+showTok (TFloatLit _ _) = "float"
+showTok (TChar c) = show (chr (fromIntegral c))
+showTok (TStr _) = "string"
+showTok (TSym s) = showSym s
+showTok (TLexErr s) = s
+showTok TEOF = "end of input"
+
+showSym :: Sym -> String
+showSym SParenL = "("
+showSym SParenR = ")"
+showSym SBraceL = "{"
+showSym SBraceR = "}"
+showSym SBrackL = "["
+showSym SBrackR = "]"
+showSym SComma = ","
+showSym SSemi = ";"
+showSym SColon = ":"
+showSym SDot = "."
+showSym SDotDot = ".."
+showSym SBackslash = "\\"
+showSym SBar = "|"
+showSym SEq = "="
+showSym SEqEq = "=="
+showSym SBangEq = "!="
+showSym SLt = "<"
+showSym SLtEq = "<="
+showSym SGt = ">"
+showSym SGtEq = ">="
+showSym SArrow = "->"
+showSym SFatArrow = "=>"
+showSym SAssign = ":="
+showSym SAmp = "&"
+showSym SAmpAmp = "&&"
+showSym SBarBar = "||"
+showSym SBang = "!"
+showSym SAt = "@"
+showSym SPlus = "+"
+showSym SPlusWrap = "+%"
+showSym SPlusSat = "+|"
+showSym SPlusOpt = "+?"
+showSym SMinus = "-"
+showSym SMinusWrap = "-%"
+showSym SMinusSat = "-|"
+showSym SMinusOpt = "-?"
+showSym SStar = "*"
+showSym SStarWrap = "*%"
+showSym SStarSat = "*|"
+showSym SStarOpt = "*?"
+showSym SSlash = "/"
+showSym SPercent = "%"
+showSym (SOther s) = s
 
 -- | A hole for inference.
 hole :: Ty
 hole = TMeta (-1)
 
-intTypes :: [(String, IntTy)]
-intTypes = [("i8", i8), ("i16", i16), ("i32", i32), ("i64", i64), ("u8", u8), ("u16", u16), ("u32", u32), ("u64", u64), ("usize", usize)]
+isTight :: Tok -> Tok -> Bool
+isTight t1 t2 = tokLine t1 == tokLine t2 && tokEndCol t1 == tokCol t2
 
--- | @42@ (width inferred), @250u8@, @0x1000_0000@. Underscores separate digits. A negative
--- literal is @-@ before a number at the start of an operand (see 'appE'), so @n -1@ still
--- means @n - 1@.
-number :: Parser Term
-number = Tok.lexeme lexer $ try (floating <|> integer)
-  where
-    hex = try (string "0x") >> digitsIn 16 hexDigit
-    decimal = digitsIn 10 digit
-    digitsIn base d = fst <$> digitsCount base d
-    -- The value and how many digits.
-    digitsCount base d = do
-      ds <- (:) <$> d <*> many (d <|> (char '_' >> d))
-      pure (foldl (\acc c -> acc * base + toInteger (digitValue c)) 0 ds, toInteger (length ds))
-    digitValue c
-      | c >= 'a' = fromEnum c - fromEnum 'a' + 10
-      | c >= 'A' = fromEnum c - fromEnum 'A' + 10
-      | otherwise = fromEnum c - fromEnum '0'
-    -- @1.5@, @2.0@, @1e-30@: a fraction, an exponent or both; f64.
-    floating = try $ do
-      (n, _) <- digitsCount 10 digit
-      frac <- optionMaybe (try (char '.' >> digitsCount 10 digit))
-      ex <- optionMaybe (try (oneOf "eE" >> (option id (char '-' $> negate <|> char '+' $> id) <*> decimal)))
-      when (frac == Nothing && ex == Nothing) (fail "not a float")
-      notFollowedBy alphaNum
-      let (f, k) = fromMaybe (0, 0) frac
-      pure (FloatLit (n * 10 ^ k + f) (fromMaybe 0 ex - k))
-    integer = do
-      n <- hex <|> decimal
-      suffix <- optionMaybe (choice [try (string s <* notFollowedBy alphaNum) $> t | (s, t) <- intTypes])
-      notFollowedBy alphaNum
-      pure (maybe (NumLit Nothing n) (`IntLit` n) suffix)
+-- | Does the current token stream begin with a qualified or unqualified Upper name?
+startsQualUpper :: P Bool
+startsQualUpper = do
+  (t1, t2, t3) <- peek3
+  pure $ case (tokKind t1, tokKind t2, tokKind t3) of
+    (TUpper _, _, _) -> True
+    (TIdent _, TSym SDot, TUpper _) -> True
+    _ -> False
 
-negative :: Term -> Term
-negative (NumLit t n) = NumLit t (negate n)
-negative (IntLit t n) = IntLit t (negate n)
-negative (FloatLit m e) = FloatLit (negate m) e
-negative e = e
+qualUpper :: P String
+qualUpper = fst <$> conName
+
+-- | A constructor/type/effect name (maybe qualified: @uart.Status@), and whether the next token
+-- follows with no space.
+conName :: P (String, Bool)
+conName = do
+  (t1, t2, t3) <- peek3
+  case (tokKind t1, tokKind t2, tokKind t3) of
+    (TUpper n, _, _) -> do
+      t <- advance
+      nxt <- peek
+      pure (n, isTight t nxt)
+    (TIdent q, TSym SDot, TUpper n) -> do
+      _ <- advance
+      _ <- advance
+      t <- advance
+      nxt <- peek
+      pure (q ++ "." ++ n, isTight t nxt)
+    _ -> failAt "expecting uppercase name"
 
 -- Declarations ------------------------------------------------------------------------------
 
--- | @import a.b [as q]@ lines, then declarations (optionally @private@), then an optional
--- @main@. Without @as@, the module is known by its last segment (@b@).
-moduleP :: Parser Module
-moduleP = do
-  imports <- many $ do
-    pos <- getPosition
-    reserved "import"
-    name <- sepBy1 lower (op ".")
-    q <- option (last name) (reserved "as" >> lower)
-    pure (foldr1 (\a b -> a ++ "." ++ b) name, q, (sourceName pos, sourceLine pos, sourceColumn pos))
-  decls <- many ((,) <$> option False (reserved "private" $> True) <*> decl)
-  main <- optionMaybe (reserved "main" >> op "=" >> expr)
-  pure (Module imports [(p, d) | (p, (d, _)) <- decls] main (concat [ss | (_, (_, ss)) <- decls]))
+startsDecl :: P Bool
+startsDecl = do
+  t <- peek
+  pure $ case tokKind t of
+    TKw KwPrivate -> True
+    TKw KwData -> True
+    TKw KwLinear -> True
+    TKw KwCodata -> True
+    TKw KwEffect -> True
+    TKw KwBitdata -> True
+    TKw KwCell -> True
+    TKw KwDef -> True
+    TIdent "queue" -> True
+    TIdent "type" -> True
+    _ -> False
 
--- | A declaration, and where each name it declares is written.
-decl :: Parser (Decl, [(String, Pos)])
-decl = dataDecl <|> codataDecl <|> effectDecl <|> bitdataDecl <|> cellDecl <|> queueDecl <|> rangeDecl <|> defDecl
+moduleP :: P Module
+moduleP = do
+  imports <- manyImports
+  decls <- manyModDecls
+  hasMain <- optKw KwMain
+  main <- if hasMain then expectSym SEq >> Just <$> expr else pure Nothing
+  pure (Module imports [(p, d) | (p, (d, _)) <- decls] main (concat [ss | (_, (_, ss)) <- decls]))
   where
-    -- A declared name and its position.
+    manyImports = do
+      t <- peek
+      case tokKind t of
+        TKw KwImport -> do
+          pos <- getPos
+          _ <- advance
+          name <- sepBy1 lower SDot
+          hasAs <- optKw KwAs
+          q <- if hasAs then lower else pure (last name)
+          rest <- manyImports
+          pure ((foldr1 (\a b -> a ++ "." ++ b) name, q, pos) : rest)
+        _ -> pure []
+    manyModDecls = do
+      ok <- startsDecl
+      if ok
+        then do
+          priv <- optKw KwPrivate
+          d <- decl
+          ((priv, d) :) <$> manyModDecls
+        else pure []
+
+decl :: P (Decl, [(String, Pos)])
+decl = do
+  t <- peek
+  case tokKind t of
+    TKw KwLinear -> dataDecl
+    TKw KwData -> dataDecl
+    TKw KwCodata -> codataDecl
+    TKw KwEffect -> effectDecl
+    TKw KwBitdata -> bitdataDecl
+    TKw KwCell -> cellDecl
+    TIdent "queue" -> queueDecl
+    TIdent "type" -> rangeDecl
+    TKw KwDef -> defDecl
+    _ -> failAt ("expecting declaration, got " ++ showTok (tokKind t))
+  where
     site p = do
-      pos <- getPosition
+      pos <- getPos
       n <- p
-      pure (n, (n, (sourceName pos, sourceLine pos, sourceColumn pos)))
-    -- bitdata Name : u8 { field @ bit ; field @ lo..hi }
+      pure (n, (n, pos))
+    intTy = do
+      n <- lower
+      case lookupIntTy n of
+        Just it -> pure it
+        Nothing -> failAt ("expecting integer type, got " ++ n)
+    natural = do
+      t <- peek
+      case tokKind t of
+        TIntLit v _ -> v <$ advance
+        _ -> failAt "expected a number"
+    intBound = do
+      neg <- optSym SMinus
+      v <- natural
+      pure (if neg then negate v else v)
     bitdataDecl = do
-      reserved "bitdata"
+      expectKw KwBitdata
       (name, s) <- site upper
-      op ":"
-      it <- choice [reserved' t $> i | (t, i) <- intTypes]
-      fs <- braces (sepEndBy bitField semi)
-      pure (Bitdata name it fs, [s])
-    reserved' t = try (do n <- lower; if n == t then pure () else unexpected n)
-    intTy = choice [reserved' t $> i | (t, i) <- intTypes]
-    -- cell name : u32 = 0, or cell name : [u8; 64] (= 0 by default)
-    cellDecl = do
-      reserved "cell"
-      (name, s) <- site lower
-      op ":"
-      (it, len) <- brackets ((,) <$> intTy <* op ";" <*> (Just <$> natural)) <|> ((,Nothing) <$> intTy)
-      v <- option 0 (op "=" >> natural)
-      pure (Cell name it len v, [s])
-    -- queue name : [Message; 16]; queue is a keyword only here (std.loop has a variable queue)
-    queueDecl = do
-      reserved' "queue"
-      (name, s) <- site lower
-      op ":"
-      (d, n) <- brackets ((,) <$> qualUpper <* op ";" <*> natural)
-      pure (Queue name d n, [s])
-    -- type Altitude = u16 in 0 .. 50000; type is a keyword only here
-    rangeDecl = do
-      reserved' "type"
-      (name, s) <- site upper
-      op "="
+      expectSym SColon
       it <- intTy
-      reserved "in"
-      lo <- intBound
-      op ".."
-      hi <- intBound
-      pure (RangeType name it lo hi, [s])
-    intBound = option id (op "-" $> negate) <*> natural
-    natural = number >>= \n -> case n of
-      NumLit _ v -> pure v
-      IntLit _ v -> pure v
-      _ -> fail "expected a number"
+      fs <- braces (sepEndBy bitField SSemi SBraceR)
+      pure (Bitdata name it fs, [s])
     bitField = do
       f <- lower
-      op "@"
-      lo <- fromInteger <$> Tok.natural lexer
-      hi <- option lo (op ".." >> fromInteger <$> Tok.natural lexer)
+      expectSym SAt
+      lo <- fromInteger <$> natural
+      hasRange <- optSym SDotDot
+      hi <- if hasRange then fromInteger <$> natural else pure lo
       pure (f, lo, hi - lo + 1)
-    dataDecl = do
-      lin <- option False (reserved "linear" $> True)
-      reserved "data"
+    cellDecl = do
+      expectKw KwCell
+      (name, s) <- site lower
+      expectSym SColon
+      t <- peek
+      (it, len) <- case tokKind t of
+        TSym SBrackL -> brackets ((,) <$> intTy <* expectSym SSemi <*> (Just <$> natural))
+        _ -> (,Nothing) <$> intTy
+      hasInit <- optSym SEq
+      v <- if hasInit then natural else pure 0
+      pure (Cell name it len v, [s])
+    queueDecl = do
+      _ <- advance -- "queue"
+      (name, s) <- site lower
+      expectSym SColon
+      (d, n) <- brackets ((,) <$> qualUpper <* expectSym SSemi <*> natural)
+      pure (Queue name d n, [s])
+    rangeDecl = do
+      _ <- advance -- "type"
       (name, s) <- site upper
-      ps <- many lower
-      op "="
-      cs <- sepBy1 ctor (op "|")
+      expectSym SEq
+      it <- intTy
+      expectKw KwIn
+      lo <- intBound
+      expectSym SDotDot
+      hi <- intBound
+      pure (RangeType name it lo hi, [s])
+    dataDecl = do
+      lin <- optKw KwLinear
+      expectKw KwData
+      (name, s) <- site upper
+      ps <- manyLower
+      expectSym SEq
+      cs <- sepBy1 ctor SBar
       pure (Data lin name ps [c | (c, _) <- cs], s : map snd cs)
+    manyLower = do
+      t <- peek
+      case tokKind t of
+        TIdent s -> (s :) <$> (advance >> manyLower)
+        _ -> pure []
     ctor = do
       (c, s) <- site upper
-      fs <- option [] (parens (sepBy ty comma))
+      t <- peek
+      fs <- case tokKind t of
+        TSym SParenL -> parens (sepBy ty SComma SParenR)
+        _ -> pure []
       pure ((c, fs), s)
     codataDecl = do
-      reserved "codata"
+      expectKw KwCodata
       (name, s) <- site upper
-      ps <- many lower
-      os <- braces (sepEndBy ((,) <$> site lower <* op ":" <*> ty) semi)
+      ps <- manyLower
+      os <- braces (sepEndBy ((,) <$> site lower <* expectSym SColon <*> ty) SSemi SBraceR)
       pure (Codata name ps [(o, t) | ((o, _), t) <- os], s : [o | ((_, o), _) <- os])
     effectDecl = do
-      reserved "effect"
+      expectKw KwEffect
       (name, s) <- site upper
-      ops <- braces (sepEndBy ((,,) <$> site lower <* op ":" <*> ty <* op "=>" <*> ty) semi)
+      ops <- braces (sepEndBy ((,,) <$> site lower <* expectSym SColon <*> ty <* expectSym SFatArrow <*> ty) SSemi SBraceR)
       pure (Effect name [(o, a, b) | ((o, _), a, b) <- ops], s : [o | ((_, o), _, _) <- ops])
     defDecl = do
-      reserved "def"
+      expectKw KwDef
       (name, s) <- site lower
-      op ":"
+      expectSym SColon
       t <- ty
-      op "="
+      expectSym SEq
       e <- expr
       pure (Def name t e, [s])
 
--- | A type, constructor or effect name, maybe qualified by an import: @Status@,
--- @uart.Status@ (resolved by "Keel.Modules").
--- | Patterns: a variable (or _), a constructor with patterns for its fields, a pair.
+-- Patterns ----------------------------------------------------------------------------------
+
 data Pat = PVar String | PCon String [Pat] | PPair Pat Pat
 
-pattern :: Parser Pat
-pattern =
-  ( do
+patternP :: P Pat
+patternP = do
+  isQU <- startsQualUpper
+  if isQU
+    then do
       (c, tight) <- conName
-      if tight
-        then PCon c <$> option [] (parens (sepBy pattern comma))
-        else do
-          spaced <- option False (True <$ lookAhead (char '('))
-          when spaced $ fail ("write " ++ c ++ "(…) with no space: a constructor's fields follow its name")
-          pure (PCon c [])
-  )
-    <|> (PVar <$> lower)
-    <|> parens (PPair <$> pattern <* comma <*> rest)
+      t <- peek
+      case tokKind t of
+        TSym SParenL
+          | tight -> PCon c <$> parens (sepBy patternP SComma SParenR)
+          | otherwise -> failAt ("write " ++ c ++ "(…) with no space: a constructor's fields follow its name")
+        _ -> pure (PCon c [])
+    else do
+      t <- peek
+      case tokKind t of
+        TIdent x -> PVar x <$ advance
+        TSym SParenL -> parens (PPair <$> patternP <* expectSym SComma <*> rest)
+        _ -> failAt "expecting pattern"
   where
-    rest = do p <- pattern; option p (comma >> PPair p <$> rest)
+    rest = do
+      p <- patternP
+      hasComma <- optSym SComma
+      if hasComma then PPair p <$> rest else pure p
 
--- | Nested patterns to the core's flat cases (Wadler's match, in Peyton Jones, The
--- Implementation of Functional Programming Languages, ch. 5): the first column's rows go in
--- runs of variables, constructors or pairs, and each run falls through to the next one; a
--- constructor's fields become columns, named after their path from the scrutinee. A case
--- that falls through ends in _ -> (the next run), which "Keel.Infer" drops when the case
--- lists every constructor; without a next run, the case must list them all.
-match :: [String] -> [([Pat], Term)] -> Maybe Term -> Parser Term
+-- | Nested patterns to the core's flat cases (Wadler's match).
+match :: [String] -> [([Pat], Term)] -> Maybe Term -> P Term
 match [] rows d = case rows of
   (_, e) : _ -> pure e
-  [] -> maybe (fail "empty case") pure d
+  [] -> maybe (failAt "empty case") pure d
 match (u : us) rows d = go (runs rows)
   where
-    go [] = maybe (fail "empty case") pure d
+    go [] = maybe (failAt "empty case") pure d
     go [r] = step r d
     go (r : rest) = go rest >>= step r . Just
-    runs = foldr (\x acc -> case acc of
-      (y : ys) : more | kind x == kind y -> (x : y : ys) : more
-      _ -> [x] : acc) []
+    runs =
+      foldr
+        ( \x acc -> case acc of
+            (y : ys) : more | kind x == kind y -> (x : y : ys) : more
+            _ -> [x] : acc
+        )
+        []
     kind (p : _, _) = case p of
       PVar _ -> 0 :: Int
       PCon _ _ -> 1
@@ -313,158 +1008,247 @@ match (u : us) rows d = go (runs rows)
                 [] -> 0
               fields = [u ++ "_" ++ show j | j <- [0 .. n - 1]]
           if any (\(qs, _, _) -> length qs /= n) rows'
-            then fail (c ++ ": patterns with different numbers of fields")
+            then failAt (c ++ ": patterns with different numbers of fields")
             else (c,fields,) <$> match (fields ++ us) [(qs ++ ps, e) | (qs, ps, e) <- rows'] d''
     bind "_" e = e
     bind x e = Let x (Var u) e
 
-qualUpper :: Parser String
-qualUpper = try (do q <- lower; op "."; (\n -> q ++ "." ++ n) <$> upper) <|> upper
+-- Types -------------------------------------------------------------------------------------
 
--- | A constructor's name, and whether the next token follows it with no space: only then do
--- a ( or [ belong to it. C(x) has fields; C (x) applies C to x, as f (x) applies f.
-conName :: Parser (String, Bool)
-conName = do
-  p0 <- getPosition
-  c <- qualUpper
-  (c,) <$> tightAfter p0 (length c)
-
--- | Whether the parser now stands right after a token of width w that started at p0.
-tightAfter :: SourcePos -> Int -> Parser Bool
-tightAfter p0 w = do
-  p1 <- getPosition
-  pure (sourceLine p1 == sourceLine p0 && sourceColumn p1 == sourceColumn p0 + w)
-
--- Types -----------------------------------------------------------------------------------
-
-ty :: Parser Ty
-ty = forallTy <|> arrowTy
-  where
-    forallTy = do
-      reserved "forall"
-      bs <- many1 binder
-      op "."
+ty :: P Ty
+ty = do
+  t <- peek
+  case tokKind t of
+    TKw KwForall -> do
+      _ <- advance
+      bs <- many1Binder
+      expectSym SDot
       TForall [v | Left v <- bs] [e | Right e <- bs] <$> ty
-    binder =
-      (Right <$> effVar)
-        <|> (Left . (,Lin) <$> lower)
-        <|> parens (do v <- lower; op ":"; k <- (reserved "Free" $> Free) <|> (reserved "Lin" $> Lin); pure (Left (v, k)))
+    _ -> arrowTy
+  where
+    many1Binder = (:) <$> binder <*> manyBinders
+    manyBinders = do
+      t <- peek
+      case tokKind t of
+        TEffVar _ -> (:) <$> binder <*> manyBinders
+        TIdent _ -> (:) <$> binder <*> manyBinders
+        TSym SParenL -> (:) <$> binder <*> manyBinders
+        _ -> pure []
+    binder = do
+      t <- peek
+      case tokKind t of
+        TEffVar e -> Right e <$ advance
+        TIdent v -> Left (v, Lin) <$ advance
+        TSym SParenL -> parens $ do
+          v <- lower
+          expectSym SColon
+          k <- do
+            kt <- peek
+            case tokKind kt of
+              TKw KwFree -> Free <$ advance
+              TKw KwLin -> Lin <$ advance
+              _ -> failAt "expecting Free or Lin"
+          pure (Left (v, k))
+        _ -> failAt "expecting type or effect binder"
 
-arrowTy :: Parser Ty
+arrowTy :: P Ty
 arrowTy = do
   p <- paramTy
-  option p $ do
-    arrow <- (op "->" $> TFun) <|> (op "-o" $> TLFun)
-    -- !Alloc: this arrow doesn't allow Alloc, which every other arrow implies.
-    e <- option S.empty (S.fromList <$> braces (sepBy (qualUpper <|> effVar <|> (op "!" >> ('!' :) <$> qualUpper)) comma))
-    arrow p e <$> arrowTy
-
-paramTy :: Parser Ty
-paramTy = (op "&" >> ((reserved "mut" >> TMut <$> appTy) <|> (TRef <$> appTy))) <|> appTy
-
-appTy :: Parser Ty
-appTy =
-  (reserved "Box" >> TBox <$> atomTy)
-    <|> (TData <$> qualUpper <*> many atomTy)
-    <|> atomTy
-
-atomTy :: Parser Ty
-atomTy =
-  (reserved "Bool" $> TBool)
-    <|> (reserved "Unit" $> TUnit)
-    <|> ((`TData` []) <$> qualUpper)
-    <|> (named <$> lower)
-    <|> parens tuple
+  (t1, t2) <- peek2
+  case (tokKind t1, tokKind t2) of
+    (TSym SArrow, _) -> do
+      _ <- advance
+      e <- optEffRow
+      TFun p e <$> arrowTy
+    (TSym SMinus, TIdent "o") | isTight t1 t2 -> do
+      _ <- advance
+      _ <- advance
+      e <- optEffRow
+      TLFun p e <$> arrowTy
+    _ -> pure p
   where
-    tuple = do a <- ty; option a (comma >> TPair a <$> tuple)
-    named "f64" = TFloat
-    named n = maybe (TVar n) TInt (lookup n intTypes)
+    optEffRow = do
+      t <- peek
+      case tokKind t of
+        TSym SBraceL -> S.fromList <$> braces (sepBy effItem SComma SBraceR)
+        _ -> pure S.empty
+    effItem = do
+      t <- peek
+      case tokKind t of
+        TEffVar e -> e <$ advance
+        TSym SBang -> advance >> ('!' :) <$> qualUpper
+        _ -> qualUpper
 
--- Expressions -----------------------------------------------------------------------------
+paramTy :: P Ty
+paramTy = do
+  hasAmp <- optSym SAmp
+  if hasAmp
+    then do
+      hasMut <- optKw KwMut
+      if hasMut then TMut <$> appTy else TRef <$> appTy
+    else appTy
+
+appTy :: P Ty
+appTy = do
+  t <- peek
+  case tokKind t of
+    TKw KwTBox -> advance >> TBox <$> atomTy
+    _ -> do
+      isQU <- startsQualUpper
+      if isQU
+        then TData <$> qualUpper <*> manyAtomTy
+        else atomTy
+  where
+    manyAtomTy = do
+      ok <- startsAtomTy
+      if ok then (:) <$> atomTy <*> manyAtomTy else pure []
+
+startsAtomTy :: P Bool
+startsAtomTy = do
+  t <- peek
+  pure $ case tokKind t of
+    TKw KwBool -> True
+    TKw KwUnit -> True
+    TUpper _ -> True
+    TIdent _ -> True
+    TSym SParenL -> True
+    _ -> False
+
+atomTy :: P Ty
+atomTy = do
+  t <- peek
+  case tokKind t of
+    TKw KwBool -> TBool <$ advance
+    TKw KwUnit -> TUnit <$ advance
+    TSym SParenL -> parens tuple
+    _ -> do
+      isQU <- startsQualUpper
+      if isQU
+        then (`TData` []) <$> qualUpper
+        else case tokKind t of
+          TIdent n -> named n <$ advance
+          _ -> failAt ("expecting type, got " ++ showTok (tokKind t))
+  where
+    tuple = do
+      a <- ty
+      hasComma <- optSym SComma
+      if hasComma then TPair a <$> tuple else pure a
+    named "f64" = TFloat
+    named n = maybe (TVar n) TInt (lookupIntTy n)
+
+-- Expressions -------------------------------------------------------------------------------
 
 -- | Sequencing binds loosest: @a; b; c@.
-expr :: Parser Term
-expr = foldr1 Seq <$> sepBy1 opExpr (op ";")
+expr :: P Term
+expr = foldr1 Seq <$> sepBy1 opExpr SSemi
 
--- | Record where a term starts, for error messages. Whole expressions and applications are
--- marked, never a call's head or an argument atom, so the shapes later passes look for
--- (@App (Var f) a@, @Con c [] [x]@) stay intact.
-located :: Parser Term -> Parser Term
+located :: P Term -> P Term
 located p = do
-  pos <- getPosition
-  At (sourceName pos, sourceLine pos, sourceColumn pos) <$> p
+  pos <- getPos
+  At pos <$> p
 
-opExpr :: Parser Term
-opExpr = located (lambda <|> letE <|> varE <|> ifE <|> handleE <|> assign <|> orE)
+opExpr :: P Term
+opExpr = located $ do
+  (t1, t2) <- peek2
+  case (tokKind t1, tokKind t2) of
+    (TSym SBackslash, _) -> lambda
+    (TKw KwLet, _) -> letE
+    (TKw KwVar, _) -> varE
+    (TKw KwIf, _) -> ifE
+    (TKw KwHandle, _) -> handleE
+    (TIdent x, TSym SAssign) -> advance >> advance >> Assign x <$> opExpr
+    _ -> orE
   where
     lambda = do
-      _ <- Tok.symbol lexer "\\"
-      ps <- many1 param
-      op "."
+      _ <- advance -- '\'
+      ps <- many1Param
+      expectSym SDot
       body <- expr
       pure (foldr (\(x, t) b -> Lam x t b) body ps)
-    param =
-      ((,hole) <$> lower)
-        <|> (op "&" >> refParam)
-        <|> parens (do (x, mk) <- (op "&" >> refName) <|> ((,id) <$> lower); op ":"; t <- ty; pure (x, mk t))
-    refParam = do
-      (x, mk) <- refName
-      pure (x, mk hole)
-    refName = (reserved "mut" >> (,TMut) <$> lower) <|> ((,TRef) <$> lower)
+    many1Param = (:) <$> param <*> manyParams
+    manyParams = do
+      t <- peek
+      case tokKind t of
+        TIdent _ -> (:) <$> param <*> manyParams
+        TSym SAmp -> (:) <$> param <*> manyParams
+        TSym SParenL -> (:) <$> param <*> manyParams
+        _ -> pure []
+    param = do
+      t <- peek
+      case tokKind t of
+        TIdent x -> (x, hole) <$ advance
+        TSym SAmp -> do
+          _ <- advance
+          (x, mk) <- refName
+          pure (x, mk hole)
+        TSym SParenL -> parens $ do
+          hasAmp <- optSym SAmp
+          (x, mk) <- if hasAmp then refName else (,id) <$> lower
+          expectSym SColon
+          tp <- ty
+          pure (x, mk tp)
+        _ -> failAt "expecting lambda parameter"
+    refName = do
+      hasMut <- optKw KwMut
+      if hasMut then (,TMut) <$> lower else (,TRef) <$> lower
     letE = do
-      reserved "let"
-      bind <- (Left <$> parens ((,) <$> lower <* comma <*> lower)) <|> (Right <$> lower)
-      op "="
+      _ <- advance -- "let"
+      t <- peek
+      bind <- case tokKind t of
+        TSym SParenL -> Left <$> parens ((,) <$> lower <* expectSym SComma <*> lower)
+        _ -> Right <$> lower
+      expectSym SEq
       e <- expr
-      reserved "in"
+      expectKw KwIn
       body <- expr
       pure $ case bind of
         Left (x, y) -> LetPair x y e body
         Right x -> Let x e body
     varE = do
-      reserved "var"
+      _ <- advance -- "var"
       x <- lower
-      op "="
+      expectSym SEq
       e <- expr
-      reserved "in"
+      expectKw KwIn
       LetVar x e <$> expr
     ifE = do
-      reserved "if"
+      _ <- advance -- "if"
       c <- expr
-      reserved "then"
+      expectKw KwThen
       a <- expr
-      reserved "else"
+      expectKw KwElse
       If c a <$> opExpr
     handleE = do
-      reserved "handle"
+      _ <- advance -- "handle"
       e <- expr
-      reserved "with"
+      expectKw KwWith
       l <- qualUpper
-      Handle l e <$> braces (sepBy1 ((,,) <$> lower <*> lower <* op "->" <*> expr) (op "|"))
-    assign = try (do x <- lower; op ":="; Assign x <$> opExpr)
+      Handle l e <$> braces (sepBy1 ((,,) <$> lower <*> lower <* expectSym SArrow <*> expr) SBar)
 
--- | @a || b@ and @a && b@, which only evaluate @b@ when they need it: sugar for @if@.
-orE, andE :: Parser Term
-orE = chainr1 andE (op "||" $> \a b -> If a (BoolLit True) b)
-andE = chainr1 cmpE (op "&&" $> \a b -> If a b (BoolLit False))
+orE :: P Term
+orE = do
+  a <- andE
+  hasOr <- optSym SBarBar
+  if hasOr then If a (BoolLit True) <$> orE else pure a
 
--- | @==@ and @<@ are primitives; @!=@ @>@ @<=@ @>=@ are written with them. @>@ and @<=@ swap
--- their operands, so an operand that might do something is bound first, keeping evaluation
--- left to right.
-cmpE :: Parser Term
+andE :: P Term
+andE = do
+  a <- cmpE
+  hasAnd <- optSym SAmpAmp
+  if hasAnd then If a <$> andE <*> pure (BoolLit False) else pure a
+
+cmpE :: P Term
 cmpE = do
   a <- addE
-  option a $ do
-    f <-
-      choice
-        [ op "==" $> Prim Eq
-        , op "!=" $> \x y -> notE (Prim Eq x y)
-        , op "<=" $> \x y -> notE (swapped x y)
-        , op ">=" $> \x y -> notE (Prim Lt x y)
-        , op "<" $> Prim Lt
-        , op ">" $> swapped
-        ]
-    f a <$> addE
+  t <- peek
+  case tokKind t of
+    TSym SEqEq -> advance >> Prim Eq a <$> addE
+    TSym SBangEq -> advance >> (\b -> notE (Prim Eq a b)) <$> addE
+    TSym SLtEq -> advance >> (\b -> notE (swapped a b)) <$> addE
+    TSym SGtEq -> advance >> (\b -> notE (Prim Lt a b)) <$> addE
+    TSym SLt -> advance >> Prim Lt a <$> addE
+    TSym SGt -> advance >> swapped a <$> addE
+    _ -> pure a
   where
     notE c = If c (BoolLit False) (BoolLit True)
     swapped x y
@@ -472,168 +1256,239 @@ cmpE = do
       | otherwise = Let "l%" x (Let "r%" y (Prim Lt (Var "r%") (Var "l%")))
     plain e = case stripAt e of Var _ -> True; IntLit _ _ -> True; NumLit _ _ -> True; FloatLit _ _ -> True; _ -> False
 
-addE, mulE :: Parser Term
-addE = chainl1 mulE (arithOp [("+", Add), ("-", Sub)])
-mulE = chainl1 convE (arithOp [("*", Mul)] <|> divOp <|> bitOp)
-
--- | @/@ and @%@: checked division and remainder (no wrapping or saturating forms).
-divOp :: Parser (Term -> Term -> Term)
-divOp = (op "/" $> Prim (Arith Checked Div)) <|> (op "%" $> Prim (Arith Checked Rem))
-
--- | @e as u8@: wrapping integer conversion, binding tighter than the operators. @e as f64@
--- converts an integer to a float; @e as ι@ of a float is sorted out by inference. @e as R@
--- converts into a range type (checked unless the interval already fits).
-convE :: Parser Term
-convE = do
-  e <- appE
-  ts <- many (reserved "as" >> convTarget)
-  pure (foldl (\x f -> f x) e ts)
+addE :: P Term
+addE = mulE >>= go
   where
-    convTarget =
-      try (do n <- lower; maybe (if n == "f64" then pure (\x -> FloatPrim FOfInt [x]) else unexpected n) (pure . Convert) (lookup n intTypes))
-        <|> (ConvertRange <$> qualUpper)
+    go !acc = do
+      t <- peek
+      case tokKind t of
+        TSym SPlus -> advance >> mulE >>= go . Prim (Arith Checked Add) acc
+        TSym SPlusWrap -> advance >> mulE >>= go . Prim (Arith Wrap Add) acc
+        TSym SPlusSat -> advance >> mulE >>= go . Prim (Arith Saturate Add) acc
+        TSym SPlusOpt -> advance >> mulE >>= go . Prim (Arith Optional Add) acc
+        TSym SMinus -> advance >> mulE >>= go . Prim (Arith Checked Sub) acc
+        TSym SMinusWrap -> advance >> mulE >>= go . Prim (Arith Wrap Sub) acc
+        TSym SMinusSat -> advance >> mulE >>= go . Prim (Arith Saturate Sub) acc
+        TSym SMinusOpt -> advance >> mulE >>= go . Prim (Arith Optional Sub) acc
+        _ -> pure acc
 
--- | Bitwise operators, written as words (as in OCaml) since @&@ is a borrow.
-bitOp :: Parser (Term -> Term -> Term)
-bitOp = choice [reserved w $> Prim (Bits b) | (w, b) <- [("land", And), ("lor", Or), ("lxor", Xor), ("lsl", Shl), ("lsr", Shr)]]
+mulE :: P Term
+mulE = convE >>= go
+  where
+    go !acc = do
+      t <- peek
+      case tokKind t of
+        TSym SStar -> advance >> convE >>= go . Prim (Arith Checked Mul) acc
+        TSym SStarWrap -> advance >> convE >>= go . Prim (Arith Wrap Mul) acc
+        TSym SStarSat -> advance >> convE >>= go . Prim (Arith Saturate Mul) acc
+        TSym SStarOpt -> advance >> convE >>= go . Prim (Arith Optional Mul) acc
+        TSym SSlash -> advance >> convE >>= go . Prim (Arith Checked Div) acc
+        TSym SPercent -> advance >> convE >>= go . Prim (Arith Checked Rem) acc
+        TKw KwLand -> advance >> convE >>= go . Prim (Bits And) acc
+        TKw KwLor -> advance >> convE >>= go . Prim (Bits Or) acc
+        TKw KwLxor -> advance >> convE >>= go . Prim (Bits Xor) acc
+        TKw KwLsl -> advance >> convE >>= go . Prim (Bits Shl) acc
+        TKw KwLsr -> advance >> convE >>= go . Prim (Bits Shr) acc
+        _ -> pure acc
 
--- | @+@ checked, @+%@ wrapping, @+|@ saturating, @+?@ returning Option (same for - and *).
-arithOp :: [(String, ArithOp)] -> Parser (Term -> Term -> Term)
-arithOp ops =
-  choice
-    [ op (sym ++ suffix) $> Prim (Arith ov a)
-    | (sym, a) <- ops
-    , (suffix, ov) <- [("%", Wrap), ("|", Saturate), ("?", Optional), ("", Checked)]
-    ]
+convE :: P Term
+convE = appE >>= go
+  where
+    go !acc = do
+      hasAs <- optKw KwAs
+      if hasAs
+        then convTarget acc >>= go
+        else pure acc
+    convTarget acc = do
+      isQU <- startsQualUpper
+      if isQU
+        then (`ConvertRange` acc) <$> qualUpper
+        else do
+          n <- lower
+          if n == "f64"
+            then pure (FloatPrim FOfInt [acc])
+            else case lookupIntTy n of
+              Just it -> pure (Convert it acc)
+              Nothing -> failAt ("unexpected conversion target " ++ n)
 
-appE :: Parser Term
+appE :: P Term
 appE = located $ do
-  h <-
-    (reserved "box" >> Box <$> postfix)
-      <|> (reserved "unbox" >> Unbox <$> postfix)
-      <|> try (op "-" >> negative <$> number)
-      <|> postfix
-  args <- many arg
-  pure (foldl App h args)
+  (t1, t2) <- peek2
+  h <- case (tokKind t1, tokKind t2) of
+    (TKw KwBox, _) -> advance >> Box <$> postfix
+    (TKw KwUnbox, _) -> advance >> Unbox <$> postfix
+    (TSym SMinus, TIntLit v suf) -> advance >> advance >> pure (maybe (NumLit Nothing (negate v)) (`IntLit` negate v) suf)
+    (TSym SMinus, TFloatLit m e) -> advance >> advance >> pure (FloatLit (negate m) e)
+    _ -> postfix
+  argsLoop h
   where
-    arg = borrow <|> try (parens borrow) <|> postfix
-    borrow = op "&" >> ((reserved "mut" >> BorrowMut <$> lower) <|> (Borrow <$> lower))
+    argsLoop !acc = do
+      (t1, t2) <- peek2
+      case (tokKind t1, tokKind t2) of
+        (TSym SAmp, _) -> borrow >>= argsLoop . App acc
+        (TSym SParenL, TSym SAmp) -> parens borrow >>= argsLoop . App acc
+        _ -> do
+          ok <- startsAtom
+          if ok then postfix >>= argsLoop . App acc else pure acc
+    borrow = do
+      expectSym SAmp
+      hasMut <- optKw KwMut
+      if hasMut then BorrowMut <$> lower else Borrow <$> lower
 
--- | An atom with projections (@e.obs@) and explicit type arguments (@f[i64]@).
-postfix :: Parser Term
-postfix = do
-  a <- atom
-  ops <- many (projection <|> typeArgs)
-  pure (foldl (flip ($)) a ops)
+postfix :: P Term
+postfix = atom >>= go
   where
-    projection = try (op "." >> lower) >>= \o -> pure (`Proj` o)
-    typeArgs = do
-      ts <- brackets (sepBy ty comma)
-      pure $ \t -> case t of
-        Var f -> TyApp f ts []
-        Proj (Var q) f -> TyApp (q ++ "." ++ f) ts [] -- a qualified name (resolved by "Keel.Modules")
-        Con c [] as -> Con c ts as
-        _ -> t
+    go !acc = do
+      (t1, t2) <- peek2
+      case (tokKind t1, tokKind t2) of
+        (TSym SDot, TIdent o) -> advance >> advance >> go (Proj acc o)
+        (TSym SBrackL, _) -> do
+          ts <- brackets (sepBy ty SComma SBrackR)
+          let acc' = case acc of
+                Var f -> TyApp f ts []
+                Proj (Var q) f -> TyApp (q ++ "." ++ f) ts []
+                Con c [] as -> Con c ts as
+                _ -> acc
+          go acc'
+        _ -> pure acc
 
--- | @"text"@: a @List u8@ of the string's UTF-8 bytes (Haskell-style escapes).
-stringLit :: Parser Term
-stringLit = do
-  s <- Tok.stringLiteral lexer
-  pure (foldr (\b rest -> Con "Cons" [] [IntLit u8 b, Box rest]) (Con "Nil" [] []) (concatMap utf8 s))
+startsAtom :: P Bool
+startsAtom = do
+  t <- peek
+  pure $ case tokKind t of
+    TStr _ -> True
+    TChar _ -> True
+    TIntLit _ _ -> True
+    TFloatLit _ _ -> True
+    TKw KwTrue -> True
+    TKw KwFalse -> True
+    TSym SParenL -> True
+    TKw KwCase -> True
+    TKw KwCocase -> True
+    TUpper _ -> True
+    TIdent _ -> True
+    _ -> False
+
+atom :: P Term
+atom = do
+  t <- peek
+  case tokKind t of
+    TStr bs ->
+      foldr (\b rest -> Con "Cons" [] [IntLit u8 (fromIntegral b), Box rest]) (Con "Nil" [] []) bs <$ advance
+    TChar c -> IntLit u8 (fromIntegral c) <$ advance
+    TIntLit v suf -> maybe (NumLit Nothing v) (`IntLit` v) suf <$ advance
+    TFloatLit m e -> FloatLit m e <$ advance
+    TKw KwTrue -> BoolLit True <$ advance
+    TKw KwFalse -> BoolLit False <$ advance
+    TSym SParenL -> do
+      _ <- advance
+      isUnit <- optSym SParenR
+      if isUnit then pure UnitLit else tuple <* expectSym SParenR
+    TKw KwCase -> caseE
+    TKw KwCocase -> cocaseE
+    _ -> do
+      isQU <- startsQualUpper
+      if isQU
+        then constructor
+        else case tokKind t of
+          TIdent x -> Var x <$ advance
+          _ -> failAt ("expecting expression, got " ++ showTok (tokKind t))
   where
-    utf8 c
-      | n < 0x80 = [n]
-      | n < 0x800 = [0xC0 + n `div` 64, 0x80 + n `mod` 64]
-      | n < 0x10000 = [0xE0 + n `div` 4096, 0x80 + (n `div` 64) `mod` 64, 0x80 + n `mod` 64]
-      | otherwise = [0xF0 + n `div` 262144, 0x80 + (n `div` 4096) `mod` 64, 0x80 + (n `div` 64) `mod` 64, 0x80 + n `mod` 64]
-      where
-        n = toInteger (fromEnum c)
+    tuple = do
+      e <- expr
+      hasComma <- optSym SComma
+      if hasComma then Pair e <$> tuple else pure e
 
--- | @'a'@, @'\\n'@: an ASCII character as a @u8@ (Haskell-style escapes). Only expressions
--- have them, so @'a@ in a type is still an effect variable.
-charLit :: Parser Term
-charLit = do
-  c <- Tok.charLiteral lexer
-  if fromEnum c < 128 then pure (IntLit u8 (toInteger (fromEnum c))) else fail "a character literal must be ASCII; use a string"
-
-atom :: Parser Term
-atom =
-  stringLit
-    <|> charLit
-    <|> number
-    <|> (reserved "true" $> BoolLit True)
-    <|> (reserved "false" $> BoolLit False)
-    <|> try (parens (pure ()) $> UnitLit)
-    <|> parens tuple
-    <|> caseE
-    <|> cocaseE
-    <|> constructor
-    <|> (Var <$> lower)
-  where
-    -- (a, b, c) is (a, (b, c))
-    tuple = do e <- expr; option e (comma >> Pair e <$> tuple)
-    -- C, C(e, …), C[t, …](e, …): the brackets and parentheses follow with no space.
     constructor = do
       (c, tight) <- conName
-      bitsLit c <|> do
-        (ts, tight') <-
-          if tight
-            then option ([], True) $ do
-              ts <- Tok.symbol lexer "[" *> sepBy ty comma
-              p0 <- getPosition
-              _ <- Tok.symbol lexer "]"
-              (ts,) <$> tightAfter p0 1
-            else pure ([], False)
-        Con c ts <$> (if tight' then option [] (parens (sepBy expr comma)) else pure [])
-    -- Status { field = e, … }
-    bitsLit c = BitsLit c <$> braces (sepBy ((,) <$> lower <* op "=" <*> expr) comma)
+      t <- peek
+      case tokKind t of
+        TSym SBraceL ->
+          BitsLit c <$> braces (sepBy ((,) <$> lower <* expectSym SEq <*> expr) SComma SBraceR)
+        _ -> do
+          (ts, tight') <-
+            if tight && tokKind t == TSym SBrackL
+              then do
+                _ <- advance -- '['
+                tys <- sepBy ty SComma SBrackR
+                rbr <- peek
+                case tokKind rbr of
+                  TSym SBrackR -> do
+                    _ <- advance
+                    nxt <- peek
+                    pure (tys, isTight rbr nxt)
+                  _ -> failAt "expecting ]"
+              else pure ([], tight)
+          t' <- peek
+          args <-
+            if tight' && tokKind t' == TSym SParenL
+              then parens (sepBy expr SComma SParenR)
+              else pure []
+          pure (Con c ts args)
+
     caseE = do
-      reserved "case"
+      _ <- advance -- "case"
       e <- expr
-      reserved "of"
-      -- (checked before the closing brace, so an error points there)
-      braces (sepBy1 alt (op "|") >>= \alts -> case mapM (either flat (Just . Right)) alts of
-        Just flats -> case (reverse flats, [() | Right _ <- flats]) of
-          (_, []) -> pure (Case e [a | Left a <- flats])
-          (Right (Left (x, d)) : rest@(Left _ : _), [_]) -> pure (defaultCase e [a | Left a <- reverse rest] x d)
-          _ -> literalCase e flats
-        Nothing -> nestedCase e alts)
-    alt = (Left <$> patAlt) <|> (Right <$> litAlt)
-    patAlt = do
-      p <- try (lookAhead (qualUpper <|> (op "(" $> ""))) >> pattern
-      op "->"
-      b <- expr
-      pure (p, b)
-    -- A constructor whose fields are all variables: the core's own case alternative.
+      expectKw KwOf
+      -- Validate before consuming '}' so error positions point at '}'.
+      braces $ do
+        alts <- sepBy1 alt SBar
+        case mapM (either flat (Just . Right)) alts of
+          Just flats -> case (reverse flats, [() | Right _ <- flats]) of
+            (_, []) -> pure (Case e [a | Left a <- flats])
+            (Right (Left (x, d)) : rest@(Left _ : _), [_]) -> pure (defaultCase e [a | Left a <- reverse rest] x d)
+            _ -> literalCase e flats
+          Nothing -> nestedCase e alts
+
+    alt = do
+      isQU <- startsQualUpper
+      t <- peek
+      if isQU || tokKind t == TSym SParenL
+        then Left <$> ((,) <$> patternP <* expectSym SArrow <*> expr)
+        else Right <$> litAlt
+
     flat (PCon c ps, b) | Just xs <- mapM (\q -> case q of PVar x -> Just x; _ -> Nothing) ps = Just (Left (c, xs, b))
     flat _ = Nothing
-    -- Nested patterns, and x -> d (or _ -> d) for everything else; no literals.
+
     nestedCase e alts = do
       rows <- mapM (either (\(p, b) -> pure ([p], b)) row) alts
       Let "m%" e <$> match ["m%"] rows Nothing
     row (Left (x, d)) = pure ([PVar x], d)
-    row (Right _) = fail "literal patterns can't be mixed with nested patterns"
-    -- 'a' -> e, 42 -> e, -1 -> e; then x -> e (or _ -> e) for everything else.
+    row (Right _) = failAt "literal patterns can't be mixed with nested patterns"
+
     litAlt = do
-      pat <- (Right <$> (charLit <|> number <|> try (op "-" >> negative <$> number))) <|> (Left <$> lower)
-      op "->"
+      (t1, t2) <- peek2
+      pat <- case (tokKind t1, tokKind t2) of
+        (TChar c, _) -> Right (IntLit u8 (fromIntegral c)) <$ advance
+        (TIntLit v suf, _) -> Right (maybe (NumLit Nothing v) (`IntLit` v) suf) <$ advance
+        (TFloatLit m e, _) -> Right (FloatLit m e) <$ advance
+        (TSym SMinus, TIntLit v suf) -> advance >> advance >> pure (Right (maybe (NumLit Nothing (negate v)) (`IntLit` negate v) suf))
+        (TSym SMinus, TFloatLit m e) -> advance >> advance >> pure (Right (FloatLit (negate m) e))
+        (TIdent x, _) -> Left x <$ advance
+        _ -> failAt "expecting literal or variable pattern"
+      expectSym SArrow
       b <- expr
       pure (either (Left . (,b)) (Right . (,b)) pat)
-    -- An if chain on the scrutinee, bound once.
-    -- Constructors, then _ -> d (or x -> d, x being the scrutinee): "Keel.Infer" fills in
-    -- the constructors not listed.
+
     defaultCase e alts "_" d = Case e (alts ++ [("_", [], d)])
     defaultCase e alts x d = Let "case%" e (Case (Var "case%") (alts ++ [("_", [], Let x (Var "case%") d)]))
+
     literalCase e alts = case reverse alts of
-      Right (Left (x, d)) : rest | Just lits <- mapM literal rest ->
-        pure (Let "case%" e (foldr (\(l, b) r -> If (Prim Eq (Var "case%") l) b r) (bind x d) (reverse lits)))
-      _ -> fail "a case on literals has literal alternatives ('a' -> e, 42 -> e), then one last alternative x -> e or _ -> e"
+      Right (Left (x, d)) : rest
+        | Just lits <- mapM literal rest ->
+            pure (Let "case%" e (foldr (\(l, b) r -> If (Prim Eq (Var "case%") l) b r) (bind x d) (reverse lits)))
+      _ -> failAt "a case on literals has literal alternatives ('a' -> e, 42 -> e), then one last alternative x -> e or _ -> e"
+
     literal (Right (Right a)) = Just a
     literal _ = Nothing
     bind "_" d = d
     bind x d = Let x (Var "case%") d
+
     cocaseE = do
-      reserved "cocase"
+      _ <- advance -- "cocase"
       d <- qualUpper
-      ts <- option [] (brackets (sepBy ty comma))
-      Cocase d ts <$> braces (sepBy1 ((,) <$> lower <* op "->" <*> expr) (op "|"))
+      t <- peek
+      ts <- case tokKind t of
+        TSym SBrackL -> brackets (sepBy ty SComma SBrackR)
+        _ -> pure []
+      Cocase d ts <$> braces (sepBy1 ((,) <$> lower <* expectSym SArrow <*> expr) SBar)
