@@ -532,15 +532,15 @@ private def eDup : EmitSt -> Slots -> i64 -> EmitSt =
     let es3 = ei (ei es2 (ALdrImm(1u32, 17u32, r, -8))) (ATbz(true, 17u32, 31u32, lSkip)) in
     if esPar es3 then
       let (lMt, es4) = newLbl es3 in
-      let es5 = ei (ei es4 (ATbz(true, 17u32, 30u32, lMt))) (ATstImm(false, 17u32, 0x3ffffc00u64)) in
+      let es5 = ei (ei es4 (ATbz(true, 17u32, 30u32, lMt))) (ATstImm(false, 17u32, 0x3ffff000u64)) in
       let es6 = eJumpCond es5 (cEQ ()) (symPanicRc ()) in
-      let es7 = ei (ei (ei es6 (AAddSubImm(false, false, false, 17u32, 17u32, 1024))) (AStrImm(1u32, 17u32, r, -8))) (AB(lSkip)) in
+      let es7 = ei (ei (ei es6 (AAddSubImm(false, false, false, 17u32, 17u32, 4096))) (AStrImm(1u32, 17u32, r, -8))) (AB(lSkip)) in
       let es8 = el es7 lMt in
       let es9 = if r == 16u32 then es8 else ei es8 (AMov(true, 16u32, r)) in
       el (ei es9 (ABl(symDupMt ()))) lSkip
     else
-      let es4 = eJumpCond (ei es3 (ATstImm(false, 17u32, 0x7ffffc00u64))) (cEQ ()) (symPanicRc ()) in
-      let es5 = ei (ei es4 (AAddSubImm(false, false, false, 17u32, 17u32, 1024))) (AStrImm(1u32, 17u32, r, -8)) in
+      let es4 = eJumpCond (ei es3 (ATstImm(false, 17u32, 0x7ffff000u64))) (cEQ ()) (symPanicRc ()) in
+      let es5 = ei (ei es4 (AAddSubImm(false, false, false, 17u32, 17u32, 4096))) (AStrImm(1u32, 17u32, r, -8)) in
       el es5 lSkip
 
 private def eAlloc : EmitSt -> Slots -> i64 -> i64 ->{Panic} EmitSt =
@@ -829,7 +829,7 @@ private def eRhsCode : EmitSt -> Slots -> Rhs ->{Diverge, Panic} EmitSt =
           let (lFresh, es1) = newLbl es in
           let (lDone, es2) = newLbl es1 in
           let es3 = ei (eLoadR es2 sl 0u32 tok) (ACbz(true, false, 0u32, lFresh)) in
-          let hdr = 1024u64 lor layoutTemplate sm lid in
+          let hdr = 4096u64 lor layoutTemplate sm lid in
           let es4 = ei (eMovImm es3 15u32 (hdr as i64)) (AStrImm(0u32, 15u32, 0u32, -8)) in
           let es5 = if esPar es4 then
               ei (ei (ei es4 (ALdrImm(0u32, 14u32, 28u32, 64))) (AAddSubImm(true, false, false, 14u32, 14u32, 1))) (AStrImm(0u32, 14u32, 28u32, 64))
@@ -946,7 +946,7 @@ private def eRhsCode : EmitSt -> Slots -> Rhs ->{Diverge, Panic} EmitSt =
               let (lSlow, es2) = newLbl es1 in
               let (lDone, es3) = newLbl es2 in
               let es4 = ei (ei (ei es3 (ALdpStp(true, 0u32, 9u32, 10u32, 0u32, 0))) (ACmpReg(true, 9u32, 10u32, 0u32, 0u32))) (ABCond(cHS (), lSlow)) in
-              let es5 = ei (ei (ei (ei es4 (ALdrImm(1u32, 11u32, 0u32, -8))) (AShiftImm(false, 1u32, 11u32, 11u32, 10u32))) (ACmpImm(false, false, 11u32, 1))) (ABCond(cNE (), lSlow)) in
+              let es5 = ei (ei (ei (ei es4 (ALdrImm(1u32, 11u32, 0u32, -8))) (AShiftImm(false, 1u32, 11u32, 11u32, 12u32))) (ACmpImm(false, false, 11u32, 1))) (ABCond(cNE (), lSlow)) in
               let es6 = case elem of
                 { ENarrow(_) -> ei (ei es5 (AAddSubReg(true, false, false, 11u32, 0u32, 9u32, 0u32, 2u32))) (AStrImm(1u32, 1u32, 11u32, 16))
                 | EByte(_) -> ei (ei es5 (AAddSubReg(true, false, false, 11u32, 0u32, 9u32, 0u32, 0u32))) (AStrImm(3u32, 1u32, 11u32, 16))
@@ -1087,7 +1087,7 @@ private def emitExpr : EmitSt -> Slots -> Option (i64, i64) -> Expr ->{Diverge, 
         let (lJoin, es1) = newLbl es in
         let (lbls, es2) = allocLabels es1 (length brs) in
         let (rs, es3) = eOperandR es2 sl 9u32 sc in
-        let es4 = ei (ei es3 (ALdrImm(1u32, 9u32, rs, -8))) (ALogicImm(false, 0u32, 9u32, 9u32, 0x3ffu64)) in
+        let es4 = ei (ei es3 (ALdrImm(1u32, 9u32, rs, -8))) (ALogicImm(false, 0u32, 9u32, 9u32, 0xfffu64)) in
         let (initBrs, mLastBr) = splitLast brs in
         let (initLbls, mLastLbl) = splitLast lbls in
         let es5 = emitCaseDispatch es4 initBrs initLbls in
@@ -1108,12 +1108,12 @@ private def emitExpr : EmitSt -> Slots -> Option (i64, i64) -> Expr ->{Diverge, 
         let es2 = if map.member cmpI64 tok fullMap then
             let (lSlow, esA) = newLbl es1 in
             let (lDone, esB) = newLbl esA in
-            let esC = ei (ei (ei (ei esB (ALdrImm(1u32, 9u32, 0u32, -8))) (AShiftImm(false, 1u32, 10u32, 9u32, 10u32))) (ACmpImm(false, false, 10u32, 1))) (ABCond(cNE (), lSlow)) in
+            let esC = ei (ei (ei (ei esB (ALdrImm(1u32, 9u32, 0u32, -8))) (AShiftImm(false, 1u32, 10u32, 9u32, 12u32))) (ACmpImm(false, false, 10u32, 1))) (ABCond(cNE (), lSlow)) in
             let esD = if esPar esC then
                 ei (ei (ei esC (ALdrImm(0u32, 13u32, 28u32, 72))) (AAddSubImm(true, false, false, 13u32, 13u32, 1))) (AStrImm(0u32, 13u32, 28u32, 72))
               else
                 ei (ei (ei (eAddr esC 12u32 (symStats ())) (ALdrImm(0u32, 13u32, 12u32, 24))) (AAddSubImm(true, false, false, 13u32, 13u32, 1))) (AStrImm(0u32, 13u32, 12u32, 24)) in
-            let esE = ei (ei (ei esD (ALogicImm(false, 0u32, 9u32, 9u32, 0x3ffu64))) (AStrImm(1u32, 9u32, 0u32, -8))) (AB(lDone)) in
+            let esE = ei (ei (ei esD (ALogicImm(false, 0u32, 9u32, 9u32, 0xfffu64))) (AStrImm(1u32, 9u32, 0u32, -8))) (AB(lDone)) in
             el (ei (eMovImm (el esE lSlow) 1u32 (mask as i64)) (ABl(symDropReuse ()))) lDone
           else ei (eMovImm es1 1u32 (mask as i64)) (ABl(symDropReuse ())) in
         emitExpr (eStoreR es2 sl 0u32 tok) sl join (unbox rest) }
@@ -1346,7 +1346,7 @@ private def emitPrinter : EmitSt -> SymTab -> List Decl -> map.Map u32 Unit -> m
                         | None -> acc } }) Nil cs) in
                 let (lDone, es1) = newLbl es in
                 let (lbls, es2) = allocLabels es1 (length built) in
-                let es3 = ei (ei (ei es2 (ALdrImm(0u32, 9u32, 31u32, 16))) (ALdrImm(1u32, 9u32, 9u32, -8))) (ALogicImm(false, 0u32, 9u32, 9u32, 0x3ffu64)) in
+                let es3 = ei (ei (ei es2 (ALdrImm(0u32, 9u32, 31u32, 16))) (ALdrImm(1u32, 9u32, 9u32, -8))) (ALogicImm(false, 0u32, 9u32, 9u32, 0xfffu64)) in
                 let es4 = ei (emitDataPrDisp es3 built lbls) (AB(lDone)) in
                 el (emitDataPrBodies es4 tab printers built lbls lDone) lDone
             | None -> ePrintStr es "<codata>" }
@@ -1435,7 +1435,7 @@ private def emitNullaries : EmitSt -> SymMap -> Array (i64, (i64, u64)) -> i64 -
       let (tag, wb) = arrayGet layouts i in
       let (w, _) = wb in
       if tag >= 0 && w == 0 then
-        let hdr = 0x80000000u64 lor 1024u64 lor layoutTemplate sm i in
+        let hdr = 0x80000000u64 lor 4096u64 lor layoutTemplate sm i in
         emitNullaries (el (emitIt es (IQuad(hdr))) (nullarySym sm i)) sm layouts (i +% 1) n
       else emitNullaries es sm layouts (i +% 1) n
 
@@ -1444,7 +1444,7 @@ private def emitConsts : EmitSt -> SymMap -> Array (i64, List Atom) -> i64 -> i6
     if i >= n then es
     else
       let (lid, ws) = arrayGet consts i in
-      let hdr = 0x80000000u64 lor 1024u64 lor layoutTemplate sm lid in
+      let hdr = 0x80000000u64 lor 4096u64 lor layoutTemplate sm lid in
       let es1 = el (emitIt es (IQuad(hdr))) (constSym sm i) in
       let es2 = foldl (\e a. case a of
         { AStatic(j) -> emitIt e (IQuadSym(constSym sm j, 0))
@@ -1507,15 +1507,15 @@ def emitProgram : SymTab -> List Decl -> Ty -> LProg ->{Diverge, Panic} (i64, Ar
             let es2 = emitIt (el es1 (symGlobalHeapEnd ())) (IQuadSym(symHeap (), nativeHeapSize ())) in
             let es3 = el (emitIt es2 (IAlign(4))) (symMainCtx ()) in
             let es4 = emitIt (emitIt (emitIt (emitIt es3 (IQuad(0u64))) (IQuad(0u64))) (IQuad((-1) as u64))) (IQuad(0u64)) in
-            emitIt (emitIt (emitIt es4 (IQuadSym(symMainCtx (), 80))) (IQuad(0u64))) (IZero(560))
+            emitIt (emitIt (emitIt es4 (IQuadSym(symMainCtx (), 80))) (IQuad(0u64))) (IZero(ctxSize () -% 48))
           else es in
         -- Interned C strings (take sl out linearly so es isn't dupped!)
         let (strList, es) = case es of { EmitSt(its, ns, sm0, sl0, p0, st0) -> (reverse sl0, EmitSt(its, ns, sm0, Nil, p0, st0)) } in
         let es = foldl (\e sb. let (sid, bs) = sb in emitIt (el e sid) (IBytes(bs))) es strList in
         -- BSS section
         let es = emitIt es (ISec(SecBss)) in
-        let es = emitIt es (IZerofill(symFreelists (), 8 *% (maxSmall () +% 1), 3)) in
-        let es = emitIt es (IZerofill(symNofree (), 8 *% (maxSmall () +% 1), 3)) in
+        let es = emitIt es (IZerofill(symFreelists (), 8 *% (maxSmall () +% 1 +% numLargeBins ()), 3)) in
+        let es = emitIt es (IZerofill(symNofree (), 8 *% (maxSmall () +% 1 +% numLargeBins ()), 3)) in
         let es = emitIt es (IZerofill(symStats (), 32, 3)) in
         let es = emitIt es (IZerofill(symHandlers (), 8, 3)) in
         let es = if usesPar then

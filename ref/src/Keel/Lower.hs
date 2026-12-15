@@ -13,7 +13,7 @@
 -- block's layout (which constructor, how many words, which are pointers) in its low half, and
 -- a data block's first narrow field (an integer of at most 32 bits, or a Bool) in its high
 -- half (spec/memory.md). @Box@ is the identity, since data is already behind a pointer.
-module Keel.Lower (Atom (..), Rhs (..), Expr (..), Fun (..), LProg (..), lower, isPtr, enumsOf, enumTy, wideAt, physical, packedBit, packedFrom, reachableFuns, closureRefs, subExprs, usesParallel, arrayLayout, fieldLayouts, optionLayouts, conNumbers, dataLayoutKey, Elem (..), elemKind, elemOf) where
+module Keel.Lower (Atom (..), Rhs (..), Expr (..), Fun (..), LProg (..), lower, isPtr, enumsOf, enumTy, wideAt, physical, packedBit, packedFrom, reachableFuns, closureRefs, subExprs, usesParallel, layoutBits, layoutMask, countShift, countUnit, countMaskMT, countMaskST, countBitsMT, countBitsST, immortalShifted, arrayLayout, fieldLayouts, maxLayouts, numLargeBins, optionLayouts, conNumbers, dataLayoutKey, Elem (..), elemKind, elemOf) where
 
 import Control.Applicative ((<|>))
 import Control.Monad (foldM, forM, forM_, unless, when)
@@ -247,7 +247,7 @@ layoutId field tag n bm = do
   case M.lookup (tag, n, bm) (lsLayouts s) of
     Just i -> pure i
     Nothing -> do
-      let (base, limit, cnt) = if field then (fieldLayouts, 1024, lsFieldN s) else (0, arrayLayout, lsPlainN s)
+      let (base, limit, cnt) = if field then (fieldLayouts, maxLayouts, lsFieldN s) else (0, arrayLayout, lsPlainN s)
           i = base + toInteger cnt
       if i >= limit
         then unsupported "too many block layouts"
@@ -274,11 +274,35 @@ constBlock lid h ws = do
       put s {lsConsts = M.insert key i (lsConsts s)}
       pure (AStatic i)
 
+-- | Header low-word bit layout (spec/memory.md):
+--   bits 0..11  (12 bits): layout id (0..2043 plain, 2044..2047 arrays, 2048..4095 header-field)
+--   bits 12..29 (18 bits): reference count (MT mode; bits 12..30 = 19 bits in ST mode)
+--   bit  30:               MT (multi-threaded) flag
+--   bit  31:               immortal flag
+layoutBits, countShift, countBitsMT, countBitsST :: Int
+layoutBits = 12
+countShift = 12
+countBitsMT = 18
+countBitsST = 19
+
+layoutMask, countUnit, countMaskMT, countMaskST, immortalShifted :: Integer
+layoutMask = 0xfff
+countUnit = 4096
+countMaskMT = 0x3ffff000
+countMaskST = 0x7ffff000
+immortalShifted = 0x80000 -- 0x80000 << 12 == 0x80000000
+
 -- | Arrays' layouts: this one plus 'elemKind'. From 'fieldLayouts' on, layouts whose header
--- holds a field.
-arrayLayout, fieldLayouts :: Integer
-arrayLayout = 508
-fieldLayouts = 512
+-- holds a field. 'maxLayouts' is the exclusive upper bound on layout ids.
+arrayLayout, fieldLayouts, maxLayouts :: Integer
+arrayLayout = 2044
+fieldLayouts = 2048
+maxLayouts = 4096
+
+-- | Number of power-of-two large-block free-list bins (payload sizes 2^7 .. 2^25 words),
+-- stored immediately after the 0..maxSmall small free lists in _keel_freelists / KeelCtx.
+numLargeBins :: Int
+numLargeBins = 19
 
 -- | Where a constructor's fields go: the first narrow one (an integer of at most 32 bits, or a
 -- Bool) in the header word's upper half, the others one word each, in order.
@@ -811,7 +835,7 @@ expr info env tm k = case tm of
       -- without a test; its blocks have different sizes, so no reuse (-1 words).
       defaultAlt b = do
         (body, brTy) <- branch env b
-        pure ((1024, -1, body), brTy)
+        pure ((maxLayouts, -1, body), brTy)
   Box e -> sub e $ \v te -> k v (TBox te)
   Unbox e -> sub e $ \v te -> k v (case te of TBox t -> t; t -> t)
   Pair a b -> sub a $ \va ta -> sub b $ \vb tb -> do

@@ -164,7 +164,7 @@ emitProgram decls mainTy lp@(LProg funs statics mainF _ layouts consts _) = unli
         forM_ fs $ \f -> ins (".quad _kf_" ++ show f)
       tags <- gets gsNullary
       forM_ (S.toList tags) $ \t -> do
-        ins (".quad " ++ show ((1024 .|. templateIdx lIdx t) .|. 0x80000000) ++ "\t\t# header: immortal, layout " ++ show t)
+        ins (".quad " ++ show ((countUnit .|. templateIdx lIdx t) .|. 0x80000000) ++ "\t\t# header: immortal, layout " ++ show t)
         line ("_kn_" ++ show t ++ ":\t\t\t# every constructor without fields with this layout")
       mapM_ line (constData (".quad", ".quad", ".long", ".L") layouts consts)
       -- The words and pointer map of each layout whose header holds a field (spec/memory.md).
@@ -187,9 +187,9 @@ emitProgram decls mainTy lp@(LProg funs statics mainF _ layouts consts _) = unli
       line "\t.bss"
       line "\t.p2align 3"
       line "_keel_freelists:"
-      ins (".zero " ++ show (8 * (maxSmall + 1)))
+      ins (".zero " ++ show (8 * (maxSmall + 1 + numLargeBins)))
       line "_keel_nofree:"
-      ins (".zero " ++ show (8 * (maxSmall + 1)))
+      ins (".zero " ++ show (8 * (maxSmall + 1 + numLargeBins)))
       line "_keel_stats:"
       ins ".zero 32"
       line "_keel_handlers:"
@@ -203,7 +203,7 @@ emitProgram decls mainTy lp@(LProg funs statics mainF _ layouts consts _) = unli
         ins ".quad 0"
         ins ".quad _keel_main_ctx+80"
         ins ".quad 0"
-        ins ".zero 560"
+        ins (".zero " ++ show (ctxSize - 48))
         line "\t.bss"
         line "\t.p2align 3"
         line "_keel_global_heap_ptr:"
@@ -306,17 +306,17 @@ dup slots v = do
       lMt <- newLabel
       ins "test edx, 0x40000000"
       ins ("jnz " ++ lMt)
-      ins "sub edx, 1024"
+      ins ("sub edx, " ++ show countUnit)
       ins "js _keel_panic_rc"
-      ins "add edx, 2048"
+      ins ("add edx, " ++ show (2 * countUnit))
       ins ("mov " ++ mem32 "r11" (-8) ++ ", edx")
       ins ("jmp " ++ lSkip)
       line (lMt ++ ":")
       ins "call _keel_dup_mt"
     else do
-      ins "sub edx, 1024"
+      ins ("sub edx, " ++ show countUnit)
       ins "js _keel_panic_rc"
-      ins "add edx, 2048"
+      ins ("add edx, " ++ show (2 * countUnit))
       ins ("mov " ++ mem32 "r11" (-8) ++ ", edx")
   line (lSkip ++ ":")
 
@@ -370,7 +370,7 @@ expr slots join e = case e of
     labels <- mapM (const newLabel) bs
     atom slots "r11" s
     ins ("mov r11d, " ++ mem32 "r11" (-8))
-    ins "and r11d, 0x3ff" -- the layout, in the header
+    ins ("and r11d, " ++ show layoutMask) -- the layout, in the header
     -- Compare against every layout but the last, whose branch comes first and falls through.
     forM_ (zip (init bs) labels) $ \((tag, _, _), l) -> do
       ins ("cmp r11d, " ++ show tag)
@@ -727,7 +727,7 @@ rhsCode slots rhs = case rhs of
     load' slots "rax" tok
     ins "test rax, rax"
     ins ("jz " ++ lFresh)
-    gets (\st -> 1024 .|. templateIdx (gsLayoutIdx st) lid) >>= li "r9"
+    gets (\st -> countUnit .|. templateIdx (gsLayoutIdx st) lid) >>= li "r9"
     ins ("mov " ++ mem "rax" (-8) ++ ", r9")
     par <- gets gsPar
     ins (if par then "inc qword ptr [r15 + 64]" else "inc qword ptr [rip + _keel_stats + 16]")
@@ -871,7 +871,7 @@ rhsCode slots rhs = case rhs of
         ins "cmp rcx, qword ptr [rax + 8]"
         ins ("jae " ++ lSlow)
         ins "mov edx, dword ptr [rax - 8]"
-        ins "shr edx, 10"
+        ins ("shr edx, " ++ show countShift)
         ins "cmp edx, 1"
         ins ("jne " ++ lSlow)
         ins $ case e of
@@ -1173,7 +1173,7 @@ emitPrinter decls printers lbl t = do
       labels <- mapM (const newLabel) built
       ins ("mov r11, " ++ mem "rsp" 0)
       ins ("mov r11d, " ++ mem32 "r11" (-8))
-      ins "and r11d, 0x3ff"
+      ins ("and r11d, " ++ show layoutMask)
       forM_ (zip built labels) $ \((_, _, lid, _, _), l) -> do
         ins ("cmp r11d, " ++ show lid)
         ins ("je " ++ l)
@@ -1488,7 +1488,7 @@ emitRuntime used = do
 
   R.dropReuse a
 
-  R.arrays a
+  R.arrays a (toInteger maxSmall)
 
   when par $ do
     R.dupMt a
@@ -1546,7 +1546,7 @@ emitRuntime used = do
   when par $ do
     ins "test edx, 0x40000000"
     ins "jnz .L_perform_mt"
-  ins "add edx, 1024"
+  ins ("add edx, " ++ show countUnit)
   ins "mov dword ptr [rax - 8], edx"
   when par $ do
     ins "jmp .L_perform_call"

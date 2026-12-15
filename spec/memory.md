@@ -22,11 +22,11 @@ pairs, closures and codata values are pointers to heap blocks. `Box` is the iden
 
 ```
         ┌──────────────────────────────────────────┐
-  p-8   │ header: layout (bits 0–9)                 │   which constructor, words, pointer map
-        │         count (10–29)                     │   moves by 1024; 0: freed
+  p-8   │ header: layout (bits 0–11)                │   which constructor, words, pointer map
+        │         count (12–29)                     │   moves by 4096; 0: freed
         │         MT (30)                           │   1: shared across threads (atomic RC)
         │         immortal (31)                     │   static blocks, and overflowed counts
-        │         the field, or words (32–39)       │   layouts from 512: a narrow field
+        │         the field, or words (32–39)       │   layouts from 2048: a narrow field
         │         and pointer map (40–55)           │   below: bit i = payload word i
         ├──────────────────────────────────────────┤
   p     │ fields | code pointer                     │
@@ -47,9 +47,9 @@ field layout (`Some` at `i64` and at `i32` are two), and each size and pointer m
 blocks. A `case` compares layout ids. The runtime needs a block's words and pointer map to free
 it: for most layouts the header's high half holds them; a data block whose layout puts its
 first **narrow field** (an integer of at most 32 bits, or a `Bool`) in the high half instead
-gets a layout id from 512 up, and the runtime looks those up in a table. So `Leaf(i32)` is 8
-bytes, the header alone, and `Node(i32, Box T, Box T)` 24. A program may have 510 layouts of
-each kind.
+gets a layout id from 2048 up, and the runtime looks those up in a table. So `Leaf(i32)` is 8
+bytes, the header alone, and `Node(i32, Box T, Box T)` 24. A program may have 2,044 plain
+layouts and 2,048 header-field layouts.
 
 **Packed layouts.** A constructor with two or more pointer fields keeps its word
 fields first and then each pointer in a 4-byte slot holding `(child − block) / 8`, signed: so
@@ -59,17 +59,19 @@ A slot reaches ±16 GB, which covers every heap block and the static blocks: on 
 is a 15 GB zero-fill section next to them, on x86-64 Linux a 14 GB mapping at 1 GB (the
 `-no-pie` binary sits at 4 MB), and RISC-V's heap is 64 MB in the image.
 
-An **array** has layout 508 when its elements are narrow (an integer of 16 or 32 bits, or a
-`Bool`: 4 bytes each, so `Array i32` holds two per word), 509 for other words, 510 when they
-are pointers, and 511 for bytes (`Array u8` and `Array i8`: eight per word, as strings and the
-file and socket buffers use). Its words field is 2 + its capacity's elements in words, capped at 255 (blocks
-that large are never recycled).
+An **array** has layout 2044 when its elements are narrow (an integer of 16 or 32 bits, or a
+`Bool`: 4 bytes each, so `Array i32` holds two per word), 2045 for other words, 2046 when they
+are pointers, and 2047 for bytes (`Array u8` and `Array i8`: eight per word, as strings and the
+file and socket buffers use). Its words field is 2 + its capacity's elements in words, capped at 255
+(for blocks over 64 words, `freeBlock` recomputes the exact size from capacity and kind and recycles
+them through power-of-two size classes).
 
-The **count** has 20 bits (bits 10–29). Bit 30 is the **MT** (multi-threaded) flag, and bit 31
-is **immortal**. A single-threaded count that overflows 2²⁰ − 1 (about 1 million references)
-carries into bit 30 with count 0, which the MT slow path immediately promotes to immortal; an MT
-count that overflows carries directly into bit 31 (immortal). A free block keeps its free-list
-link in its first word, or, with no words, in the header's high half (in words from itself).
+The **count** has 18 bits (bits 12–29; 19 bits in single-threaded builds). Bit 30 is the **MT**
+(multi-threaded) flag, and bit 31 is **immortal**. A single-threaded count that overflows 2¹⁸ − 1
+(262,143 references, or 524,287 when single-threaded) carries into bit 30 with count 0, which the
+MT slow path immediately promotes to immortal; an MT count that overflows carries directly into
+bit 31 (immortal). A free block keeps its free-list link in its first word, or, with no words, in
+the header's high half (in words from itself).
 
 Top-level definitions are static blocks in the data section with an immortal header: counting
 skips them. So is each constructor without fields (`Nil`, `None`, `Leaf`): one static block
@@ -165,8 +167,10 @@ and 100,000 updates with 36 allocations.
 
 ## Runtime
 
-- **Allocation:** blocks up to 64 payload words come from **size-segregated free lists**, then
-  from a bump region (64 MB). Running out is a panic.
+- **Allocation:** blocks up to 64 payload words come from exact **size-segregated free lists**,
+  blocks from 65 to 2²⁵ payload words come from **19 power-of-two size-class free lists**
+  (128 .. 2²⁵ words, stored right after the small lists so arenas bypass them automatically),
+  and misses come from the bump region. Running out is a panic.
 - **Drop:** decrements the count; at zero it drops the children named by the pointer map (an
   array's elements, if they are pointers) and frees the block. The last pointer child is handled by looping instead of recursing, so freeing
   a long list uses constant stack.
@@ -246,11 +250,11 @@ call); known-arity calls (M4) remove them.
 - A block may have at most 16 payload words before its last pointer (the pointer map is
   16 bits); larger blocks are rejected at compile time. Arrays have no such limit.
 - Only a block's first narrow field moves into the header; the others take a word each
-  (packing two `i32` fields into one word is the next step). Counts have 20 bits (bit 30 is
-  the MT flag): a block with more than ~1 million references becomes immortal and leaks.
-- Blocks over 64 words, so arrays of more than 62 elements, are not recycled: a growing array
-  that isn't the last block (or on RISC-V) leaves its smaller copies behind in the bump region. A free list for large blocks (first fit,
-  or size classes by powers of two) is the fix when a program runs out of heap.
+  (packing two `i32` fields into one word is the next step). Counts have 18 bits in MT builds
+  (19 bits in single-threaded builds): a block with more than 262,143 (or 524,287) live
+  references becomes immortal and leaks.
+- Blocks over 2²⁵ payload words (256 MiB on 64-bit targets) are not recycled. Blocks from 65 to
+  2²⁵ words are recycled via 19 power-of-two size classes (`test/memory/large-recycle.kl`).
 - **Real-time code** (`notes.md` §13): a drop can free a whole structure, which takes time
   proportional to its size. Code with timing bounds should use linear values and arenas, where
   the cost is known; reference counting already has the `Alloc` effect for that reason.

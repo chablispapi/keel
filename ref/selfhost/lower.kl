@@ -2,8 +2,8 @@
 -- borrow inference -> Perceus reference counting -> drop specialization (Keel.Lower).
 --
 -- Targets 64-bit ARM64 with uniform 8-byte payload words:
---   layoutId 0..1019  : plain heap block (header bits 32..39 = words, bits 40..55 = ptrMap)
---   layoutId 1020..1023 : arrays (1020 + elemKind: 0=ENarrow, 1=EWord, 2=EPtr, 3=EByte)
+--   layoutId 0..4091  : plain heap block (header bits 32..39 = words, bits 40..55 = ptrMap)
+--   layoutId 4092..4095 : arrays (4092 + elemKind: 0=ENarrow, 1=EWord, 2=EPtr, 3=EByte)
 -- Every IR variable is a sequential i64 (0..N-1), with O(1) Array Bool lookup for pointers.
 
 import std.string
@@ -19,7 +19,7 @@ import mono
 
 data Elem = ENarrow(Bool) | EWord | EPtr | EByte(Bool)
 
-def arrayLayout : Unit -> i64 = \u. 1020
+def arrayLayout : Unit -> i64 = \u. 4092
 
 def elemKind : Elem -> i64 =
   \e. case e of { ENarrow(_) -> 0 | EWord -> 1 | EPtr -> 2 | EByte(_) -> 3 }
@@ -605,7 +605,7 @@ private def lowerCaseAlts : Info -> map.Map u32 (i64, Ty) -> LS -> Atom -> List 
               let (body, brTy) = bty in
               let (st2, rest) = lowerCaseAlts info env st1 ve tys (unbox r) in
               let (rbs, _) = rest in
-              (st2, (Cons((1024, (-1, body)), box rbs), brTy))
+              (st2, (Cons((4096, (-1, body)), box rbs), brTy))
             else case info of
               { Info(_, _, _, _, _, iCons, iParams, _, _, _) ->
                   case map.lookup symCmp c iCons of

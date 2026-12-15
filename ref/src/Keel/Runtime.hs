@@ -4,21 +4,22 @@
 module Keel.Runtime (alloc, dropBlock, dropFields, dropReuse, freeBlock, arenaOpen, arenaClose, arrays, markMt, dupMt, refillSlab, incRef) where
 
 import Control.Monad (unless, when)
+import Data.Bits (shiftL)
 import Keel.Asm
-import Keel.Lower (arrayLayout, fieldLayouts)
+import Keel.Lower (arrayLayout, countBitsMT, countBitsST, countMaskMT, countShift, countUnit, fieldLayouts, immortalShifted, layoutMask, numLargeBins)
 
 -- | The array routines. Payload [length, capacity, elements…]; the layout is arrayLayout plus
 -- the kind: 0 for 4-byte elements, 1 for 8-byte ones, 2 for pointers, 3 for bytes. On RV32 a kind-1
 -- element is two words, its high half in the next argument register. The header's size field
 -- is capacity + 2 words, capped at 255 (larger blocks are never recycled anyway). An update
 -- to an array nothing else references happens in place; otherwise the array is copied first.
-arrays :: Monad m => Asm m -> m ()
-arrays a = do
+arrays :: Monad m => Asm m -> Integer -> m ()
+arrays a maxSmall = do
   arrayAlloc a
   arrayNew a
   arrayClone a
   arraySet a
-  arrayPush a
+  arrayPush a maxSmall
   arrayPop a
   bytesCompare a
 
@@ -35,7 +36,7 @@ arrayAlloc a = do
   call a "_keel_alloc"
   load a Word (T 0) Sp (slot a 0)
   load a Word (T 1) Sp (slot a 1)
-  mov a (T 2) (I (1024 + arrayLayout)) -- count 1, the kind's layout
+  mov a (T 2) (I (countUnit + arrayLayout)) -- count 1, the kind's layout
   op a Add (T 2) (T 2) (R (T 1))
   store a (Half32 False) (T 2) (A 0) (-8)
   load a Word (T 3) Sp (slot a 2) -- its words, capped at 255
@@ -107,30 +108,30 @@ arrayNew a = do
     lSt <- newLabel a
     lMtImm <- newLabel a
     branchBit a False 30 (T 4) (T 3) lSt
-    -- MT element: check ST overflow (count == 0) or large delta (>= 2^20) -> immortalize.
-    mov a (T 3) (I 0x3ffffc00)
+    -- MT element: check ST overflow (count == 0) or large delta (>= 2^countBitsMT) -> immortalize.
+    mov a (T 3) (I countMaskMT)
     op a And (T 3) (T 3) (R (T 4))
     branch a Eq (T 3) (I 0) lMtImm
     op a Sub (T 5) (T 0) (I 1)
     branch a Eq (T 5) (I 0) done
-    mov a (T 3) (I 0x100000)
+    mov a (T 3) (I (1 `shiftL` countBitsMT))
     branch a Geu (T 5) (R (T 3)) lMtImm
-    op a Shl (T 5) (T 5) (I 10)
+    op a Shl (T 5) (T 5) (I (toInteger countShift))
     atomicAdd32 a (T 3) (T 1) (R (T 5)) (T 4) (A 1)
     jump a done
     label a lMtImm
     atomicOr32 a (T 1) 0x80000000 (T 3) (T 4)
     jump a done
     label a lSt
-  op a Shr (T 5) (T 4) (I 10) -- the count
+  op a Shr (T 5) (T 4) (I (toInteger countShift)) -- the count
   op a Add (T 5) (T 5) (R (T 0))
   op a Sub (T 5) (T 5) (I 1)
-  op a And (T 4) (T 4) (I 0x3ff)
-  op a Shr (T 3) (T 5) (I (if usesPar a then 20 else 21))
+  op a And (T 4) (T 4) (I layoutMask)
+  op a Shr (T 3) (T 5) (I (toInteger (if usesPar a then countBitsMT else countBitsST)))
   branch a Eq (T 3) (I 0) counted
-  mov a (T 5) (I 0x200000) -- overflowed: immortal (bit 31 after the shift)
+  mov a (T 5) (I immortalShifted) -- overflowed: immortal (bit 31 after the shift)
   label a counted
-  op a Shl (T 5) (T 5) (I 10)
+  op a Shl (T 5) (T 5) (I (toInteger countShift))
   op a Or (T 4) (T 4) (R (T 5))
   store a (Half32 False) (T 4) (T 1) (-8)
   jump a done
@@ -186,10 +187,10 @@ arrayClone a = do
   jump a copy
   label a copied
   load a (Half32 True) (T 2) (T 0) (-8)
-  op a Shr (T 3) (T 2) (I 10)
+  op a Shr (T 3) (T 2) (I (toInteger countShift))
   op a Sub (T 3) (T 3) (I 1)
   branch a Ne (T 3) (I 0) shared
-  op a And (T 3) (T 2) (I 0x3ff) -- count 0
+  op a And (T 3) (T 2) (I layoutMask) -- count 0
   store a (Half32 False) (T 3) (T 0) (-8)
   inOpenArena a (T 0) (T 3) done -- in an open arena: freed when it closes
   stat a 24 (T 3) (T 4)
@@ -199,7 +200,7 @@ arrayClone a = do
   load a Word (A 0) Sp (slot a 1)
   jump a done
   label a shared
-  op a And (T 3) (T 2) (I 0x3ff)
+  op a And (T 3) (T 2) (I layoutMask)
   mov a (T 4) (I (arrayLayout + 2))
   branch a Ne (T 3) (R (T 4)) dec
   mov a (T 3) (I 0)
@@ -222,7 +223,7 @@ arrayClone a = do
     load a Word (A 0) Sp (slot a 1)
     jump a done
     label a lStDec
-  op a Sub (T 2) (T 2) (I 1024)
+  op a Sub (T 2) (T 2) (I countUnit)
   store a (Half32 False) (T 2) (T 0) (-8)
   label a done
   unframe a 3
@@ -298,8 +299,8 @@ arraySet a = do
 -- half in A 2) → A 0. A full array doubles: in place when it is unique and the last block
 -- before the bump pointer (then nothing lies after it, not even an arena's record), otherwise
 -- into a copy.
-arrayPush :: Monad m => Asm m -> m ()
-arrayPush a = do
+arrayPush :: Monad m => Asm m -> Integer -> m ()
+arrayPush a maxSmall = do
   fn a "_keel_array_push"
   frame a 2
   store a Word (A 1) Sp (slot a 0)
@@ -322,11 +323,13 @@ arrayPush a = do
   label a inPlace
   kindOf a (T 2) (A 0)
   elemWords a (T 4) (T 1) (T 2) (T 3)
+  roundAllocWords a maxSmall (T 4) (T 3) (T 0)
   addScaled a (T 4) (A 0) (T 4) (wordShift a) -- the block's end
   rtAddr a RtHeapPtr (T 5)
   load a Word (T 3) (T 5) 0
   branch a Ne (T 4) (R (T 3)) copy
   elemWords a (T 4) (A 1) (T 2) (T 3)
+  roundAllocWords a maxSmall (T 4) (T 3) (T 0)
   addScaled a (T 3) (A 0) (T 4) (wordShift a)
   load a Word (T 1) (T 5) 8
   branch a Gtu (T 3) (R (T 1)) (if usesPar a then copy else "_keel_panic_oom")
@@ -482,16 +485,36 @@ bytesCompare a = do
 kindOf :: Monad m => Asm m -> Reg -> Reg -> m ()
 kindOf a d b = do
   load a (Half32 False) d b (-8)
-  op a And d d (I 0x3ff)
+  op a And d d (I layoutMask)
   op a Sub d d (I arrayLayout)
 
 -- | To @l@ when the block in @b@ has a count of exactly 1 (uses @t@).
 unique :: Monad m => Asm m -> Reg -> Reg -> String -> m ()
 unique a t b l = do
   load a (Half32 False) t b (-8)
-  op a Shr t t (I 10)
+  op a Shr t t (I (toInteger countShift))
   op a Sub t t (I 1)
   branch a Eq t (I 0) l
+
+-- | Round payload words in @d@ up to the power-of-two allocation size used by '_keel_alloc'
+-- when @d > maxSmall@ and within the largest recyclable bin (uses @t1@, @t2@).
+roundAllocWords :: Monad m => Asm m -> Integer -> Reg -> Reg -> Reg -> m ()
+roundAllocWords a maxSmall d t1 t2 = do
+  lLoop <- newLabel a
+  lSet <- newLabel a
+  lDone <- newLabel a
+  mov a t1 (I maxSmall)
+  branch a Leu d (R t1) lDone
+  mov a t2 (I ((maxSmall * 2) `shiftL` (numLargeBins - 1)))
+  branch a Gtu d (R t2) lDone
+  mov a t1 (I (maxSmall * 2))
+  label a lLoop
+  branch a Leu d (R t1) lSet
+  op a Shl t1 t1 (I 1)
+  jump a lLoop
+  label a lSet
+  mov a d (R t1)
+  label a lDone
 
 -- | An array's payload words for @n@ elements of kind @k@ into @d@ (≠ k, t; t ≠ n): 2 + the
 -- elements, rounded up to words.
@@ -546,7 +569,7 @@ alloc :: Monad m => Asm m -> Integer -> m ()
 alloc a maxSmall = do
   fn a "_keel_alloc"
   mov a (T 0) (I maxSmall)
-  branch a Gtu (A 0) (R (T 0)) bump
+  branch a Gtu (A 0) (R (T 0)) large
   rtLoad a RtFl (T 0) -- the free lists, or an empty table while an arena is open
   loadIx a (T 1) (T 0) (A 0) 3
   branch a Eq (T 1) (I 0) bump
@@ -555,6 +578,31 @@ alloc a maxSmall = do
   label a pop
   storeIx a (T 2) (T 0) (A 0) 3 (T 3)
   stat a 8 (T 2) (T 3)
+  jump a header
+  -- Blocks over maxSmall words use power-of-two size classes (128 .. 2^25 words), stored right
+  -- after the small free lists in RtFl (so arenas disable them automatically via _keel_nofree).
+  label a large
+  mov a (T 0) (I (maxSmall + 1))
+  mov a (T 1) (I (maxSmall * 2))
+  mov a (T 2) (I (maxSmall + 1 + toInteger numLargeBins))
+  label a largeLoop
+  branch a Leu (A 0) (R (T 1)) largeFound
+  op a Shl (T 1) (T 1) (I 1)
+  op a Add (T 0) (T 0) (I 1)
+  branch a Ltu (T 0) (R (T 2)) largeLoop
+  jump a bump -- larger than the biggest bin: bump exact size
+  label a largeFound
+  rtLoad a RtFl (T 2)
+  loadIx a (T 3) (T 2) (T 0) 3
+  branch a Ne (T 3) (I 0) largeHit
+  mov a (A 0) (R (T 1)) -- bump the rounded power-of-two size so freeBlock recycles it
+  jump a bump
+  label a largeHit
+  mov a (A 0) (R (T 3)) -- save popped block in A 0, freeing T 3 for storeIx/stat
+  load a Word (T 1) (A 0) 0
+  storeIx a (T 1) (T 2) (T 0) 3 (T 3)
+  stat a 8 (T 2) (T 3)
+  mov a (T 1) (R (A 0))
   jump a header
   label a bump
   rtAddr a RtHeapPtr (T 0)
@@ -567,7 +615,7 @@ alloc a maxSmall = do
   op a Add (T 1) (T 1) (I 8)
   stat a 0 (T 2) (T 3)
   label a header
-  op a Or (T 2) (A 1) (I 1024) -- count 1
+  op a Or (T 2) (A 1) (I countUnit) -- count 1
   store a Word (T 2) (T 1) (-8)
   when (wordBytes a == 4) $ store a Word (A 2) (T 1) (-4)
   mov a (A 0) (R (T 1))
@@ -590,6 +638,10 @@ alloc a maxSmall = do
     unframe a 2
     jump a bump
   where
+    large = local a "alloc_large"
+    largeLoop = local a "alloc_lloop"
+    largeFound = local a "alloc_lfound"
+    largeHit = local a "alloc_lhit"
     bump = local a "alloc_bump"
     pop = local a "alloc_pop"
     header = local a "alloc_header"
@@ -615,7 +667,7 @@ dropBlock a = do
   inOpenArena a (A 0) (T 1) done -- in an open arena: freed when it closes
   stat a 24 (T 1) (T 2)
   store a Word (A 0) Sp (slot a 0)
-  op a And (T 2) (T 0) (I 0x3ff) -- the layout
+  op a And (T 2) (T 0) (I layoutMask) -- the layout
   mov a (T 1) (I arrayLayout)
   branch a Geu (T 2) (R (T 1)) special
   headerMap a (T 0) (A 0)
@@ -683,32 +735,32 @@ dropBlock a = do
       when (usesPar a) $ do
         lMt <- newLabel a
         branchBit a True 30 (T 0) (T 1) lMt
-        op a Shr (T 1) (T 0) (I 10)
+        op a Shr (T 1) (T 0) (I (toInteger countShift))
         branch a Eq (T 1) (I 0) "_keel_panic_rc"
-        op a Sub (T 0) (T 0) (I 1024)
+        op a Sub (T 0) (T 0) (I countUnit)
         store a (Half32 False) (T 0) (A 0) (-8)
-        op a Shr (T 1) (T 0) (I 10)
+        op a Shr (T 1) (T 0) (I (toInteger countShift))
         branch a Ne (T 1) (I 0) out
         jump a lZero
         label a lMt
-        mov a (T 1) (I 0x3ffffc00)
+        mov a (T 1) (I countMaskMT)
         op a And (T 1) (T 1) (R (T 0))
         branch a Eq (T 1) (I 0) out -- ST overflowed into bit 30: immortal
-        atomicAdd32 a (T 0) (A 0) (I (-1024)) (T 1) (T 2)
-        mov a (T 1) (I 0x3ffffc00)
+        atomicAdd32 a (T 0) (A 0) (I (negate countUnit)) (T 1) (T 2)
+        mov a (T 1) (I countMaskMT)
         op a And (T 1) (T 1) (R (T 0))
-        op a Shr (T 1) (T 1) (I 10)
+        op a Shr (T 1) (T 1) (I (toInteger countShift))
         branch a Eq (T 1) (I 0) "_keel_panic_rc"
         op a Sub (T 1) (T 1) (I 1)
         branch a Ne (T 1) (I 0) out
-        op a And (T 0) (T 0) (I 0x3ff)
+        op a And (T 0) (T 0) (I layoutMask)
         store a (Half32 False) (T 0) (A 0) (-8)
       unless (usesPar a) $ do
-        op a Shr (T 1) (T 0) (I 10)
+        op a Shr (T 1) (T 0) (I (toInteger countShift))
         branch a Eq (T 1) (I 0) "_keel_panic_rc" -- the count was 0: a freed block
-        op a Sub (T 0) (T 0) (I 1024)
+        op a Sub (T 0) (T 0) (I countUnit)
         store a (Half32 False) (T 0) (A 0) (-8)
-        op a Shr (T 1) (T 0) (I 10)
+        op a Shr (T 1) (T 0) (I (toInteger countShift))
         branch a Ne (T 1) (I 0) out
       label a lZero
     top = local a "drop_top"
@@ -736,32 +788,32 @@ dropFields a = do
   when (usesPar a) $ do
     lMt <- newLabel a
     branchBit a True 30 (T 0) (T 1) lMt
-    op a Shr (T 1) (T 0) (I 10)
+    op a Shr (T 1) (T 0) (I (toInteger countShift))
     branch a Eq (T 1) (I 0) "_keel_panic_rc"
-    op a Sub (T 0) (T 0) (I 1024)
+    op a Sub (T 0) (T 0) (I countUnit)
     store a (Half32 False) (T 0) (A 0) (-8)
-    op a Shr (T 1) (T 0) (I 10)
+    op a Shr (T 1) (T 0) (I (toInteger countShift))
     branch a Ne (T 1) (I 0) dupMask -- shared
     jump a uniquePath
     label a lMt
-    mov a (T 1) (I 0x3ffffc00)
+    mov a (T 1) (I countMaskMT)
     op a And (T 1) (T 1) (R (T 0))
     branch a Eq (T 1) (I 0) dupMask -- ST overflowed: immortal
-    atomicAdd32 a (T 0) (A 0) (I (-1024)) (T 1) (T 2)
-    mov a (T 1) (I 0x3ffffc00)
+    atomicAdd32 a (T 0) (A 0) (I (negate countUnit)) (T 1) (T 2)
+    mov a (T 1) (I countMaskMT)
     op a And (T 1) (T 1) (R (T 0))
-    op a Shr (T 1) (T 1) (I 10)
+    op a Shr (T 1) (T 1) (I (toInteger countShift))
     branch a Eq (T 1) (I 0) "_keel_panic_rc"
     op a Sub (T 1) (T 1) (I 1)
     branch a Ne (T 1) (I 0) dupMask -- still shared
-    op a And (T 0) (T 0) (I 0x3ff)
+    op a And (T 0) (T 0) (I layoutMask)
     store a (Half32 False) (T 0) (A 0) (-8)
   unless (usesPar a) $ do
-    op a Shr (T 1) (T 0) (I 10)
+    op a Shr (T 1) (T 0) (I (toInteger countShift))
     branch a Eq (T 1) (I 0) "_keel_panic_rc"
-    op a Sub (T 0) (T 0) (I 1024)
+    op a Sub (T 0) (T 0) (I countUnit)
     store a (Half32 False) (T 0) (A 0) (-8)
-    op a Shr (T 1) (T 0) (I 10)
+    op a Shr (T 1) (T 0) (I (toInteger countShift))
     branch a Ne (T 1) (I 0) dupMask -- shared
   -- Unique (count reached 0).
   label a uniquePath
@@ -842,7 +894,7 @@ dropReuse a = do
   frame a 3
   load a (Half32 True) (T 0) (A 0) (-8)
   branch a Lts (T 0) (I 0) none -- immortal
-  op a Shr (T 1) (T 0) (I 10)
+  op a Shr (T 1) (T 0) (I (toInteger countShift))
   branch a Eq (T 1) (I 0) "_keel_panic_rc"
   op a Sub (T 1) (T 1) (I 1)
   branch a Ne (T 1) (I 0) shared
@@ -866,29 +918,29 @@ dropReuse a = do
   label a dropped
   load a Word (A 0) Sp (slot a 0)
   load a (Half32 False) (T 0) (A 0) (-8)
-  op a And (T 0) (T 0) (I 0x3ff) -- count 0 until reused
+  op a And (T 0) (T 0) (I layoutMask) -- count 0 until reused
   store a (Half32 False) (T 0) (A 0) (-8)
   jump a done
   label a shared
   when (usesPar a) $ do
     lStShared <- newLabel a
     branchBit a False 30 (T 0) (T 1) lStShared
-    mov a (T 1) (I 0x3ffffc00)
+    mov a (T 1) (I countMaskMT)
     op a And (T 1) (T 1) (R (T 0))
     branch a Eq (T 1) (I 0) none -- ST overflowed: immortal
-    atomicAdd32 a (T 0) (A 0) (I (-1024)) (T 1) (T 2)
-    mov a (T 1) (I 0x3ffffc00)
+    atomicAdd32 a (T 0) (A 0) (I (negate countUnit)) (T 1) (T 2)
+    mov a (T 1) (I countMaskMT)
     op a And (T 1) (T 1) (R (T 0))
-    op a Shr (T 1) (T 1) (I 10)
+    op a Shr (T 1) (T 1) (I (toInteger countShift))
     branch a Eq (T 1) (I 0) "_keel_panic_rc"
     op a Sub (T 1) (T 1) (I 1)
     branch a Ne (T 1) (I 0) none -- still shared
     -- MT block just became uniquely owned by this thread: clear bit 30 and reuse it!
-    op a And (T 0) (T 0) (I 0x3ff)
+    op a And (T 0) (T 0) (I layoutMask)
     store a (Half32 False) (T 0) (A 0) (-8)
     jump a uniquePath
     label a lStShared
-  op a Sub (T 0) (T 0) (I 1024)
+  op a Sub (T 0) (T 0) (I countUnit)
   store a (Half32 False) (T 0) (A 0) (-8)
   -- The block keeps its references: duplicate the fields taken over.
   label a none
@@ -990,14 +1042,40 @@ freeBlock a maxSmall = do
   addScaled a (T 3) (T 2) (T 1) 2
   load a Byte (T 0) (T 3) 0
   label a size
-  mov a (T 1) (I maxSmall)
-  branch a Gtu (T 0) (R (T 1)) done -- ponytail: large blocks are not recycled
+  mov a (T 2) (I maxSmall)
+  branch a Gtu (T 0) (R (T 2)) large
   rtAddr a RtFreelists (T 1)
   loadIx a (T 2) (T 1) (T 0) 3
   branch a Eq (T 0) (I 0) link0
   store a Word (T 2) (A 0) 0 -- the link, in the first word
   storeIx a (A 0) (T 1) (T 0) 3 (T 3)
   label a done
+  ret a
+  -- Large blocks (> maxSmall words): only arrays exceed maxSmall; recompute payload words
+  -- from capacity and element kind, then push onto the matching power-of-two bin.
+  label a large
+  op a And (T 1) (T 1) (I layoutMask)
+  mov a (T 2) (I arrayLayout)
+  branch a Ltu (T 1) (R (T 2)) done
+  mov a (T 2) (I fieldLayouts)
+  branch a Geu (T 1) (R (T 2)) done
+  op a Sub (T 1) (T 1) (I arrayLayout) -- T 1 = elemKind (0..3)
+  load a Word (T 0) (A 0) (wordBytes a) -- T 0 = capacity
+  elemWords a (T 0) (T 0) (T 1) (T 2) -- T 0 = exact payload words
+  mov a (T 1) (I (maxSmall + 1))
+  mov a (T 2) (I (maxSmall * 2))
+  mov a (T 3) (I (maxSmall + 1 + toInteger numLargeBins))
+  label a largeLoop
+  branch a Leu (T 0) (R (T 2)) pushLarge
+  op a Shl (T 2) (T 2) (I 1)
+  op a Add (T 1) (T 1) (I 1)
+  branch a Ltu (T 1) (R (T 3)) largeLoop
+  ret a
+  label a pushLarge
+  rtAddr a RtFreelists (T 0)
+  loadIx a (T 2) (T 0) (T 1) 3
+  store a Word (T 2) (A 0) 0
+  storeIx a (A 0) (T 0) (T 1) 3 (T 3)
   ret a
   -- A block of no words: the link in its header's high half, in words from it (0: none).
   label a link0
@@ -1011,6 +1089,9 @@ freeBlock a maxSmall = do
   where
     size = local a "free_size"
     done = local a "free_ret"
+    large = local a "free_large"
+    largeLoop = local a "free_lloop"
+    pushLarge = local a "free_lpush"
     link0 = local a "free_link0"
     link = local a "free_link"
 
@@ -1121,19 +1202,19 @@ incRef a b t0 t1 t2 = do
     lMt <- newLabel a
     lImm <- newLabel a
     branchBit a True 30 t0 t1 lMt
-    op a Add t0 t0 (I 1024)
+    op a Add t0 t0 (I countUnit)
     store a (Half32 False) t0 b (-8)
     jump a lDone
     label a lMt
-    mov a t1 (I 0x3ffffc00)
+    mov a t1 (I countMaskMT)
     op a And t1 t1 (R t0)
     branch a Eq t1 (I 0) lImm
-    atomicAdd32 a t0 b (I 1024) t1 t2
+    atomicAdd32 a t0 b (I countUnit) t1 t2
     jump a lDone
     label a lImm
     atomicOr32 a b 0x80000000 t1 t2
   unless (usesPar a) $ do
-    op a Add t0 t0 (I 1024)
+    op a Add t0 t0 (I countUnit)
     store a (Half32 False) t0 b (-8)
   label a lDone
 
@@ -1143,10 +1224,10 @@ dupMt :: Monad m => Asm m -> m ()
 dupMt a = do
   fn a "_keel_dup_mt"
   load a (Half32 False) (T 0) (T 3) (-8)
-  mov a (T 1) (I 0x3ffffc00)
+  mov a (T 1) (I countMaskMT)
   op a And (T 1) (T 1) (R (T 0))
   branch a Eq (T 1) (I 0) imm
-  atomicAdd32 a (T 0) (T 3) (I 1024) (T 1) (T 2)
+  atomicAdd32 a (T 0) (T 3) (I countUnit) (T 1) (T 2)
   ret a
   label a imm
   atomicOr32 a (T 3) 0x80000000 (T 1) (T 2)
@@ -1175,7 +1256,7 @@ markMt a = do
   op a Or (T 1) (T 1) (R (T 0))
   store a (Half32 False) (T 1) (A 0) (-8)
   store a Word (A 0) Sp (slot a 0)
-  op a And (T 2) (T 0) (I 0x3ff) -- the layout
+  op a And (T 2) (T 0) (I layoutMask) -- the layout
   mov a (T 1) (I arrayLayout)
   branch a Geu (T 2) (R (T 1)) special
   headerMap a (T 0) (A 0)

@@ -310,6 +310,8 @@ exampleFiles =
   , ("test/memory/packed.kl", (Just "(13144, Node(1, box Leaf, box Node(2, box Leaf, box Leaf)))", ""))
   , ("test/memory/reuse-fast-panic.kl", (Nothing, "1\n2147483647\n"))
   , ("test/memory/array-grow.kl", (Just "4485076", ""))
+  , ("test/memory/large-recycle.kl", (Just "17060", ""))
+  , ("test/memory/many-layouts.kl", (Just "151525", ""))
   , ("test/memory/narrow.kl", (Just "6148567732", ""))
   , ("test/memory/bytes.kl", (Just "([250, 250, 250, 250, 255], ([1, 250, 250, 250], [-128, 127, -1]))", "37522\n300\n2006\n-2\n"))
   , ("test/memory/enums.kl", (Just "(Cell(Red, 42, Green, box Cons(Red, box Cons(Blue, box Cons(Blue, box Nil)))), ([Green, Blue], Greater))", "127\n"))
@@ -1008,7 +1010,7 @@ reuseChecks dir = do
         pure $ case runs of
           [Right off, Right on] -> ["FAIL reuse baseline: " ++ path ++ ": " ++ show off ++ " /= " ++ show on | off /= on]
           _ -> ["FAIL reuse baseline: " ++ path ++ ": " ++ show runs]
-  headers <- fmap concat $ forM [("zero", "and w9, w9, #0x3ff", ExitFailure 101, Nothing), ("immortal", "orr w9, w9, #0x80000000", ExitSuccess, Just 1)] $ \(name, change, expectedCode, expectedLive) -> do
+  headers <- fmap concat $ forM [("zero", "and w9, w9, #" ++ show L.layoutMask, ExitFailure 101, Nothing), ("immortal", "orr w9, w9, #0x80000000", ExitSuccess, Just 1)] $ \(name, change, expectedCode, expectedLive) -> do
     -- Malformed zero counts and saturated immortal counts cannot be constructed by normal
     -- small source programs. Inject just the header change right after _kf_0's prologue
     -- (while x1 still holds p).
@@ -1037,7 +1039,7 @@ reuseChecks dir = do
           environment <- getEnvironment
           Right <$> readCreateProcessWithExitCode ((proc base []) {env = Just (("KEEL_STATS", "1") : environment)}) ""
     paths = ["test/memory/reuse-fast.kl", "test/memory/reuse-fast-panic.kl", "test/memory/reuse-branches.kl", "test/memory/narrow.kl"]
-    layouts = M.fromList [((0, 2, 3), 1), ((1, 2, 3), 512)]
+    layouts = M.fromList [((0, 2, 3), 1), ((1, 2, 3), L.fieldLayouts)]
     reuse mask = L.DropReuse "p" mask "token" (L.Ret (L.AInt 0))
     branch tag b = L.BindCase "r" (L.AVar "p") [(tag, 2, b)] (L.Ret (L.AInt 0))
     body e = unlines . takeWhile (not . isPrefixOf "\t.globl _main") . lines $
@@ -1060,7 +1062,7 @@ reuseChecks dir = do
       [ "FAIL reuse assembly: " ++ name
       | (name, e, expected) <-
           [ ("full transfer", branch 1 (reuse 3), True)
-          , ("narrow-header full transfer", branch 512 (reuse 3), True)
+          , ("narrow-header full transfer", branch L.fieldLayouts (reuse 3), True)
           , ("partial transfer", branch 1 (reuse 1), False)
           , ("unknown layout", branch 7 (reuse 3), False)
           , ("no case fact", reuse 3, False)
@@ -1068,7 +1070,7 @@ reuseChecks dir = do
           , ("consumed parent loses fact", branch 1 (L.Drop "p" 0 (reuse 3)), False)
           ]
       , let asm = body e
-      , ("\tlsr w10, w9, #10" `isInfixOf` asm) /= expected
+      , (("\tlsr w10, w9, #" ++ show L.countShift) `isInfixOf` asm) /= expected
           || not ("\tbl _keel_drop_reuse" `isInfixOf` asm)
           || (expected && not (callFreeFastPath asm))
       ]

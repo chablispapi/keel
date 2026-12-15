@@ -1,0 +1,1173 @@
+-- More than 512 distinct block layouts (Phase 1: 12-bit layout ids).
+
+data Many =
+  L0(i64) | L1(i64) | L2(i64) | L3(i64) | L4(i64) | L5(i64) | L6(i64) | L7(i64) | L8(i64) | L9(i64)
+  | L10(i64) | L11(i64) | L12(i64) | L13(i64) | L14(i64) | L15(i64) | L16(i64) | L17(i64) | L18(i64) | L19(i64)
+  | L20(i64) | L21(i64) | L22(i64) | L23(i64) | L24(i64) | L25(i64) | L26(i64) | L27(i64) | L28(i64) | L29(i64)
+  | L30(i64) | L31(i64) | L32(i64) | L33(i64) | L34(i64) | L35(i64) | L36(i64) | L37(i64) | L38(i64) | L39(i64)
+  | L40(i64) | L41(i64) | L42(i64) | L43(i64) | L44(i64) | L45(i64) | L46(i64) | L47(i64) | L48(i64) | L49(i64)
+  | L50(i64) | L51(i64) | L52(i64) | L53(i64) | L54(i64) | L55(i64) | L56(i64) | L57(i64) | L58(i64) | L59(i64)
+  | L60(i64) | L61(i64) | L62(i64) | L63(i64) | L64(i64) | L65(i64) | L66(i64) | L67(i64) | L68(i64) | L69(i64)
+  | L70(i64) | L71(i64) | L72(i64) | L73(i64) | L74(i64) | L75(i64) | L76(i64) | L77(i64) | L78(i64) | L79(i64)
+  | L80(i64) | L81(i64) | L82(i64) | L83(i64) | L84(i64) | L85(i64) | L86(i64) | L87(i64) | L88(i64) | L89(i64)
+  | L90(i64) | L91(i64) | L92(i64) | L93(i64) | L94(i64) | L95(i64) | L96(i64) | L97(i64) | L98(i64) | L99(i64)
+  | L100(i64) | L101(i64) | L102(i64) | L103(i64) | L104(i64) | L105(i64) | L106(i64) | L107(i64) | L108(i64) | L109(i64)
+  | L110(i64) | L111(i64) | L112(i64) | L113(i64) | L114(i64) | L115(i64) | L116(i64) | L117(i64) | L118(i64) | L119(i64)
+  | L120(i64) | L121(i64) | L122(i64) | L123(i64) | L124(i64) | L125(i64) | L126(i64) | L127(i64) | L128(i64) | L129(i64)
+  | L130(i64) | L131(i64) | L132(i64) | L133(i64) | L134(i64) | L135(i64) | L136(i64) | L137(i64) | L138(i64) | L139(i64)
+  | L140(i64) | L141(i64) | L142(i64) | L143(i64) | L144(i64) | L145(i64) | L146(i64) | L147(i64) | L148(i64) | L149(i64)
+  | L150(i64) | L151(i64) | L152(i64) | L153(i64) | L154(i64) | L155(i64) | L156(i64) | L157(i64) | L158(i64) | L159(i64)
+  | L160(i64) | L161(i64) | L162(i64) | L163(i64) | L164(i64) | L165(i64) | L166(i64) | L167(i64) | L168(i64) | L169(i64)
+  | L170(i64) | L171(i64) | L172(i64) | L173(i64) | L174(i64) | L175(i64) | L176(i64) | L177(i64) | L178(i64) | L179(i64)
+  | L180(i64) | L181(i64) | L182(i64) | L183(i64) | L184(i64) | L185(i64) | L186(i64) | L187(i64) | L188(i64) | L189(i64)
+  | L190(i64) | L191(i64) | L192(i64) | L193(i64) | L194(i64) | L195(i64) | L196(i64) | L197(i64) | L198(i64) | L199(i64)
+  | L200(i64) | L201(i64) | L202(i64) | L203(i64) | L204(i64) | L205(i64) | L206(i64) | L207(i64) | L208(i64) | L209(i64)
+  | L210(i64) | L211(i64) | L212(i64) | L213(i64) | L214(i64) | L215(i64) | L216(i64) | L217(i64) | L218(i64) | L219(i64)
+  | L220(i64) | L221(i64) | L222(i64) | L223(i64) | L224(i64) | L225(i64) | L226(i64) | L227(i64) | L228(i64) | L229(i64)
+  | L230(i64) | L231(i64) | L232(i64) | L233(i64) | L234(i64) | L235(i64) | L236(i64) | L237(i64) | L238(i64) | L239(i64)
+  | L240(i64) | L241(i64) | L242(i64) | L243(i64) | L244(i64) | L245(i64) | L246(i64) | L247(i64) | L248(i64) | L249(i64)
+  | L250(i64) | L251(i64) | L252(i64) | L253(i64) | L254(i64) | L255(i64) | L256(i64) | L257(i64) | L258(i64) | L259(i64)
+  | L260(i64) | L261(i64) | L262(i64) | L263(i64) | L264(i64) | L265(i64) | L266(i64) | L267(i64) | L268(i64) | L269(i64)
+  | L270(i64) | L271(i64) | L272(i64) | L273(i64) | L274(i64) | L275(i64) | L276(i64) | L277(i64) | L278(i64) | L279(i64)
+  | L280(i64) | L281(i64) | L282(i64) | L283(i64) | L284(i64) | L285(i64) | L286(i64) | L287(i64) | L288(i64) | L289(i64)
+  | L290(i64) | L291(i64) | L292(i64) | L293(i64) | L294(i64) | L295(i64) | L296(i64) | L297(i64) | L298(i64) | L299(i64)
+  | L300(i64) | L301(i64) | L302(i64) | L303(i64) | L304(i64) | L305(i64) | L306(i64) | L307(i64) | L308(i64) | L309(i64)
+  | L310(i64) | L311(i64) | L312(i64) | L313(i64) | L314(i64) | L315(i64) | L316(i64) | L317(i64) | L318(i64) | L319(i64)
+  | L320(i64) | L321(i64) | L322(i64) | L323(i64) | L324(i64) | L325(i64) | L326(i64) | L327(i64) | L328(i64) | L329(i64)
+  | L330(i64) | L331(i64) | L332(i64) | L333(i64) | L334(i64) | L335(i64) | L336(i64) | L337(i64) | L338(i64) | L339(i64)
+  | L340(i64) | L341(i64) | L342(i64) | L343(i64) | L344(i64) | L345(i64) | L346(i64) | L347(i64) | L348(i64) | L349(i64)
+  | L350(i64) | L351(i64) | L352(i64) | L353(i64) | L354(i64) | L355(i64) | L356(i64) | L357(i64) | L358(i64) | L359(i64)
+  | L360(i64) | L361(i64) | L362(i64) | L363(i64) | L364(i64) | L365(i64) | L366(i64) | L367(i64) | L368(i64) | L369(i64)
+  | L370(i64) | L371(i64) | L372(i64) | L373(i64) | L374(i64) | L375(i64) | L376(i64) | L377(i64) | L378(i64) | L379(i64)
+  | L380(i64) | L381(i64) | L382(i64) | L383(i64) | L384(i64) | L385(i64) | L386(i64) | L387(i64) | L388(i64) | L389(i64)
+  | L390(i64) | L391(i64) | L392(i64) | L393(i64) | L394(i64) | L395(i64) | L396(i64) | L397(i64) | L398(i64) | L399(i64)
+  | L400(i64) | L401(i64) | L402(i64) | L403(i64) | L404(i64) | L405(i64) | L406(i64) | L407(i64) | L408(i64) | L409(i64)
+  | L410(i64) | L411(i64) | L412(i64) | L413(i64) | L414(i64) | L415(i64) | L416(i64) | L417(i64) | L418(i64) | L419(i64)
+  | L420(i64) | L421(i64) | L422(i64) | L423(i64) | L424(i64) | L425(i64) | L426(i64) | L427(i64) | L428(i64) | L429(i64)
+  | L430(i64) | L431(i64) | L432(i64) | L433(i64) | L434(i64) | L435(i64) | L436(i64) | L437(i64) | L438(i64) | L439(i64)
+  | L440(i64) | L441(i64) | L442(i64) | L443(i64) | L444(i64) | L445(i64) | L446(i64) | L447(i64) | L448(i64) | L449(i64)
+  | L450(i64) | L451(i64) | L452(i64) | L453(i64) | L454(i64) | L455(i64) | L456(i64) | L457(i64) | L458(i64) | L459(i64)
+  | L460(i64) | L461(i64) | L462(i64) | L463(i64) | L464(i64) | L465(i64) | L466(i64) | L467(i64) | L468(i64) | L469(i64)
+  | L470(i64) | L471(i64) | L472(i64) | L473(i64) | L474(i64) | L475(i64) | L476(i64) | L477(i64) | L478(i64) | L479(i64)
+  | L480(i64) | L481(i64) | L482(i64) | L483(i64) | L484(i64) | L485(i64) | L486(i64) | L487(i64) | L488(i64) | L489(i64)
+  | L490(i64) | L491(i64) | L492(i64) | L493(i64) | L494(i64) | L495(i64) | L496(i64) | L497(i64) | L498(i64) | L499(i64)
+  | L500(i64) | L501(i64) | L502(i64) | L503(i64) | L504(i64) | L505(i64) | L506(i64) | L507(i64) | L508(i64) | L509(i64)
+  | L510(i64) | L511(i64) | L512(i64) | L513(i64) | L514(i64) | L515(i64) | L516(i64) | L517(i64) | L518(i64) | L519(i64)
+  | L520(i64) | L521(i64) | L522(i64) | L523(i64) | L524(i64) | L525(i64) | L526(i64) | L527(i64) | L528(i64) | L529(i64)
+  | L530(i64) | L531(i64) | L532(i64) | L533(i64) | L534(i64) | L535(i64) | L536(i64) | L537(i64) | L538(i64) | L539(i64)
+  | L540(i64) | L541(i64) | L542(i64) | L543(i64) | L544(i64) | L545(i64) | L546(i64) | L547(i64) | L548(i64) | L549(i64)
+
+def tagVal : Many -> i64 = \m. case m of
+  { L0(x) -> x
+  | L1(x) -> x +% 1
+  | L2(x) -> x +% 2
+  | L3(x) -> x +% 3
+  | L4(x) -> x +% 4
+  | L5(x) -> x +% 5
+  | L6(x) -> x +% 6
+  | L7(x) -> x +% 7
+  | L8(x) -> x +% 8
+  | L9(x) -> x +% 9
+  | L10(x) -> x +% 10
+  | L11(x) -> x +% 11
+  | L12(x) -> x +% 12
+  | L13(x) -> x +% 13
+  | L14(x) -> x +% 14
+  | L15(x) -> x +% 15
+  | L16(x) -> x +% 16
+  | L17(x) -> x +% 17
+  | L18(x) -> x +% 18
+  | L19(x) -> x +% 19
+  | L20(x) -> x +% 20
+  | L21(x) -> x +% 21
+  | L22(x) -> x +% 22
+  | L23(x) -> x +% 23
+  | L24(x) -> x +% 24
+  | L25(x) -> x +% 25
+  | L26(x) -> x +% 26
+  | L27(x) -> x +% 27
+  | L28(x) -> x +% 28
+  | L29(x) -> x +% 29
+  | L30(x) -> x +% 30
+  | L31(x) -> x +% 31
+  | L32(x) -> x +% 32
+  | L33(x) -> x +% 33
+  | L34(x) -> x +% 34
+  | L35(x) -> x +% 35
+  | L36(x) -> x +% 36
+  | L37(x) -> x +% 37
+  | L38(x) -> x +% 38
+  | L39(x) -> x +% 39
+  | L40(x) -> x +% 40
+  | L41(x) -> x +% 41
+  | L42(x) -> x +% 42
+  | L43(x) -> x +% 43
+  | L44(x) -> x +% 44
+  | L45(x) -> x +% 45
+  | L46(x) -> x +% 46
+  | L47(x) -> x +% 47
+  | L48(x) -> x +% 48
+  | L49(x) -> x +% 49
+  | L50(x) -> x +% 50
+  | L51(x) -> x +% 51
+  | L52(x) -> x +% 52
+  | L53(x) -> x +% 53
+  | L54(x) -> x +% 54
+  | L55(x) -> x +% 55
+  | L56(x) -> x +% 56
+  | L57(x) -> x +% 57
+  | L58(x) -> x +% 58
+  | L59(x) -> x +% 59
+  | L60(x) -> x +% 60
+  | L61(x) -> x +% 61
+  | L62(x) -> x +% 62
+  | L63(x) -> x +% 63
+  | L64(x) -> x +% 64
+  | L65(x) -> x +% 65
+  | L66(x) -> x +% 66
+  | L67(x) -> x +% 67
+  | L68(x) -> x +% 68
+  | L69(x) -> x +% 69
+  | L70(x) -> x +% 70
+  | L71(x) -> x +% 71
+  | L72(x) -> x +% 72
+  | L73(x) -> x +% 73
+  | L74(x) -> x +% 74
+  | L75(x) -> x +% 75
+  | L76(x) -> x +% 76
+  | L77(x) -> x +% 77
+  | L78(x) -> x +% 78
+  | L79(x) -> x +% 79
+  | L80(x) -> x +% 80
+  | L81(x) -> x +% 81
+  | L82(x) -> x +% 82
+  | L83(x) -> x +% 83
+  | L84(x) -> x +% 84
+  | L85(x) -> x +% 85
+  | L86(x) -> x +% 86
+  | L87(x) -> x +% 87
+  | L88(x) -> x +% 88
+  | L89(x) -> x +% 89
+  | L90(x) -> x +% 90
+  | L91(x) -> x +% 91
+  | L92(x) -> x +% 92
+  | L93(x) -> x +% 93
+  | L94(x) -> x +% 94
+  | L95(x) -> x +% 95
+  | L96(x) -> x +% 96
+  | L97(x) -> x +% 97
+  | L98(x) -> x +% 98
+  | L99(x) -> x +% 99
+  | L100(x) -> x +% 100
+  | L101(x) -> x +% 101
+  | L102(x) -> x +% 102
+  | L103(x) -> x +% 103
+  | L104(x) -> x +% 104
+  | L105(x) -> x +% 105
+  | L106(x) -> x +% 106
+  | L107(x) -> x +% 107
+  | L108(x) -> x +% 108
+  | L109(x) -> x +% 109
+  | L110(x) -> x +% 110
+  | L111(x) -> x +% 111
+  | L112(x) -> x +% 112
+  | L113(x) -> x +% 113
+  | L114(x) -> x +% 114
+  | L115(x) -> x +% 115
+  | L116(x) -> x +% 116
+  | L117(x) -> x +% 117
+  | L118(x) -> x +% 118
+  | L119(x) -> x +% 119
+  | L120(x) -> x +% 120
+  | L121(x) -> x +% 121
+  | L122(x) -> x +% 122
+  | L123(x) -> x +% 123
+  | L124(x) -> x +% 124
+  | L125(x) -> x +% 125
+  | L126(x) -> x +% 126
+  | L127(x) -> x +% 127
+  | L128(x) -> x +% 128
+  | L129(x) -> x +% 129
+  | L130(x) -> x +% 130
+  | L131(x) -> x +% 131
+  | L132(x) -> x +% 132
+  | L133(x) -> x +% 133
+  | L134(x) -> x +% 134
+  | L135(x) -> x +% 135
+  | L136(x) -> x +% 136
+  | L137(x) -> x +% 137
+  | L138(x) -> x +% 138
+  | L139(x) -> x +% 139
+  | L140(x) -> x +% 140
+  | L141(x) -> x +% 141
+  | L142(x) -> x +% 142
+  | L143(x) -> x +% 143
+  | L144(x) -> x +% 144
+  | L145(x) -> x +% 145
+  | L146(x) -> x +% 146
+  | L147(x) -> x +% 147
+  | L148(x) -> x +% 148
+  | L149(x) -> x +% 149
+  | L150(x) -> x +% 150
+  | L151(x) -> x +% 151
+  | L152(x) -> x +% 152
+  | L153(x) -> x +% 153
+  | L154(x) -> x +% 154
+  | L155(x) -> x +% 155
+  | L156(x) -> x +% 156
+  | L157(x) -> x +% 157
+  | L158(x) -> x +% 158
+  | L159(x) -> x +% 159
+  | L160(x) -> x +% 160
+  | L161(x) -> x +% 161
+  | L162(x) -> x +% 162
+  | L163(x) -> x +% 163
+  | L164(x) -> x +% 164
+  | L165(x) -> x +% 165
+  | L166(x) -> x +% 166
+  | L167(x) -> x +% 167
+  | L168(x) -> x +% 168
+  | L169(x) -> x +% 169
+  | L170(x) -> x +% 170
+  | L171(x) -> x +% 171
+  | L172(x) -> x +% 172
+  | L173(x) -> x +% 173
+  | L174(x) -> x +% 174
+  | L175(x) -> x +% 175
+  | L176(x) -> x +% 176
+  | L177(x) -> x +% 177
+  | L178(x) -> x +% 178
+  | L179(x) -> x +% 179
+  | L180(x) -> x +% 180
+  | L181(x) -> x +% 181
+  | L182(x) -> x +% 182
+  | L183(x) -> x +% 183
+  | L184(x) -> x +% 184
+  | L185(x) -> x +% 185
+  | L186(x) -> x +% 186
+  | L187(x) -> x +% 187
+  | L188(x) -> x +% 188
+  | L189(x) -> x +% 189
+  | L190(x) -> x +% 190
+  | L191(x) -> x +% 191
+  | L192(x) -> x +% 192
+  | L193(x) -> x +% 193
+  | L194(x) -> x +% 194
+  | L195(x) -> x +% 195
+  | L196(x) -> x +% 196
+  | L197(x) -> x +% 197
+  | L198(x) -> x +% 198
+  | L199(x) -> x +% 199
+  | L200(x) -> x +% 200
+  | L201(x) -> x +% 201
+  | L202(x) -> x +% 202
+  | L203(x) -> x +% 203
+  | L204(x) -> x +% 204
+  | L205(x) -> x +% 205
+  | L206(x) -> x +% 206
+  | L207(x) -> x +% 207
+  | L208(x) -> x +% 208
+  | L209(x) -> x +% 209
+  | L210(x) -> x +% 210
+  | L211(x) -> x +% 211
+  | L212(x) -> x +% 212
+  | L213(x) -> x +% 213
+  | L214(x) -> x +% 214
+  | L215(x) -> x +% 215
+  | L216(x) -> x +% 216
+  | L217(x) -> x +% 217
+  | L218(x) -> x +% 218
+  | L219(x) -> x +% 219
+  | L220(x) -> x +% 220
+  | L221(x) -> x +% 221
+  | L222(x) -> x +% 222
+  | L223(x) -> x +% 223
+  | L224(x) -> x +% 224
+  | L225(x) -> x +% 225
+  | L226(x) -> x +% 226
+  | L227(x) -> x +% 227
+  | L228(x) -> x +% 228
+  | L229(x) -> x +% 229
+  | L230(x) -> x +% 230
+  | L231(x) -> x +% 231
+  | L232(x) -> x +% 232
+  | L233(x) -> x +% 233
+  | L234(x) -> x +% 234
+  | L235(x) -> x +% 235
+  | L236(x) -> x +% 236
+  | L237(x) -> x +% 237
+  | L238(x) -> x +% 238
+  | L239(x) -> x +% 239
+  | L240(x) -> x +% 240
+  | L241(x) -> x +% 241
+  | L242(x) -> x +% 242
+  | L243(x) -> x +% 243
+  | L244(x) -> x +% 244
+  | L245(x) -> x +% 245
+  | L246(x) -> x +% 246
+  | L247(x) -> x +% 247
+  | L248(x) -> x +% 248
+  | L249(x) -> x +% 249
+  | L250(x) -> x +% 250
+  | L251(x) -> x +% 251
+  | L252(x) -> x +% 252
+  | L253(x) -> x +% 253
+  | L254(x) -> x +% 254
+  | L255(x) -> x +% 255
+  | L256(x) -> x +% 256
+  | L257(x) -> x +% 257
+  | L258(x) -> x +% 258
+  | L259(x) -> x +% 259
+  | L260(x) -> x +% 260
+  | L261(x) -> x +% 261
+  | L262(x) -> x +% 262
+  | L263(x) -> x +% 263
+  | L264(x) -> x +% 264
+  | L265(x) -> x +% 265
+  | L266(x) -> x +% 266
+  | L267(x) -> x +% 267
+  | L268(x) -> x +% 268
+  | L269(x) -> x +% 269
+  | L270(x) -> x +% 270
+  | L271(x) -> x +% 271
+  | L272(x) -> x +% 272
+  | L273(x) -> x +% 273
+  | L274(x) -> x +% 274
+  | L275(x) -> x +% 275
+  | L276(x) -> x +% 276
+  | L277(x) -> x +% 277
+  | L278(x) -> x +% 278
+  | L279(x) -> x +% 279
+  | L280(x) -> x +% 280
+  | L281(x) -> x +% 281
+  | L282(x) -> x +% 282
+  | L283(x) -> x +% 283
+  | L284(x) -> x +% 284
+  | L285(x) -> x +% 285
+  | L286(x) -> x +% 286
+  | L287(x) -> x +% 287
+  | L288(x) -> x +% 288
+  | L289(x) -> x +% 289
+  | L290(x) -> x +% 290
+  | L291(x) -> x +% 291
+  | L292(x) -> x +% 292
+  | L293(x) -> x +% 293
+  | L294(x) -> x +% 294
+  | L295(x) -> x +% 295
+  | L296(x) -> x +% 296
+  | L297(x) -> x +% 297
+  | L298(x) -> x +% 298
+  | L299(x) -> x +% 299
+  | L300(x) -> x +% 300
+  | L301(x) -> x +% 301
+  | L302(x) -> x +% 302
+  | L303(x) -> x +% 303
+  | L304(x) -> x +% 304
+  | L305(x) -> x +% 305
+  | L306(x) -> x +% 306
+  | L307(x) -> x +% 307
+  | L308(x) -> x +% 308
+  | L309(x) -> x +% 309
+  | L310(x) -> x +% 310
+  | L311(x) -> x +% 311
+  | L312(x) -> x +% 312
+  | L313(x) -> x +% 313
+  | L314(x) -> x +% 314
+  | L315(x) -> x +% 315
+  | L316(x) -> x +% 316
+  | L317(x) -> x +% 317
+  | L318(x) -> x +% 318
+  | L319(x) -> x +% 319
+  | L320(x) -> x +% 320
+  | L321(x) -> x +% 321
+  | L322(x) -> x +% 322
+  | L323(x) -> x +% 323
+  | L324(x) -> x +% 324
+  | L325(x) -> x +% 325
+  | L326(x) -> x +% 326
+  | L327(x) -> x +% 327
+  | L328(x) -> x +% 328
+  | L329(x) -> x +% 329
+  | L330(x) -> x +% 330
+  | L331(x) -> x +% 331
+  | L332(x) -> x +% 332
+  | L333(x) -> x +% 333
+  | L334(x) -> x +% 334
+  | L335(x) -> x +% 335
+  | L336(x) -> x +% 336
+  | L337(x) -> x +% 337
+  | L338(x) -> x +% 338
+  | L339(x) -> x +% 339
+  | L340(x) -> x +% 340
+  | L341(x) -> x +% 341
+  | L342(x) -> x +% 342
+  | L343(x) -> x +% 343
+  | L344(x) -> x +% 344
+  | L345(x) -> x +% 345
+  | L346(x) -> x +% 346
+  | L347(x) -> x +% 347
+  | L348(x) -> x +% 348
+  | L349(x) -> x +% 349
+  | L350(x) -> x +% 350
+  | L351(x) -> x +% 351
+  | L352(x) -> x +% 352
+  | L353(x) -> x +% 353
+  | L354(x) -> x +% 354
+  | L355(x) -> x +% 355
+  | L356(x) -> x +% 356
+  | L357(x) -> x +% 357
+  | L358(x) -> x +% 358
+  | L359(x) -> x +% 359
+  | L360(x) -> x +% 360
+  | L361(x) -> x +% 361
+  | L362(x) -> x +% 362
+  | L363(x) -> x +% 363
+  | L364(x) -> x +% 364
+  | L365(x) -> x +% 365
+  | L366(x) -> x +% 366
+  | L367(x) -> x +% 367
+  | L368(x) -> x +% 368
+  | L369(x) -> x +% 369
+  | L370(x) -> x +% 370
+  | L371(x) -> x +% 371
+  | L372(x) -> x +% 372
+  | L373(x) -> x +% 373
+  | L374(x) -> x +% 374
+  | L375(x) -> x +% 375
+  | L376(x) -> x +% 376
+  | L377(x) -> x +% 377
+  | L378(x) -> x +% 378
+  | L379(x) -> x +% 379
+  | L380(x) -> x +% 380
+  | L381(x) -> x +% 381
+  | L382(x) -> x +% 382
+  | L383(x) -> x +% 383
+  | L384(x) -> x +% 384
+  | L385(x) -> x +% 385
+  | L386(x) -> x +% 386
+  | L387(x) -> x +% 387
+  | L388(x) -> x +% 388
+  | L389(x) -> x +% 389
+  | L390(x) -> x +% 390
+  | L391(x) -> x +% 391
+  | L392(x) -> x +% 392
+  | L393(x) -> x +% 393
+  | L394(x) -> x +% 394
+  | L395(x) -> x +% 395
+  | L396(x) -> x +% 396
+  | L397(x) -> x +% 397
+  | L398(x) -> x +% 398
+  | L399(x) -> x +% 399
+  | L400(x) -> x +% 400
+  | L401(x) -> x +% 401
+  | L402(x) -> x +% 402
+  | L403(x) -> x +% 403
+  | L404(x) -> x +% 404
+  | L405(x) -> x +% 405
+  | L406(x) -> x +% 406
+  | L407(x) -> x +% 407
+  | L408(x) -> x +% 408
+  | L409(x) -> x +% 409
+  | L410(x) -> x +% 410
+  | L411(x) -> x +% 411
+  | L412(x) -> x +% 412
+  | L413(x) -> x +% 413
+  | L414(x) -> x +% 414
+  | L415(x) -> x +% 415
+  | L416(x) -> x +% 416
+  | L417(x) -> x +% 417
+  | L418(x) -> x +% 418
+  | L419(x) -> x +% 419
+  | L420(x) -> x +% 420
+  | L421(x) -> x +% 421
+  | L422(x) -> x +% 422
+  | L423(x) -> x +% 423
+  | L424(x) -> x +% 424
+  | L425(x) -> x +% 425
+  | L426(x) -> x +% 426
+  | L427(x) -> x +% 427
+  | L428(x) -> x +% 428
+  | L429(x) -> x +% 429
+  | L430(x) -> x +% 430
+  | L431(x) -> x +% 431
+  | L432(x) -> x +% 432
+  | L433(x) -> x +% 433
+  | L434(x) -> x +% 434
+  | L435(x) -> x +% 435
+  | L436(x) -> x +% 436
+  | L437(x) -> x +% 437
+  | L438(x) -> x +% 438
+  | L439(x) -> x +% 439
+  | L440(x) -> x +% 440
+  | L441(x) -> x +% 441
+  | L442(x) -> x +% 442
+  | L443(x) -> x +% 443
+  | L444(x) -> x +% 444
+  | L445(x) -> x +% 445
+  | L446(x) -> x +% 446
+  | L447(x) -> x +% 447
+  | L448(x) -> x +% 448
+  | L449(x) -> x +% 449
+  | L450(x) -> x +% 450
+  | L451(x) -> x +% 451
+  | L452(x) -> x +% 452
+  | L453(x) -> x +% 453
+  | L454(x) -> x +% 454
+  | L455(x) -> x +% 455
+  | L456(x) -> x +% 456
+  | L457(x) -> x +% 457
+  | L458(x) -> x +% 458
+  | L459(x) -> x +% 459
+  | L460(x) -> x +% 460
+  | L461(x) -> x +% 461
+  | L462(x) -> x +% 462
+  | L463(x) -> x +% 463
+  | L464(x) -> x +% 464
+  | L465(x) -> x +% 465
+  | L466(x) -> x +% 466
+  | L467(x) -> x +% 467
+  | L468(x) -> x +% 468
+  | L469(x) -> x +% 469
+  | L470(x) -> x +% 470
+  | L471(x) -> x +% 471
+  | L472(x) -> x +% 472
+  | L473(x) -> x +% 473
+  | L474(x) -> x +% 474
+  | L475(x) -> x +% 475
+  | L476(x) -> x +% 476
+  | L477(x) -> x +% 477
+  | L478(x) -> x +% 478
+  | L479(x) -> x +% 479
+  | L480(x) -> x +% 480
+  | L481(x) -> x +% 481
+  | L482(x) -> x +% 482
+  | L483(x) -> x +% 483
+  | L484(x) -> x +% 484
+  | L485(x) -> x +% 485
+  | L486(x) -> x +% 486
+  | L487(x) -> x +% 487
+  | L488(x) -> x +% 488
+  | L489(x) -> x +% 489
+  | L490(x) -> x +% 490
+  | L491(x) -> x +% 491
+  | L492(x) -> x +% 492
+  | L493(x) -> x +% 493
+  | L494(x) -> x +% 494
+  | L495(x) -> x +% 495
+  | L496(x) -> x +% 496
+  | L497(x) -> x +% 497
+  | L498(x) -> x +% 498
+  | L499(x) -> x +% 499
+  | L500(x) -> x +% 500
+  | L501(x) -> x +% 501
+  | L502(x) -> x +% 502
+  | L503(x) -> x +% 503
+  | L504(x) -> x +% 504
+  | L505(x) -> x +% 505
+  | L506(x) -> x +% 506
+  | L507(x) -> x +% 507
+  | L508(x) -> x +% 508
+  | L509(x) -> x +% 509
+  | L510(x) -> x +% 510
+  | L511(x) -> x +% 511
+  | L512(x) -> x +% 512
+  | L513(x) -> x +% 513
+  | L514(x) -> x +% 514
+  | L515(x) -> x +% 515
+  | L516(x) -> x +% 516
+  | L517(x) -> x +% 517
+  | L518(x) -> x +% 518
+  | L519(x) -> x +% 519
+  | L520(x) -> x +% 520
+  | L521(x) -> x +% 521
+  | L522(x) -> x +% 522
+  | L523(x) -> x +% 523
+  | L524(x) -> x +% 524
+  | L525(x) -> x +% 525
+  | L526(x) -> x +% 526
+  | L527(x) -> x +% 527
+  | L528(x) -> x +% 528
+  | L529(x) -> x +% 529
+  | L530(x) -> x +% 530
+  | L531(x) -> x +% 531
+  | L532(x) -> x +% 532
+  | L533(x) -> x +% 533
+  | L534(x) -> x +% 534
+  | L535(x) -> x +% 535
+  | L536(x) -> x +% 536
+  | L537(x) -> x +% 537
+  | L538(x) -> x +% 538
+  | L539(x) -> x +% 539
+  | L540(x) -> x +% 540
+  | L541(x) -> x +% 541
+  | L542(x) -> x +% 542
+  | L543(x) -> x +% 543
+  | L544(x) -> x +% 544
+  | L545(x) -> x +% 545
+  | L546(x) -> x +% 546
+  | L547(x) -> x +% 547
+  | L548(x) -> x +% 548
+  | L549(x) -> x +% 549
+  }
+
+def sumMany : List Many -> i64 -> i64 =
+  \xs acc. case xs of { Nil -> acc | Cons(m, r) -> sumMany (unbox r) (acc +% tagVal m) }
+
+def buildAll : i64 -> List Many = \k.
+  Cons(L0(k), box (
+  Cons(L1(k), box (
+  Cons(L2(k), box (
+  Cons(L3(k), box (
+  Cons(L4(k), box (
+  Cons(L5(k), box (
+  Cons(L6(k), box (
+  Cons(L7(k), box (
+  Cons(L8(k), box (
+  Cons(L9(k), box (
+  Cons(L10(k), box (
+  Cons(L11(k), box (
+  Cons(L12(k), box (
+  Cons(L13(k), box (
+  Cons(L14(k), box (
+  Cons(L15(k), box (
+  Cons(L16(k), box (
+  Cons(L17(k), box (
+  Cons(L18(k), box (
+  Cons(L19(k), box (
+  Cons(L20(k), box (
+  Cons(L21(k), box (
+  Cons(L22(k), box (
+  Cons(L23(k), box (
+  Cons(L24(k), box (
+  Cons(L25(k), box (
+  Cons(L26(k), box (
+  Cons(L27(k), box (
+  Cons(L28(k), box (
+  Cons(L29(k), box (
+  Cons(L30(k), box (
+  Cons(L31(k), box (
+  Cons(L32(k), box (
+  Cons(L33(k), box (
+  Cons(L34(k), box (
+  Cons(L35(k), box (
+  Cons(L36(k), box (
+  Cons(L37(k), box (
+  Cons(L38(k), box (
+  Cons(L39(k), box (
+  Cons(L40(k), box (
+  Cons(L41(k), box (
+  Cons(L42(k), box (
+  Cons(L43(k), box (
+  Cons(L44(k), box (
+  Cons(L45(k), box (
+  Cons(L46(k), box (
+  Cons(L47(k), box (
+  Cons(L48(k), box (
+  Cons(L49(k), box (
+  Cons(L50(k), box (
+  Cons(L51(k), box (
+  Cons(L52(k), box (
+  Cons(L53(k), box (
+  Cons(L54(k), box (
+  Cons(L55(k), box (
+  Cons(L56(k), box (
+  Cons(L57(k), box (
+  Cons(L58(k), box (
+  Cons(L59(k), box (
+  Cons(L60(k), box (
+  Cons(L61(k), box (
+  Cons(L62(k), box (
+  Cons(L63(k), box (
+  Cons(L64(k), box (
+  Cons(L65(k), box (
+  Cons(L66(k), box (
+  Cons(L67(k), box (
+  Cons(L68(k), box (
+  Cons(L69(k), box (
+  Cons(L70(k), box (
+  Cons(L71(k), box (
+  Cons(L72(k), box (
+  Cons(L73(k), box (
+  Cons(L74(k), box (
+  Cons(L75(k), box (
+  Cons(L76(k), box (
+  Cons(L77(k), box (
+  Cons(L78(k), box (
+  Cons(L79(k), box (
+  Cons(L80(k), box (
+  Cons(L81(k), box (
+  Cons(L82(k), box (
+  Cons(L83(k), box (
+  Cons(L84(k), box (
+  Cons(L85(k), box (
+  Cons(L86(k), box (
+  Cons(L87(k), box (
+  Cons(L88(k), box (
+  Cons(L89(k), box (
+  Cons(L90(k), box (
+  Cons(L91(k), box (
+  Cons(L92(k), box (
+  Cons(L93(k), box (
+  Cons(L94(k), box (
+  Cons(L95(k), box (
+  Cons(L96(k), box (
+  Cons(L97(k), box (
+  Cons(L98(k), box (
+  Cons(L99(k), box (
+  Cons(L100(k), box (
+  Cons(L101(k), box (
+  Cons(L102(k), box (
+  Cons(L103(k), box (
+  Cons(L104(k), box (
+  Cons(L105(k), box (
+  Cons(L106(k), box (
+  Cons(L107(k), box (
+  Cons(L108(k), box (
+  Cons(L109(k), box (
+  Cons(L110(k), box (
+  Cons(L111(k), box (
+  Cons(L112(k), box (
+  Cons(L113(k), box (
+  Cons(L114(k), box (
+  Cons(L115(k), box (
+  Cons(L116(k), box (
+  Cons(L117(k), box (
+  Cons(L118(k), box (
+  Cons(L119(k), box (
+  Cons(L120(k), box (
+  Cons(L121(k), box (
+  Cons(L122(k), box (
+  Cons(L123(k), box (
+  Cons(L124(k), box (
+  Cons(L125(k), box (
+  Cons(L126(k), box (
+  Cons(L127(k), box (
+  Cons(L128(k), box (
+  Cons(L129(k), box (
+  Cons(L130(k), box (
+  Cons(L131(k), box (
+  Cons(L132(k), box (
+  Cons(L133(k), box (
+  Cons(L134(k), box (
+  Cons(L135(k), box (
+  Cons(L136(k), box (
+  Cons(L137(k), box (
+  Cons(L138(k), box (
+  Cons(L139(k), box (
+  Cons(L140(k), box (
+  Cons(L141(k), box (
+  Cons(L142(k), box (
+  Cons(L143(k), box (
+  Cons(L144(k), box (
+  Cons(L145(k), box (
+  Cons(L146(k), box (
+  Cons(L147(k), box (
+  Cons(L148(k), box (
+  Cons(L149(k), box (
+  Cons(L150(k), box (
+  Cons(L151(k), box (
+  Cons(L152(k), box (
+  Cons(L153(k), box (
+  Cons(L154(k), box (
+  Cons(L155(k), box (
+  Cons(L156(k), box (
+  Cons(L157(k), box (
+  Cons(L158(k), box (
+  Cons(L159(k), box (
+  Cons(L160(k), box (
+  Cons(L161(k), box (
+  Cons(L162(k), box (
+  Cons(L163(k), box (
+  Cons(L164(k), box (
+  Cons(L165(k), box (
+  Cons(L166(k), box (
+  Cons(L167(k), box (
+  Cons(L168(k), box (
+  Cons(L169(k), box (
+  Cons(L170(k), box (
+  Cons(L171(k), box (
+  Cons(L172(k), box (
+  Cons(L173(k), box (
+  Cons(L174(k), box (
+  Cons(L175(k), box (
+  Cons(L176(k), box (
+  Cons(L177(k), box (
+  Cons(L178(k), box (
+  Cons(L179(k), box (
+  Cons(L180(k), box (
+  Cons(L181(k), box (
+  Cons(L182(k), box (
+  Cons(L183(k), box (
+  Cons(L184(k), box (
+  Cons(L185(k), box (
+  Cons(L186(k), box (
+  Cons(L187(k), box (
+  Cons(L188(k), box (
+  Cons(L189(k), box (
+  Cons(L190(k), box (
+  Cons(L191(k), box (
+  Cons(L192(k), box (
+  Cons(L193(k), box (
+  Cons(L194(k), box (
+  Cons(L195(k), box (
+  Cons(L196(k), box (
+  Cons(L197(k), box (
+  Cons(L198(k), box (
+  Cons(L199(k), box (
+  Cons(L200(k), box (
+  Cons(L201(k), box (
+  Cons(L202(k), box (
+  Cons(L203(k), box (
+  Cons(L204(k), box (
+  Cons(L205(k), box (
+  Cons(L206(k), box (
+  Cons(L207(k), box (
+  Cons(L208(k), box (
+  Cons(L209(k), box (
+  Cons(L210(k), box (
+  Cons(L211(k), box (
+  Cons(L212(k), box (
+  Cons(L213(k), box (
+  Cons(L214(k), box (
+  Cons(L215(k), box (
+  Cons(L216(k), box (
+  Cons(L217(k), box (
+  Cons(L218(k), box (
+  Cons(L219(k), box (
+  Cons(L220(k), box (
+  Cons(L221(k), box (
+  Cons(L222(k), box (
+  Cons(L223(k), box (
+  Cons(L224(k), box (
+  Cons(L225(k), box (
+  Cons(L226(k), box (
+  Cons(L227(k), box (
+  Cons(L228(k), box (
+  Cons(L229(k), box (
+  Cons(L230(k), box (
+  Cons(L231(k), box (
+  Cons(L232(k), box (
+  Cons(L233(k), box (
+  Cons(L234(k), box (
+  Cons(L235(k), box (
+  Cons(L236(k), box (
+  Cons(L237(k), box (
+  Cons(L238(k), box (
+  Cons(L239(k), box (
+  Cons(L240(k), box (
+  Cons(L241(k), box (
+  Cons(L242(k), box (
+  Cons(L243(k), box (
+  Cons(L244(k), box (
+  Cons(L245(k), box (
+  Cons(L246(k), box (
+  Cons(L247(k), box (
+  Cons(L248(k), box (
+  Cons(L249(k), box (
+  Cons(L250(k), box (
+  Cons(L251(k), box (
+  Cons(L252(k), box (
+  Cons(L253(k), box (
+  Cons(L254(k), box (
+  Cons(L255(k), box (
+  Cons(L256(k), box (
+  Cons(L257(k), box (
+  Cons(L258(k), box (
+  Cons(L259(k), box (
+  Cons(L260(k), box (
+  Cons(L261(k), box (
+  Cons(L262(k), box (
+  Cons(L263(k), box (
+  Cons(L264(k), box (
+  Cons(L265(k), box (
+  Cons(L266(k), box (
+  Cons(L267(k), box (
+  Cons(L268(k), box (
+  Cons(L269(k), box (
+  Cons(L270(k), box (
+  Cons(L271(k), box (
+  Cons(L272(k), box (
+  Cons(L273(k), box (
+  Cons(L274(k), box (
+  Cons(L275(k), box (
+  Cons(L276(k), box (
+  Cons(L277(k), box (
+  Cons(L278(k), box (
+  Cons(L279(k), box (
+  Cons(L280(k), box (
+  Cons(L281(k), box (
+  Cons(L282(k), box (
+  Cons(L283(k), box (
+  Cons(L284(k), box (
+  Cons(L285(k), box (
+  Cons(L286(k), box (
+  Cons(L287(k), box (
+  Cons(L288(k), box (
+  Cons(L289(k), box (
+  Cons(L290(k), box (
+  Cons(L291(k), box (
+  Cons(L292(k), box (
+  Cons(L293(k), box (
+  Cons(L294(k), box (
+  Cons(L295(k), box (
+  Cons(L296(k), box (
+  Cons(L297(k), box (
+  Cons(L298(k), box (
+  Cons(L299(k), box (
+  Cons(L300(k), box (
+  Cons(L301(k), box (
+  Cons(L302(k), box (
+  Cons(L303(k), box (
+  Cons(L304(k), box (
+  Cons(L305(k), box (
+  Cons(L306(k), box (
+  Cons(L307(k), box (
+  Cons(L308(k), box (
+  Cons(L309(k), box (
+  Cons(L310(k), box (
+  Cons(L311(k), box (
+  Cons(L312(k), box (
+  Cons(L313(k), box (
+  Cons(L314(k), box (
+  Cons(L315(k), box (
+  Cons(L316(k), box (
+  Cons(L317(k), box (
+  Cons(L318(k), box (
+  Cons(L319(k), box (
+  Cons(L320(k), box (
+  Cons(L321(k), box (
+  Cons(L322(k), box (
+  Cons(L323(k), box (
+  Cons(L324(k), box (
+  Cons(L325(k), box (
+  Cons(L326(k), box (
+  Cons(L327(k), box (
+  Cons(L328(k), box (
+  Cons(L329(k), box (
+  Cons(L330(k), box (
+  Cons(L331(k), box (
+  Cons(L332(k), box (
+  Cons(L333(k), box (
+  Cons(L334(k), box (
+  Cons(L335(k), box (
+  Cons(L336(k), box (
+  Cons(L337(k), box (
+  Cons(L338(k), box (
+  Cons(L339(k), box (
+  Cons(L340(k), box (
+  Cons(L341(k), box (
+  Cons(L342(k), box (
+  Cons(L343(k), box (
+  Cons(L344(k), box (
+  Cons(L345(k), box (
+  Cons(L346(k), box (
+  Cons(L347(k), box (
+  Cons(L348(k), box (
+  Cons(L349(k), box (
+  Cons(L350(k), box (
+  Cons(L351(k), box (
+  Cons(L352(k), box (
+  Cons(L353(k), box (
+  Cons(L354(k), box (
+  Cons(L355(k), box (
+  Cons(L356(k), box (
+  Cons(L357(k), box (
+  Cons(L358(k), box (
+  Cons(L359(k), box (
+  Cons(L360(k), box (
+  Cons(L361(k), box (
+  Cons(L362(k), box (
+  Cons(L363(k), box (
+  Cons(L364(k), box (
+  Cons(L365(k), box (
+  Cons(L366(k), box (
+  Cons(L367(k), box (
+  Cons(L368(k), box (
+  Cons(L369(k), box (
+  Cons(L370(k), box (
+  Cons(L371(k), box (
+  Cons(L372(k), box (
+  Cons(L373(k), box (
+  Cons(L374(k), box (
+  Cons(L375(k), box (
+  Cons(L376(k), box (
+  Cons(L377(k), box (
+  Cons(L378(k), box (
+  Cons(L379(k), box (
+  Cons(L380(k), box (
+  Cons(L381(k), box (
+  Cons(L382(k), box (
+  Cons(L383(k), box (
+  Cons(L384(k), box (
+  Cons(L385(k), box (
+  Cons(L386(k), box (
+  Cons(L387(k), box (
+  Cons(L388(k), box (
+  Cons(L389(k), box (
+  Cons(L390(k), box (
+  Cons(L391(k), box (
+  Cons(L392(k), box (
+  Cons(L393(k), box (
+  Cons(L394(k), box (
+  Cons(L395(k), box (
+  Cons(L396(k), box (
+  Cons(L397(k), box (
+  Cons(L398(k), box (
+  Cons(L399(k), box (
+  Cons(L400(k), box (
+  Cons(L401(k), box (
+  Cons(L402(k), box (
+  Cons(L403(k), box (
+  Cons(L404(k), box (
+  Cons(L405(k), box (
+  Cons(L406(k), box (
+  Cons(L407(k), box (
+  Cons(L408(k), box (
+  Cons(L409(k), box (
+  Cons(L410(k), box (
+  Cons(L411(k), box (
+  Cons(L412(k), box (
+  Cons(L413(k), box (
+  Cons(L414(k), box (
+  Cons(L415(k), box (
+  Cons(L416(k), box (
+  Cons(L417(k), box (
+  Cons(L418(k), box (
+  Cons(L419(k), box (
+  Cons(L420(k), box (
+  Cons(L421(k), box (
+  Cons(L422(k), box (
+  Cons(L423(k), box (
+  Cons(L424(k), box (
+  Cons(L425(k), box (
+  Cons(L426(k), box (
+  Cons(L427(k), box (
+  Cons(L428(k), box (
+  Cons(L429(k), box (
+  Cons(L430(k), box (
+  Cons(L431(k), box (
+  Cons(L432(k), box (
+  Cons(L433(k), box (
+  Cons(L434(k), box (
+  Cons(L435(k), box (
+  Cons(L436(k), box (
+  Cons(L437(k), box (
+  Cons(L438(k), box (
+  Cons(L439(k), box (
+  Cons(L440(k), box (
+  Cons(L441(k), box (
+  Cons(L442(k), box (
+  Cons(L443(k), box (
+  Cons(L444(k), box (
+  Cons(L445(k), box (
+  Cons(L446(k), box (
+  Cons(L447(k), box (
+  Cons(L448(k), box (
+  Cons(L449(k), box (
+  Cons(L450(k), box (
+  Cons(L451(k), box (
+  Cons(L452(k), box (
+  Cons(L453(k), box (
+  Cons(L454(k), box (
+  Cons(L455(k), box (
+  Cons(L456(k), box (
+  Cons(L457(k), box (
+  Cons(L458(k), box (
+  Cons(L459(k), box (
+  Cons(L460(k), box (
+  Cons(L461(k), box (
+  Cons(L462(k), box (
+  Cons(L463(k), box (
+  Cons(L464(k), box (
+  Cons(L465(k), box (
+  Cons(L466(k), box (
+  Cons(L467(k), box (
+  Cons(L468(k), box (
+  Cons(L469(k), box (
+  Cons(L470(k), box (
+  Cons(L471(k), box (
+  Cons(L472(k), box (
+  Cons(L473(k), box (
+  Cons(L474(k), box (
+  Cons(L475(k), box (
+  Cons(L476(k), box (
+  Cons(L477(k), box (
+  Cons(L478(k), box (
+  Cons(L479(k), box (
+  Cons(L480(k), box (
+  Cons(L481(k), box (
+  Cons(L482(k), box (
+  Cons(L483(k), box (
+  Cons(L484(k), box (
+  Cons(L485(k), box (
+  Cons(L486(k), box (
+  Cons(L487(k), box (
+  Cons(L488(k), box (
+  Cons(L489(k), box (
+  Cons(L490(k), box (
+  Cons(L491(k), box (
+  Cons(L492(k), box (
+  Cons(L493(k), box (
+  Cons(L494(k), box (
+  Cons(L495(k), box (
+  Cons(L496(k), box (
+  Cons(L497(k), box (
+  Cons(L498(k), box (
+  Cons(L499(k), box (
+  Cons(L500(k), box (
+  Cons(L501(k), box (
+  Cons(L502(k), box (
+  Cons(L503(k), box (
+  Cons(L504(k), box (
+  Cons(L505(k), box (
+  Cons(L506(k), box (
+  Cons(L507(k), box (
+  Cons(L508(k), box (
+  Cons(L509(k), box (
+  Cons(L510(k), box (
+  Cons(L511(k), box (
+  Cons(L512(k), box (
+  Cons(L513(k), box (
+  Cons(L514(k), box (
+  Cons(L515(k), box (
+  Cons(L516(k), box (
+  Cons(L517(k), box (
+  Cons(L518(k), box (
+  Cons(L519(k), box (
+  Cons(L520(k), box (
+  Cons(L521(k), box (
+  Cons(L522(k), box (
+  Cons(L523(k), box (
+  Cons(L524(k), box (
+  Cons(L525(k), box (
+  Cons(L526(k), box (
+  Cons(L527(k), box (
+  Cons(L528(k), box (
+  Cons(L529(k), box (
+  Cons(L530(k), box (
+  Cons(L531(k), box (
+  Cons(L532(k), box (
+  Cons(L533(k), box (
+  Cons(L534(k), box (
+  Cons(L535(k), box (
+  Cons(L536(k), box (
+  Cons(L537(k), box (
+  Cons(L538(k), box (
+  Cons(L539(k), box (
+  Cons(L540(k), box (
+  Cons(L541(k), box (
+  Cons(L542(k), box (
+  Cons(L543(k), box (
+  Cons(L544(k), box (
+  Cons(L545(k), box (
+  Cons(L546(k), box (
+  Cons(L547(k), box (
+  Cons(L548(k), box (
+  Cons(L549(k), box (
+  Nil))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+
+cell seed : u32 = 1
+
+main =
+  let s = get(seed) in
+  sumMany (buildAll (s as i64)) 0

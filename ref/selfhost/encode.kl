@@ -189,10 +189,16 @@ private def encodeMovImm : Bool -> u32 -> i64 ->{Diverge} Enc =
 private def encodeAddSubImm : Bool -> Bool -> Bool -> u32 -> u32 -> i64 -> u32 -> Enc =
   \sf isSub isS rd rn v sh12.
     if v >= 0 then
-      plain (sfBit sf lor opBit isSub lor sBit isS lor 0x11000000u32 lor (sh12 lsl 22u32) lor (((v as u32) land 0xfffu32) lsl 10u32) lor (rn lsl 5u32) lor rd)
+      if sh12 == 0u32 && v >= 4096 && (v land 4095) == 0 then
+        plain (sfBit sf lor opBit isSub lor sBit isS lor 0x11400000u32 lor ((((v lsr 12) as u32) land 0xfffu32) lsl 10u32) lor (rn lsl 5u32) lor rd)
+      else
+        plain (sfBit sf lor opBit isSub lor sBit isS lor 0x11000000u32 lor (sh12 lsl 22u32) lor (((v as u32) land 0xfffu32) lsl 10u32) lor (rn lsl 5u32) lor rd)
     else
       let nv = 0 -% v in
-      plain (sfBit sf lor opBit (not isSub) lor sBit isS lor 0x11000000u32 lor (((nv as u32) land 0xfffu32) lsl 10u32) lor (rn lsl 5u32) lor rd)
+      if sh12 == 0u32 && nv >= 4096 && (nv land 4095) == 0 then
+        plain (sfBit sf lor opBit (not isSub) lor sBit isS lor 0x11400000u32 lor ((((nv lsr 12) as u32) land 0xfffu32) lsl 10u32) lor (rn lsl 5u32) lor rd)
+      else
+        plain (sfBit sf lor opBit (not isSub) lor sBit isS lor 0x11000000u32 lor (((nv as u32) land 0xfffu32) lsl 10u32) lor (rn lsl 5u32) lor rd)
 
 private def encodeMemImm : u32 -> u32 -> u32 -> u32 -> i64 -> Enc =
   \sz opc rt rn off.

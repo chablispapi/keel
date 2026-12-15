@@ -426,6 +426,10 @@ encodeInst resolveSym pc line =
           plain (sfBit sf .|. opBit isSub .|. sBit isS .|. 0x11000000 .|. shiftL sh 22 .|. shiftL (fromIntegral v) 10 .|. shiftL rn 5 .|. rd)
       | v < 0 && (-v) < 4096 && sh == 0 =
           plain (sfBit sf .|. opBit (not isSub) .|. sBit isS .|. 0x11000000 .|. shiftL (fromIntegral (-v)) 10 .|. shiftL rn 5 .|. rd)
+      | sh == 0 && v >= 4096 && (v `mod` 4096) == 0 && (v `div` 4096) < 4096 =
+          plain (sfBit sf .|. opBit isSub .|. sBit isS .|. 0x11400000 .|. shiftL (fromIntegral (v `div` 4096)) 10 .|. shiftL rn 5 .|. rd)
+      | sh == 0 && v <= -4096 && ((-v) `mod` 4096) == 0 && ((-v) `div` 4096) < 4096 =
+          plain (sfBit sf .|. opBit (not isSub) .|. sBit isS .|. 0x11400000 .|. shiftL (fromIntegral ((-v) `div` 4096)) 10 .|. shiftL rn 5 .|. rd)
       | otherwise = Left ("add/sub immediate out of range: " ++ line)
 
     encodeCmp isSub ops = case ops of
@@ -1094,6 +1098,10 @@ encodeAInst resolveSym pc inst = case inst of
           plain (sfBit sf .|. opBit isSub .|. sBit isS .|. 0x11000000 .|. shiftL (fromIntegral v) 10 .|. shiftL rn 5 .|. rd)
       | v < 0 && (-v) < 4096 =
           plain (sfBit sf .|. opBit (not isSub) .|. sBit isS .|. 0x11000000 .|. shiftL (fromIntegral (-v)) 10 .|. shiftL rn 5 .|. rd)
+      | v >= 4096 && (v `mod` 4096) == 0 && (v `div` 4096) < 4096 =
+          plain (sfBit sf .|. opBit isSub .|. sBit isS .|. 0x11400000 .|. shiftL (fromIntegral (v `div` 4096)) 10 .|. shiftL rn 5 .|. rd)
+      | v <= -4096 && ((-v) `mod` 4096) == 0 && ((-v) `div` 4096) < 4096 =
+          plain (sfBit sf .|. opBit (not isSub) .|. sBit isS .|. 0x11400000 .|. shiftL (fromIntegral ((-v) `div` 4096)) 10 .|. shiftL rn 5 .|. rd)
       | otherwise = Left ("add/sub immediate out of range: " ++ renderAInst inst)
 
     encodeMemImmDirect sz opc rt rn off =

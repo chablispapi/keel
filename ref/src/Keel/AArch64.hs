@@ -225,7 +225,7 @@ emitProgramItems reuse decls mainTy lp@(LProg funs statics mainF locs layouts co
         forM_ fs $ \f -> emitItem (AQuadSym ("_kf_" ++ show f) 0)
       tags <- gets gsNullary
       forM_ (S.toList tags) $ \t -> do
-        emitItem (AQuadComment (fromIntegral ((1024 .|. templateIdx lIdx t) .|. 0x80000000)) ("header: immortal, layout " ++ show t))
+        emitItem (AQuadComment (fromIntegral ((countUnit .|. templateIdx lIdx t) .|. 0x80000000)) ("header: immortal, layout " ++ show t))
         emitItem (ALabelComment ("_kn_" ++ show t) "every constructor without fields with this layout")
       mapM_ emitItem (constDataItems layouts consts)
       layoutTable layouts
@@ -241,8 +241,8 @@ emitProgramItems reuse decls mainTy lp@(LProg funs statics mainF locs layouts co
       emitItem (AQuadSym "_keel_freelists" 0)
       emitLabel "_keel_cells" -- one word per cell element (Keel.Syntax.cellSlots)
       mapM_ (\v -> emitItem (AQuad (fromIntegral v))) (cellInits decls)
-      line ("\t.zerofill __DATA,__bss,_keel_freelists," ++ show (8 * (maxSmall + 1)) ++ ",3")
-      line ("\t.zerofill __DATA,__bss,_keel_nofree," ++ show (8 * (maxSmall + 1)) ++ ",3")
+      line ("\t.zerofill __DATA,__bss,_keel_freelists," ++ show (8 * (maxSmall + 1 + numLargeBins)) ++ ",3")
+      line ("\t.zerofill __DATA,__bss,_keel_nofree," ++ show (8 * (maxSmall + 1 + numLargeBins)) ++ ",3")
       line "\t.zerofill __DATA,__bss,_keel_stats,32,3"
       line "\t.zerofill __DATA,__bss,_keel_handlers,8,3"
       when par $ do
@@ -258,7 +258,7 @@ emitProgramItems reuse decls mainTy lp@(LProg funs statics mainF locs layouts co
         emitItem (AQuad 0)
         emitItem (AQuadSym "_keel_main_ctx" 80)
         emitItem (AQuad 0)
-        ins ".zero 560"
+        ins (".zero " ++ show (ctxSize - 48))
         line "\t.zerofill __DATA,__bss,_keel_pool_mu,64,3"
         line "\t.zerofill __DATA,__bss,_keel_pool_cv,64,3"
         line "\t.zerofill __DATA,__bss,_keel_pool_done_cv,64,3"
@@ -857,18 +857,18 @@ dup slots v = do
     then do
       lMt <- newLabel
       inst (ATbz True 17 30 lMt)
-      inst (ATstImm False 17 0x3ffffc00)
+      inst (ATstImm False 17 (fromIntegral countMaskMT))
       jumpIfCond cEQ "_keel_panic_rc"
-      inst (AAddSubImm False False False 17 17 1024)
+      inst (AAddSubImm False False False 17 17 (fromIntegral countUnit))
       inst (AStrImm 1 17 r (-8))
       inst (AB lSkip)
       emitLabel lMt
       unless (r == 16) $ inst (AMov True 16 r)
       inst (ABl "_keel_dup_mt")
     else do
-      inst (ATstImm False 17 0x7ffffc00)
+      inst (ATstImm False 17 (fromIntegral countMaskST))
       jumpIfCond cEQ "_keel_panic_rc"
-      inst (AAddSubImm False False False 17 17 1024)
+      inst (AAddSubImm False False False 17 17 (fromIntegral countUnit))
       inst (AStrImm 1 17 r (-8))
   emitLabel lSkip
 
@@ -927,7 +927,7 @@ expr slots join e = case e of
     labels <- mapM (const newLabel) bs
     rs <- operandR slots 9 s
     inst (ALdrImm 1 9 rs (-8))
-    inst (ALogicImm False 0 9 9 0x3ff) -- the layout, in the header
+    inst (ALogicImm False 0 9 9 (fromIntegral layoutMask)) -- the layout, in the header
     -- Compare against every layout but the last, whose branch comes first and falls through.
     forM_ (zip (init bs) labels) $ \((tag, _, _), l) -> do
       inst (ACmpImm True False 9 (fromIntegral tag))
@@ -954,7 +954,7 @@ expr slots join e = case e of
       lSlow <- newLabel
       lDone <- newLabel
       inst (ALdrImm 1 9 0 (-8))
-      inst (AShiftImm False 1 10 9 10) -- count plus immortal bit: exactly 1 is unique
+      inst (AShiftImm False 1 10 9 (fromIntegral countShift)) -- count plus immortal bit: exactly 1 is unique
       inst (ACmpImm False False 10 1)
       inst (ABCond cNE lSlow)
       -- Same freed counter and count-zero token as the helper. All child references move
@@ -970,7 +970,7 @@ expr slots join e = case e of
           inst (ALdrImm 0 13 12 24)
           inst (AAddSubImm True False False 13 13 1)
           inst (AStrImm 0 13 12 24)
-      inst (ALogicImm False 0 9 9 0x3ff)
+      inst (ALogicImm False 0 9 9 (fromIntegral layoutMask))
       inst (AStrImm 1 9 0 (-8)) -- leave the narrow field in the upper half untouched
       inst (AB lDone)
       emitLabel lSlow
@@ -1265,7 +1265,7 @@ layoutTable layouts = do
 -- words and pointer map in _keel_layouts); otherwise their words (bits 32–39) and pointer map
 -- (40–55). A free block of no words keeps its free-list link there.
 header :: M.Map (Integer, Int, Integer) Integer -> Integer -> Integer
-header layouts lid = 1024 .|. template layouts lid
+header layouts lid = countUnit .|. template layouts lid
 
 -- | The constant blocks ('lConsts'), immortal, as data lines: given the directives for the
 -- 8-byte header, a word and 4 bytes, and the prefix of local labels (a packed slot is the difference of two labels, which
@@ -1276,7 +1276,7 @@ constData (quad, wordD, long, local) layouts consts = concat (zipWith block [0 :
     idx = layoutIndex layouts
     lbl i = local ++ "_ks_" ++ show i
     block i (lid, h, as) =
-      ["\t" ++ quad ++ " " ++ show ((1024 .|. templateIdx idx lid) .|. 0x80000000 .|. (maybe 0 (\a -> (value a .&. 0xffffffff) `shiftL` 32) h)), lbl i ++ ":"]
+      ["\t" ++ quad ++ " " ++ show ((countUnit .|. templateIdx idx lid) .|. 0x80000000 .|. (maybe 0 (\a -> (value a .&. 0xffffffff) `shiftL` 32) h)), lbl i ++ ":"]
         ++ ["\t" ++ wordD ++ " " ++ word a | a <- take nw as]
         ++ ["\t" ++ long ++ " " ++ slot a | a <- drop nw as]
         ++ ["\t" ++ long ++ " 0" | odd (length as - nw)]
@@ -1299,7 +1299,7 @@ constDataItems layouts consts = concat (zipWith block [0 :: Int ..] consts)
     idx = layoutIndex layouts
     lbl i = "L_ks_" ++ show i
     block i (lid, h, as) =
-      let hdr = fromIntegral ((1024 .|. templateIdx idx lid) .|. 0x80000000 .|. maybe 0 (\a -> (value a .&. 0xffffffff) `shiftL` 32) h) :: Word64
+      let hdr = fromIntegral ((countUnit .|. templateIdx idx lid) .|. 0x80000000 .|. maybe 0 (\a -> (value a .&. 0xffffffff) `shiftL` 32) h) :: Word64
           li = lbl i
           nw = fromMaybe (length as) (packedFrom (maybe 0 (\(_, _, m) -> m) (keyOfIdx idx lid)) (length as))
        in AQuad hdr
@@ -1494,7 +1494,7 @@ rhsCode slots rhs = case rhs of
     lDone <- newLabel
     loadR slots 0 tok
     inst (ACbz True False 0 lFresh)
-    gets (\st -> 1024 .|. templateIdx (gsLayoutIdx st) lid) >>= movImmR 15
+    gets (\st -> countUnit .|. templateIdx (gsLayoutIdx st) lid) >>= movImmR 15
     inst (AStrImm 0 15 0 (-8))
     par <- gets gsPar
     if par
@@ -1654,7 +1654,7 @@ rhsCode slots rhs = case rhs of
         inst (ACmpReg True 9 10 0 0)
         inst (ABCond cHS lSlow)
         inst (ALdrImm 1 11 0 (-8))
-        inst (AShiftImm False 1 11 11 10)
+        inst (AShiftImm False 1 11 11 (fromIntegral countShift))
         inst (ACmpImm False False 11 1)
         inst (ABCond cNE lSlow)
         case e of
@@ -1921,7 +1921,7 @@ emitPrinter decls printers lbl t = do
       labels <- mapM (const newLabel) built
       ins "ldr x9, [sp, #16]"
       ins "ldr w9, [x9, #-8]"
-      ins "and w9, w9, #0x3ff"
+      ins ("and w9, w9, #" ++ show layoutMask)
       forM_ (zip built labels) $ \((_, _, lid, _, _), l) -> do
         movImm "x10" lid
         ins "cmp x9, x10"
@@ -2226,7 +2226,7 @@ emitRuntime used = do
 
   R.dropReuse a
 
-  R.arrays a
+  R.arrays a (toInteger maxSmall)
 
   when par $ do
     R.dupMt a
@@ -2290,7 +2290,7 @@ emitRuntime used = do
   ins "tbnz w15, #31, L_perform_call"
   when par $ do
     ins "tbnz w15, #30, L_perform_mt"
-  ins "add w15, w15, #1024"
+  ins ("add w15, w15, #" ++ show countUnit)
   ins "str w15, [x0, #-8]"
   when par $ do
     ins "b L_perform_call"

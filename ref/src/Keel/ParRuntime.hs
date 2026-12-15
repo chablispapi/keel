@@ -2,9 +2,9 @@
 -- once against "Keel.Asm", shared by the macOS AArch64 and Linux x86-64 back ends.
 -- Emitted only when a program uses parallelism ('Keel.Lower.usesParallel').
 --
--- Thread context (@KeelCtx@, 608 bytes, pointed to by x28 on AArch64 / r15 on x86-64):
+-- Thread context (@KeelCtx@, 752 bytes, pointed to by x28 on AArch64 / r15 on x86-64):
 --   0: heap_ptr      8: heap_end     16: arena_base   24: arena_top
---  32: fl           40: handlers     48: stats[0..3]  80: freelists[0..64]
+--  32: fl           40: handlers     48: stats[0..3]  80: freelists[0..64] + large[0..18]
 --
 -- ParTask (48 bytes, stack-allocated on the caller):
 --   0: next          8: arg1 (closure g, or slice start)
@@ -27,7 +27,7 @@ data ParAsm m = ParAsm
   }
 
 ctxSize :: Integer
-ctxSize = 608
+ctxSize = 752 -- 80 + 8 * (65 + 19), 16-byte aligned
 
 maxWorkers :: Integer
 maxWorkers = 15
@@ -659,11 +659,11 @@ parMapSlice a = do
 
 -- Phase 2: OS threads (Handle a) and linear channels (Tx a, Rx a) -------------------------
 --
--- Handle struct (640 bytes, calloc'd, freed on threadJoin):
---   0..607: KeelCtx (arena_base = -1, fl = h + 80)
---  608:     pthread_t tid
---  616:     closure ptr (owned, MT)
---  624:     result word
+-- Handle struct (ctxSize + 32 = 784 bytes, calloc'd, freed on threadJoin):
+--   0..(ctxSize-1): KeelCtx (arena_base = -1, fl = h + 80)
+--  ctxSize:         pthread_t tid
+--  ctxSize + 8:     closure ptr (owned, MT)
+--  ctxSize + 16:    result word
 --
 -- Chan struct (176 bytes, calloc'd, freed on chanRecv returning None):
 --    0..63: pthread_mutex_t
@@ -681,7 +681,7 @@ spawnFn a p = do
   frame a 10 -- slot 0: closure, slot 1: handle, slots 2..9: pthread_attr_t (64 bytes)
   store a Word (A 0) Sp (slot a 0)
   call a "_keel_mark_mt"
-  cCall p "calloc" [I 1, I 640]
+  cCall p "calloc" [I 1, I (ctxSize + 32)]
   branch a Eq (A 0) (I 0) "_keel_panic_oom"
   store a Word (A 0) Sp (slot a 1)
   mov a (T 0) (I (-1))
@@ -689,14 +689,14 @@ spawnFn a p = do
   op a Add (T 0) (A 0) (I 80)
   store a Word (T 0) (A 0) 32 -- ctx.fl = &ctx.freelists[0]
   load a Word (T 1) Sp (slot a 0) -- closure
-  store a Word (T 1) (A 0) 616 -- h->clo
+  store a Word (T 1) (A 0) (fromInteger (ctxSize + 8)) -- h->clo
   -- Configure an 8 MiB stack for spawned OS threads.
   op a Add (T 0) Sp (I (toInteger (slot a 2)))
   cCall p "pthread_attr_init" [R (T 0)]
   op a Add (T 0) Sp (I (toInteger (slot a 2)))
   cCall p "pthread_attr_setstacksize" [R (T 0), I (8 * 1024 * 1024)]
   load a Word (A 0) Sp (slot a 1) -- handle
-  op a Add (T 2) (A 0) (I 608) -- &h->tid
+  op a Add (T 2) (A 0) (I ctxSize) -- &h->tid
   op a Add (T 1) Sp (I (toInteger (slot a 2))) -- &attr
   addr a (T 3) "_keel_spawn_entry"
   cCall p "pthread_create" [R (T 2), R (T 1), R (T 3), R (A 0)]
@@ -712,12 +712,12 @@ spawnBody a = do
   fn a "_keel_spawn_body"
   frame a 0
   rtAddr a RtHeapPtr (T 0) -- Handle* == KeelCtx*
-  load a Word (A 0) (T 0) 616 -- closure
+  load a Word (A 0) (T 0) (fromInteger (ctxSize + 8)) -- closure
   mov a (A 1) (I 0) -- UnitLit
   load a Word (T 1) (A 0) 0 -- code ptr
   callReg a (T 1) -- result in A 0
   rtAddr a RtHeapPtr (T 0)
-  store a Word (A 0) (T 0) 624 -- h->res = result
+  store a Word (A 0) (T 0) (fromInteger (ctxSize + 16)) -- h->res = result
   call a "_keel_merge_stats"
   unframe a 0
   ret a
@@ -728,10 +728,10 @@ joinFn a p = do
   fn a "_keel_join"
   frame a 2 -- slot 0: handle, slot 1: result
   store a Word (A 0) Sp (slot a 0)
-  load a Word (T 0) (A 0) 608 -- tid
+  load a Word (T 0) (A 0) (fromInteger ctxSize) -- tid
   cCall p "pthread_join" [R (T 0), I 0]
   load a Word (T 0) Sp (slot a 0)
-  load a Word (T 1) (T 0) 624 -- res
+  load a Word (T 1) (T 0) (fromInteger (ctxSize + 16)) -- res
   store a Word (T 1) Sp (slot a 1)
   cCall p "free" [R (T 0)]
   load a Word (A 0) Sp (slot a 1)

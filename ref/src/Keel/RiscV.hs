@@ -259,7 +259,7 @@ emitProgram board decls mainTy (LProg funs statics mainF _ layouts consts wide) 
         forM_ fs $ \f -> ins ((if w == 8 then ".dword" else ".word") ++ " _kf_" ++ show f)
       tags <- gets gsNullary
       forM_ (S.toList tags) $ \t -> do
-        ins (".dword " ++ show ((1024 .|. templateIdx lIdx t) .|. 0x80000000) ++ "\t\t# header: immortal, layout " ++ show t)
+        ins (".dword " ++ show ((countUnit .|. templateIdx lIdx t) .|. 0x80000000) ++ "\t\t# header: immortal, layout " ++ show t)
         line ("_kn_" ++ show t ++ ":\t\t\t# every constructor without fields with this layout")
       mapM_ line (constData (".dword", if w == 8 then ".dword" else ".word", ".word", ".L") layouts consts)
       -- The words and pointer map of each layout whose header holds a field, as in "Keel.AArch64".
@@ -281,9 +281,9 @@ emitProgram board decls mainTy (LProg funs statics mainF _ layouts consts wide) 
       mapM_ line (dataPtr w "_keel_freelists")
       -- Zero-initialized state lives in .data so it needs no clearing at startup.
       line "_keel_freelists:"
-      ins (".zero " ++ show (8 * (maxSmall + 1)))
+      ins (".zero " ++ show (8 * (maxSmall + 1 + numLargeBins)))
       line "_keel_nofree:"
-      ins (".zero " ++ show (8 * (maxSmall + 1)))
+      ins (".zero " ++ show (8 * (maxSmall + 1 + numLargeBins)))
       line "_keel_stats:"
       ins ".zero 32"
       line "_keel_handlers:"
@@ -453,10 +453,10 @@ dup slots v = do
   load' slots "a6" v
   ins "lw a7, -8(a6)"
   ins ("bltz a7, " ++ lSkip)
-  ins "addiw a7, a7, -1024" -- negative: the count was 0, a freed block
-  jumpIf "bltz" ["a7"] "_keel_panic_rc"
-  ins "addiw a7, a7, 1024"
-  ins "addiw a7, a7, 1024"
+  ins ("srliw t4, a7, " ++ show countShift) -- 0: a freed block
+  jumpIf "beqz" ["t4"] "_keel_panic_rc"
+  li "t4" countUnit
+  ins "add a7, a7, t4"
   ins "sw a7, -8(a6)"
   line (lSkip ++ ":")
 
@@ -501,7 +501,8 @@ expr slots join e = case e of
     labels <- mapM (const newLabel) bs
     atom slots "t0" s
     ins "lw t0, -8(t0)"
-    ins "andi t0, t0, 0x3ff" -- the layout, in the header
+    li "t1" layoutMask
+    ins "and t0, t0, t1" -- the layout, in the header
     forM_ (zip (init bs) labels) $ \((tag, _, _), l) -> do
       li "t1" tag
       jumpIf "beq" ["t0", "t1"] l
@@ -767,7 +768,7 @@ rhsCode slots rhs = case rhs of
     lDone <- newLabel
     load' slots "a0" tok
     jumpIf "beqz" ["a0"] lFresh
-    gets (\st -> 1024 .|. templateIdx (gsLayoutIdx st) lid) >>= storeHeader "a0"
+    gets (\st -> countUnit .|. templateIdx (gsLayoutIdx st) lid) >>= storeHeader "a0"
     ins "la t4, _keel_stats"
     ins "ld t5, 16(t4)"
     ins "addi t5, t5, 1"
@@ -1181,7 +1182,8 @@ emitPrinter decls printers lbl t = do
       labels <- mapM (const newLabel) built
       ins "ld t0, 0(sp)"
       ins "lw t0, -8(t0)"
-      ins "andi t0, t0, 0x3ff"
+      li "t1" layoutMask
+      ins "and t0, t0, t1"
       forM_ (zip built labels) $ \((_, _, lid, _, _), l) -> do
         li "t1" lid
         jumpIf "beq" ["t0", "t1"] l
@@ -1391,8 +1393,10 @@ asmRv w =
         K.I n -> li (r d) n
     , K.op = \o d a b -> case b of
         K.R s -> ins (opName o ++ " " ++ r d ++ ", " ++ r a ++ ", " ++ r s)
-        K.I n | o == K.Sub -> ins ("addi " ++ r d ++ ", " ++ r a ++ ", " ++ show (negate n))
-        K.I n -> ins (opName o ++ "i " ++ r d ++ ", " ++ r a ++ ", " ++ show n)
+        K.I n | o `elem` [K.Shl, K.Shr, K.Sar] -> ins (opName o ++ "i " ++ r d ++ ", " ++ r a ++ ", " ++ show n)
+        K.I n | o == K.Sub, -n >= -2048, -n <= 2047 -> ins ("addi " ++ r d ++ ", " ++ r a ++ ", " ++ show (negate n))
+        K.I n | o /= K.Sub, n >= -2048, n <= 2047 -> ins (opName o ++ "i " ++ r d ++ ", " ++ r a ++ ", " ++ show n)
+        K.I n -> li "a7" n >> ins (opName o ++ " " ++ r d ++ ", " ++ r a ++ ", a7")
     , K.load = \wd d b off -> ins (loadName wd ++ " " ++ r d ++ ", " ++ show off ++ "(" ++ r b ++ ")")
     , K.store = \wd v b off -> ins (storeName wd ++ " " ++ r v ++ ", " ++ show off ++ "(" ++ r b ++ ")")
     , K.loadIx = \d b i k -> do
@@ -1517,7 +1521,7 @@ emitRuntime = do
   R.dropFields (asmRv w)
   R.freeBlock (asmRv w) (toInteger maxSmall)
 
-  R.arrays (asmRv w)
+  R.arrays (asmRv w) (toInteger maxSmall)
 
   -- Sequential par (RV64; RV32 lowers par directly to a pair): a0 = f, a1 = g, a2 = pair template.
   unless rv32 $ do
@@ -1574,7 +1578,8 @@ emitRuntime = do
   ins "ld a0, 0(sp)"
   ins "lw t2, -8(a0)"
   ins "bltz t2, .L_pmap_fdup"
-  ins "addi t2, t2, 1024"
+  li "t3" countUnit
+  ins "add t2, t2, t3"
   ins "sw t2, -8(a0)"
   line ".L_pmap_fdup:"
   -- Load xs[idx] into a1 (and 4(_keel_hi) for kind 1 on RV32).
@@ -1604,7 +1609,8 @@ emitRuntime = do
       ins "lw a1, 8(t5)"
       ins "lw t6, -8(a1)"
       ins "bltz t6, .L_pmap_call"
-      ins "addi t6, t6, 1024"
+      li "t4" countUnit
+      ins "add t6, t6, t4"
       ins "sw t6, -8(a1)"
       ins "j .L_pmap_call"
     else do
@@ -1615,7 +1621,8 @@ emitRuntime = do
       ins "bne t3, t4, .L_pmap_call"
       ins "lw t6, -8(a1)"
       ins "bltz t6, .L_pmap_call"
-      ins "addi t6, t6, 1024"
+      li "t4" countUnit
+      ins "add t6, t6, t4"
       ins "sw t6, -8(a1)"
       ins "j .L_pmap_call"
   line ".L_pmap_u32:"
@@ -1713,7 +1720,8 @@ emitRuntime = do
   ins ("ld a0, " ++ wd 1 ++ "(t3)")
   ins "lw t5, -8(a0)" -- the call consumes the closure; the frame keeps it
   ins "bltz t5, .L_perform_call"
-  ins "addiw t5, t5, 1024"
+  li "t6" countUnit
+  ins "add t5, t5, t6"
   ins "sw t5, -8(a0)"
   line ".L_perform_call:"
   ins "ld t6, 0(a0)"
