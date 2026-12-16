@@ -36,16 +36,16 @@ private def clampCount : W -> i64 -> i64 =
         if s then (if b < 0 then 0 else if b > 64 then 64 else b)
         else if (b as u64) > 64 then 64 else b }
 
--- Decimal digits of an unsigned n, most significant first, onto acc.
-private def digitsU64 : u64 -> List u8 ->{Diverge, Panic} List u8 =
-  \n acc. let d = Cons((n % 10 + 48) as u8, box acc) in if n < 10 then d else digitsU64 (n / 10) d
+-- Decimal digits of an unsigned n, most significant first, pushed onto acc.
+private def digitsU64 : u64 -> Array u8 ->{Diverge, Panic} Array u8 =
+  \n acc. arrayPush (if n < 10 then acc else digitsU64 (n / 10) acc) ((n % 10 + 48) as u8)
 
 -- Decimal text: signed widths as signed numbers, unsigned ones from the bit pattern.
-def showInt : W -> i64 ->{Diverge, Panic} List u8 =
+def showInt : W -> i64 ->{Diverge, Panic} Array u8 =
   \w x. case w of
     { W(s, bits) ->
-        if s && x < 0 then Cons(45, box (digitsU64 (((0 - (x + 1)) as u64) + 1) Nil))
-        else digitsU64 (x as u64) Nil }
+        if s && x < 0 then digitsU64 (((0 - (x + 1)) as u64) + 1) "-"
+        else digitsU64 (x as u64) arrayEmpty }
 
 -- a < b at width w.
 def ltInt : W -> i64 -> i64 -> Bool =
@@ -66,15 +66,14 @@ def shr : W -> i64 -> i64 -> i64 =
         else if s then a lsr c
         else ((a as u64) lsr (c as u64)) as i64 }
 
--- Lowercase hex digits of n with no leading zeros, onto acc; "0" for 0.
-private def hexAcc : u64 -> List u8 ->{Diverge, Panic} List u8 =
+-- Lowercase hex digits of n with no leading zeros, pushed onto acc; "0" for 0.
+private def hexAcc : u64 -> Array u8 ->{Diverge, Panic} Array u8 =
   \n acc. let c = n % 16 in
-    let d = Cons((if c < 10 then c + 48 else c + 87) as u8, box acc) in
-      if n < 16 then d else hexAcc (n / 16) d
+    arrayPush (if n < 16 then acc else hexAcc (n / 16) acc) ((if c < 10 then c + 48 else c + 87) as u8)
 
 -- Lowercase hex text of n, as Haskell's showHex n "".
-def hexU64 : u64 ->{Diverge, Panic} List u8 =
-  \n. hexAcc n Nil
+def hexU64 : u64 ->{Diverge, Panic} Array u8 =
+  \n. hexAcc n arrayEmpty
 
 -- The clamp of a non-NaN float to the range of a width: truncated toward zero, saturating at
 -- both ends (infinities included). u64 is split at 2^63, which an i64 can't hold.

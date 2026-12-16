@@ -1,8 +1,10 @@
--- The prelude and string literals: "text" is a List u8 of UTF-8 bytes.
+-- The prelude and string literals: "text" is an Array u8 of UTF-8 bytes.
+
+import std.bytes
 
 main =
   println "Hello from Keel!";
   printInt (-9223372036854775808); putc(10);
-  println (reverse "!olleh");
-  println (append "length of abc: " "");
-  length "abc"
+  println (bytes.fromList (reverse (bytes.toList "!olleh")));
+  println (bytes.append "length of abc: " "");
+  bytes.length "abc"

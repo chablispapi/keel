@@ -3,11 +3,11 @@
 
 import std.file
 
-def path : Unit -> List u8 = \u. "/tmp/keel-write-example.txt"
+def path : Unit -> Array u8 = \u. "/tmp/keel-write-example.txt"
 
 main =
   let wrote = file.write (path ()) "first line\n" in
   let added = file.appendTo (path ()) "second line\n" in
   case file.read (path ()) of
     { None -> println "can't read it back"; (wrote, (added, 0))
-    | Some(text) -> print text; (wrote, (added, prelude.length text)) }
+    | Some(text) -> print text; (wrote, (added, arrayLength text)) }

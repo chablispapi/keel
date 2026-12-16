@@ -354,6 +354,15 @@ private def layoutId : LS -> i64 -> i64 -> u64 -> (i64, LS) =
               let id = arrayLength la in
               (id, LS(nv, fs, ps, map.insert cmpLayoutKey key id lm, arrayPush la key, cm, ca)) } }
 
+-- A string literal's bytes, 8 to a word, little-endian (the EByte element layout).
+private def packBytes : Array u8 -> i64 ->{Diverge, Panic} List Atom =
+  \bs i. if i >= arrayLength bs then Nil else Cons(AInt(wordAt bs i 0 0), box (packBytes bs (i +% 8)))
+
+private def wordAt : Array u8 -> i64 -> i64 -> i64 ->{Diverge, Panic} i64 =
+  \bs i k acc.
+    if k >= 8 || i +% k >= arrayLength bs then acc
+    else wordAt bs i (k +% 1) (acc lor ((arrayGet bs (i +% k) as i64) lsl (8 *% k)))
+
 private def isConstAtom : Atom -> Bool =
   \a. case a of { AInt(_) -> true | ANullary(_) -> true | AStatic(_) -> true | _ -> false }
 
@@ -441,6 +450,7 @@ private def isPureConstTerm : Term ->{Diverge} Bool =
     | EBool(_) -> true
     | ENum(_, _, _) -> true
     | EFloat(_, _, _) -> true
+    | EStr(_) -> true
     | ETyApp(f, _) -> f == sArrayEmpty ()
     | ECon(_, _, args) -> all isPureConstTerm (unbox args)
     | EPair(a, b) -> isPureConstTerm (unbox a) && isPureConstTerm (unbox b)
@@ -798,6 +808,11 @@ private def lowerTerm : Info -> map.Map u32 (i64, Ty) -> LS -> List Stmt -> Term
     | EFloat(neg, m, e) ->
         let bits = literalBits neg m e in
         ANFRes(st, AInt(bits as i64), TInt(sF64 ()), stmts)
+    | EStr(bs) ->
+        -- A static Array u8 block: length, capacity, then the bytes 8 to a word.
+        let n = arrayLength bs in
+        let (ca, st1) = constBlock st (arrayLayout () +% 3) (Cons(AInt(n), box Cons(AInt(n), box (packBytes bs 0)))) in
+        ANFRes(st1, ca, tBytes (), stmts)
     | EVar(x) -> (case map.lookup symCmp x env of
         { Some(it) -> let (ir, t) = it in ANFRes(st, AVar(ir), t, stmts)
         | None -> case info of

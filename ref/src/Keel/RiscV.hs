@@ -1732,13 +1732,13 @@ emitRuntime = do
   ins "ld ra, 24(sp)"
   ins "addi sp, sp, 32"
   ins "ret"
-  -- The machine: out and putc print, getc reads the UART; MMIO reads and writes device
+  -- The machine: out, putc and putBytes print, getc reads the UART; MMIO reads and writes device
   -- memory; Hart reads and sets control registers and waits for interrupts; there are no files.
   line ".L_perform_machine:"
   -- No file system: openFile, createFile and appendFile drop the path and fail; writeBytes
   -- drops its pair and fails; readByte and closeFile, which only a successful open would
   -- reach, give -1.
-  forM_ [("putc", ".L_putc_op"), ("getc", ".L_getc_op"), ("read8", ".L_read8"), ("read32", ".L_read32"), ("write8", ".L_write8"), ("write32", ".L_write32"), ("csrRead", ".L_csr_read"), ("csrSet", ".L_csr_set"), ("wfi", ".L_wfi"), ("openFile", ".L_open_op"), ("createFile", ".L_open_op"), ("appendFile", ".L_open_op"), ("writeBytes", ".L_net_drop"), ("readByte", ".L_no_file"), ("readAllBytes", ".L_net_recv"), ("closeFile", ".L_no_file")] $ \(op, l) ->
+  forM_ [("putc", ".L_putc_op"), ("putBytes", ".L_putbytes_op"), ("getc", ".L_getc_op"), ("read8", ".L_read8"), ("read32", ".L_read32"), ("write8", ".L_write8"), ("write32", ".L_write32"), ("csrRead", ".L_csr_read"), ("csrSet", ".L_csr_set"), ("wfi", ".L_wfi"), ("openFile", ".L_open_op"), ("createFile", ".L_open_op"), ("appendFile", ".L_open_op"), ("writeBytes", ".L_net_drop"), ("readByte", ".L_no_file"), ("readAllBytes", ".L_net_recv"), ("closeFile", ".L_no_file")] $ \(op, l) ->
     ins ("li t0, " ++ show (opNumber op)) >> ins ("beq a0, t0, " ++ l)
   ins ("li t0, " ++ show (opNumber "tcpListen")) -- the Net operations, the last ones
   ins "bgeu a0, t0, .L_no_net"
@@ -1754,6 +1754,27 @@ emitRuntime = do
   line ".L_putc_op:"
   ins "mv a0, a1"
   ins "call _keel_putc"
+  ins "li a0, 0"
+  ins "j .L_machine_ret"
+  -- putBytes: a1 = an Array u8 (owned). Each byte to the UART, then drop it. The array at
+  -- 8(sp), the index at 16(sp).
+  line ".L_putbytes_op:"
+  ins "sd a1, 8(sp)"
+  ins "sd zero, 16(sp)"
+  line ".L_putbytes_loop:"
+  ins "ld t0, 8(sp)"
+  ins "ld t1, 16(sp)"
+  ins "ld t2, 0(t0)"
+  ins "bgeu t1, t2, .L_putbytes_done"
+  ins "add t3, t0, t1"
+  ins ("lbu a0, " ++ wd 2 ++ "(t3)")
+  ins "addi t1, t1, 1"
+  ins "sd t1, 16(sp)"
+  ins "call _keel_putc"
+  ins "j .L_putbytes_loop"
+  line ".L_putbytes_done:"
+  ins "mv a0, t0"
+  ins "call _keel_drop"
   ins "li a0, 0"
   ins "j .L_machine_ret"
   -- ponytail: -1 when no byte is waiting (bit 0 of the line status register), not a blocking

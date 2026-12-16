@@ -73,6 +73,10 @@ def pTy : Ty ->{IO, Diverge, Panic} Unit =
 def pNum : Bool -> u64 ->{IO, Diverge, Panic} Unit =
   \neg v. (if neg && v != 0 then putc('-') else ()); printU64 v
 
+-- A string literal's bytes, each after a space.
+def pBytes : Array u8 -> i64 ->{IO, Diverge, Panic} Unit =
+  \bs i. if i >= arrayLength bs then () else (putc(' '); printU64 (arrayGet bs i as u64); pBytes bs (i + 1))
+
 def pTerm : Term ->{IO, Diverge, Panic} Unit =
   \e. case e of
     { EVar(x) -> printB x
@@ -91,6 +95,7 @@ def pTerm : Term ->{IO, Diverge, Panic} Unit =
     | EAssign(x, a) -> print "(:= "; printB x; terms (Cons(unbox a, box Nil))
     | ESeq(a, b) -> print "(seq"; terms (Cons(unbox a, box Cons(unbox b, box Nil)))
     | EAt(f, l, c, b) -> pTerm (unbox b)
+    | EStr(bs) -> print "(string"; pBytes bs 0; putc(')')
     | ECon(c, ts, xs) -> print "(con "; printB c; putc(' '); plist pTy (unbox ts); terms (unbox xs)
     | ECase(a, alts) ->
         print "(case "; pTerm (unbox a);

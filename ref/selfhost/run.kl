@@ -10,27 +10,28 @@
 
 import std.string
 import std.file
+import std.bytes
 import load
 import checker
 import eval
 
 -- The first line of stdin, read byte by byte so the rest stays for the program.
-def readLine : List u8 ->{Input, Diverge} List u8 =
-  \acc. let c = getc () in if c < 0 || c == 10 then reverse acc else readLine (Cons(c as u8, box acc))
+def readLine : Array u8 ->{Input, Diverge} Array u8 =
+  \acc. let c = getc () in if c < 0 || c == 10 then acc else readLine (arrayPush acc (c as u8))
 
 -- The files a program may read (ref/test/Native.hs's machineFor).
-def disk : Unit ->{Files, Diverge} List (List u8, List u8) =
-  \u. case file.read "examples/fact.kl" of { Some(t) -> Cons(("examples/fact.kl", t), box Nil) | None -> Nil }
+def disk : Unit ->{Files, Diverge, Panic} List (Array u8, List u8) =
+  \u. case file.read "examples/fact.kl" of { Some(t) -> Cons(("examples/fact.kl", bytes.toList t), box Nil) | None -> Nil }
 
-def printFiles : List (List u8, List u8) ->{IO, Diverge, Panic} Unit =
+def printFiles : List (Array u8, List u8) ->{IO, Diverge, Panic} Unit =
   \fs. case fs of
     { Nil -> ()
     | Cons(pt, rest) -> let (path, text) = pt in
-        print "file "; print path; putc(' '); printInt (length text); putc('\n'); print text; putc('\n');
+        print "file "; print path; putc(' '); printInt (prelude.length text); putc('\n'); print (bytes.fromList text); putc('\n');
         printFiles (unbox rest) }
 
 main =
-  case programOf (readLine Nil) of
+  case programOf (readLine arrayEmpty) of
     { Err(e) -> println e; -1
     | Ok(p) -> let (tab, rest0) = p in let (lib, rest) = rest0 in let (decls, entry) = rest in
         case entry of

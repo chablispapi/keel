@@ -1,30 +1,40 @@
--- bytes.compare agrees with string.compare on every pair of samples: differences at each byte of
--- a word, lengths around multiples of 8, long shared prefixes, bytes of 128 and up, and empty.
+-- bytes.compare (natively a word at a time) agrees with byte order on lists for every pair of
+-- samples: differences at each byte of a word, lengths around multiples of 8, long shared
+-- prefixes, bytes of 128 and up, and empty.
 -- (High bytes are built directly: in a literal, an escape above 127 is a code point.)
 import std.bytes
-import std.string
 
-def samples : Unit -> List (List u8) = \u.
+def high : u8 -> Array u8 = \b. bytes.fromList (Cons(b, box Nil))
+
+def samples : Unit ->{Diverge, Panic} List (Array u8) = \u.
   Cons("", box Cons("a", box Cons("b", box Cons("abcdefgh", box Cons("abcdefgi", box
   Cons("abcdefg", box Cons("abcdefghi", box Cons("bbcdefgh", box Cons("abcdxfgh", box
   Cons("abcdefghabcdefgh", box Cons("abcdefghabcdefgx", box Cons("abcdefghabcdefg", box
   Cons("identifier_1999", box Cons("identifier_2000", box Cons("identifier_", box
-  Cons(Cons(200, box "abc"), box Cons("\127abc", box Cons(prelude.append "abcdefgh" (Cons(255, box Nil)), box Cons("abcdefgh\001", box
+  Cons(bytes.append (high 200) "abc", box Cons("\127abc", box Cons(bytes.append "abcdefgh" (high 255), box Cons("abcdefgh\001", box
   Nil)))))))))))))))))))
+
+-- Byte order on lists, the reference.
+def listCompare : List u8 -> List u8 -> Ordering =
+  \a b. case a of
+    { Nil -> case b of { Nil -> Equal | Cons(y, ys) -> Less }
+    | Cons(x, xs) -> case b of
+        { Nil -> Greater
+        | Cons(y, ys) -> if x < y then Less else if y < x then Greater else listCompare (unbox xs) (unbox ys) } }
 
 def ord : Ordering -> i64 = \o. case o of { Less -> -1 | Equal -> 0 | Greater -> 1 }
 
 -- How many pairs (x, y) the two comparisons disagree on, and how many are Less.
-def against : List u8 -> List (List u8) -> (i64, i64) -> (i64, i64) =
+def against : Array u8 -> List (Array u8) -> (i64, i64) ->{Diverge, Panic} (i64, i64) =
   \x ys acc. case ys of
     { Nil -> acc
     | Cons(y, rest) ->
-        let s = ord (string.compare x y) in
-        let b = ord (bytes.compare (bytes.fromList x) (bytes.fromList y)) in
+        let s = ord (listCompare (bytes.toList x) (bytes.toList y)) in
+        let b = ord (bytes.compare x y) in
         let (bad, less) = acc in
         against x (unbox rest) ((if s == b then bad else bad +% 1), (if s < 0 then less +% 1 else less)) }
 
-def all : List (List u8) -> List (List u8) -> (i64, i64) -> (i64, i64) =
+def all : List (Array u8) -> List (Array u8) -> (i64, i64) ->{Diverge, Panic} (i64, i64) =
   \xs ys acc. case xs of { Nil -> acc | Cons(x, rest) -> all (unbox rest) ys (against x ys acc) }
 
 main = let ss = samples () in all ss ss (0, 0)

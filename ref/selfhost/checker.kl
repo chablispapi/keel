@@ -110,7 +110,7 @@ def sEqual : List u32 -> List u32 -> Bool =
 
 def isNil : forall (a : Free). List a -> Bool = \xs. case xs of { Nil -> true | Cons(x, rest) -> false }
 
-private def insertStrSorted : List u8 -> List (List u8) -> List (List u8) =
+private def insertStrSorted : Array u8 -> List (Array u8) -> List (Array u8) =
   \s xs. case xs of
     { Nil -> Cons(s, box Nil)
     | Cons(y, rest) -> case string.compare s y of
@@ -118,12 +118,12 @@ private def insertStrSorted : List u8 -> List (List u8) -> List (List u8) =
         | Equal -> Cons(y, rest)
         | Greater -> Cons(y, box (insertStrSorted s (unbox rest))) } }
 
-private def sortStrs : List (List u8) -> List (List u8) =
+private def sortStrs : List (Array u8) -> List (Array u8) =
   \xs. foldl (\acc s. insertStrSorted s acc) Nil xs
 
 -- "{A, B}", or "" for no effects (Keel.Syntax.prettyEff), sorted alphabetically.
-def showSet : SymTab -> List u32 ->{Diverge, Panic} List u8 =
-  \tab e. case e of { Nil -> "" | Cons(x, rest) -> append "{" (append (string.join ", " (sortStrs (map (\s. symStr tab s) e))) "}") }
+def showSet : SymTab -> List u32 ->{Diverge, Panic} Array u8 =
+  \tab e. case e of { Nil -> "" | Cons(x, rest) -> string.concat "{" (string.concat (string.join ", " (sortStrs (map (\s. symStr tab s) e))) "}") }
 
 -- Maps keyed by names.
 def get : forall (v : Free). u32 -> map.Map u32 v -> Option v = \k m. map.lookup symCmp k m
@@ -191,48 +191,48 @@ def allocTy : Ty ->{Diverge} Ty =
     | other -> other }
 
 -- Keel.Syntax.prettyTy.
-def showTy : SymTab -> Ty ->{Diverge, Panic} List u8 =
+def showTy : SymTab -> Ty ->{Diverge, Panic} Array u8 =
   \tab t. case t of
     { TUnit -> "Unit"
     | TBool -> "Bool"
     | TInt(n) -> symStr tab n
     | TVar(v) -> symStr tab v
     | THole -> "_"
-    | TFun(p, e, r) -> append (paren tab (unbox p)) (append " →" (append (showRow tab e) (append " " (showTy tab (unbox r)))))
-    | TLFun(p, e, r) -> append (paren tab (unbox p)) (append " ⊸" (append (showRow tab e) (append " " (showTy tab (unbox r)))))
-    | TData(d, ts) -> (case unbox ts of { Nil -> symStr tab d | more -> append (symStr tab d) (append "[" (append (string.join ", " (map (\a. showTy tab a) more)) "]")) })
-    | TBox(a) -> append "Box " (paren tab (unbox a))
-    | TPair(a, b) -> append (paren tab (unbox a)) (append " ⊗ " (paren tab (unbox b)))
-    | TForall(vs, es, b) -> append "∀" (append (string.join " " (append (map (\v. let (n, k) = v in symStr tab n) vs) (map (\s. symStr tab s) es))) (append ". " (showTy tab (unbox b))))
-    | TRef(a) -> append "&" (paren tab (unbox a))
-    | TMut(a) -> append "&mut " (paren tab (unbox a)) }
+    | TFun(p, e, r) -> string.concat (paren tab (unbox p)) (string.concat " →" (string.concat (showRow tab e) (string.concat " " (showTy tab (unbox r)))))
+    | TLFun(p, e, r) -> string.concat (paren tab (unbox p)) (string.concat " ⊸" (string.concat (showRow tab e) (string.concat " " (showTy tab (unbox r)))))
+    | TData(d, ts) -> (case unbox ts of { Nil -> symStr tab d | more -> string.concat (symStr tab d) (string.concat "[" (string.concat (string.join ", " (map (\a. showTy tab a) more)) "]")) })
+    | TBox(a) -> string.concat "Box " (paren tab (unbox a))
+    | TPair(a, b) -> string.concat (paren tab (unbox a)) (string.concat " ⊗ " (paren tab (unbox b)))
+    | TForall(vs, es, b) -> string.concat "∀" (string.concat (string.join " " (append (map (\v. let (n, k) = v in symStr tab n) vs) (map (\s. symStr tab s) es))) (string.concat ". " (showTy tab (unbox b))))
+    | TRef(a) -> string.concat "&" (paren tab (unbox a))
+    | TMut(a) -> string.concat "&mut " (paren tab (unbox a)) }
 
-def paren : SymTab -> Ty ->{Diverge, Panic} List u8 =
+def paren : SymTab -> Ty ->{Diverge, Panic} Array u8 =
   \tab t. case t of
-    { TFun(p, e, r) -> append "(" (append (showTy tab t) ")")
-    | TLFun(p, e, r) -> append "(" (append (showTy tab t) ")")
-    | TPair(a, b) -> append "(" (append (showTy tab t) ")")
+    { TFun(p, e, r) -> string.concat "(" (string.concat (showTy tab t) ")")
+    | TLFun(p, e, r) -> string.concat "(" (string.concat (showTy tab t) ")")
+    | TPair(a, b) -> string.concat "(" (string.concat (showTy tab t) ")")
     | _ -> showTy tab t }
 
-def showRow : SymTab -> List u32 ->{Diverge, Panic} List u8 =
+def showRow : SymTab -> List u32 ->{Diverge, Panic} Array u8 =
   \tab e. showSet tab (if elem (sAlloc ()) e then sDelete (sAlloc ()) e else sInsert (sNoAlloc ()) e)
 
 -- Errors -------------------------------------------------------------------------------------
 
 -- The verdict line keelc prints, then (for people) what went wrong.
-def errLine : List u8 -> List u8 ->{Diverge} List u8 =
-  \kind msg. append "error [" (append kind (append "]: " msg))
+def errLine : Array u8 -> Array u8 ->{Diverge, Panic} Array u8 =
+  \kind msg. string.concat "error [" (string.concat kind (string.concat "]: " msg))
 
 -- An error raised inside a term with no position yet gets the term's: file:line:col: error …
 -- (Keel.Check.atPos). "unsupported: …" stays as it is.
-def placeErr : SymTab -> u32 -> i64 -> i64 -> Option (List u8) ->{Diverge, Panic} Option (List u8) =
+def placeErr : SymTab -> u32 -> i64 -> i64 -> Option (Array u8) ->{Diverge, Panic} Option (Array u8) =
   \tab f l c er. case er of
-    { Some(m) -> if startsWith "error [" m then Some(append (symStr tab f) (append ":" (append (string.fromInt l) (append ":" (append (string.fromInt c) (append ": " m)))))) else Some(m)
+    { Some(m) -> if startsWith "error [" m then Some(string.concat (symStr tab f) (string.concat ":" (string.concat (string.fromInt l) (string.concat ":" (string.concat (string.fromInt c) (string.concat ": " m)))))) else Some(m)
     | None -> None }
 
 -- Pass 1's errors are sticky: only one raised inside the term (none before it) is placed.
 -- Pending range-overflow diagnostics get placed on the innermost EAt the same way.
-def placeSt : Option (List u8) -> u32 -> i64 -> i64 -> St ->{Diverge, Panic} St =
+def placeSt : Option (Array u8) -> u32 -> i64 -> i64 -> St ->{Diverge, Panic} St =
   \before f l c st.
     let tab = stTab st in
     let st1 = case st of
@@ -242,16 +242,16 @@ def placeSt : Option (List u8) -> u32 -> i64 -> i64 -> St ->{Diverge, Panic} St 
       { Some(m) -> st1
       | None -> case st1 of { St(n, ts, es, used, lits, e, sf) -> St(n, ts, es, used, lits, placeErr tab f l c e, sf) } }
 
-def startsWith : List u8 -> List u8 -> Bool =
-  \p s. case p of
-    { Nil -> true
-    | Cons(x, pr) -> case s of { Nil -> false | Cons(y, sr) -> x == y && startsWith (unbox pr) (unbox sr) } }
+def startsWith : Array u8 -> Array u8 ->{Diverge, Panic} Bool = \p s. prefixFrom p s 0
+
+private def prefixFrom : Array u8 -> Array u8 -> i64 ->{Diverge, Panic} Bool =
+  \p s i. if i == arrayLength p then true else if i == arrayLength s then false else arrayGet p i == arrayGet s i && prefixFrom p s (i + 1)
 
 -- A term without its positions on top.
 def unAt : Term -> Term = \e. case e of { EAt(f, l, c, b) -> unAt (unbox b) | _ -> e }
 
 -- The first error wins.
-def orErr : Option (List u8) -> Option (List u8) -> Option (List u8) =
+def orErr : Option (Array u8) -> Option (Array u8) -> Option (Array u8) =
   \a b. case a of { None -> b | Some(m) -> Some(m) }
 
 -- The signature ---------------------------------------------------------------------------
@@ -299,7 +299,7 @@ def tBytes : Unit -> Ty = \u. TData(sArray (), box (ty1 (TInt(sU8 ()))))
 
 -- Keel.Syntax.builtinEffects, in order.
 def builtinEffects : Unit -> List (u32, List Ctor) = \u.
-  Cons((sIO (), Cons(Ctor(sOut (), ty2 (TInt(sI64 ())) (TUnit)), box Cons(Ctor(sPutc (), ty2 (TInt(sU8 ())) (TUnit)), box Nil))), box
+  Cons((sIO (), Cons(Ctor(sOut (), ty2 (TInt(sI64 ())) (TUnit)), box Cons(Ctor(sPutc (), ty2 (TInt(sU8 ())) (TUnit)), box Cons(Ctor(sPutBytes (), ty2 (tBytes ()) (TUnit)), box Nil)))), box
   Cons((sInput (), Cons(Ctor(sGetc (), ty2 (TUnit) (TInt(sI64 ()))), box Nil)), box
   Cons((sMMIO (), Cons(Ctor(sRead8 (), ty2 (TInt(sUsize ())) (TInt(sU8 ()))), box Cons(Ctor(sRead32 (), ty2 (TInt(sUsize ())) (TInt(sU32 ()))), box
                 Cons(Ctor(sWrite8 (), ty2 (tPair (TInt(sUsize ())) (TInt(sU8 ()))) (TUnit)), box Cons(Ctor(sWrite32 (), ty2 (tPair (TInt(sUsize ())) (TInt(sU32 ()))) (TUnit)), box Nil))))), box
@@ -383,36 +383,36 @@ def eraseEff : Ty ->{Diverge} Ty =
     | other -> other }
 
 -- `got` doesn't fit `expected`: EffectMismatch when only effects differ (Keel.Check.mismatch).
-def mismatch : SymTab -> Ty -> Ty ->{Diverge, Panic} List u8 =
+def mismatch : SymTab -> Ty -> Ty ->{Diverge, Panic} Array u8 =
   \tab expected got.
-    let msg = append "expected " (append (showTy tab expected) (append ", got " (showTy tab got))) in
+    let msg = string.concat "expected " (string.concat (showTy tab expected) (string.concat ", got " (showTy tab got))) in
     if sub (eraseEff got) (eraseEff expected) then errLine "EffectMismatch" msg else errLine "Mismatch" msg
 
 -- Well-formedness -------------------------------------------------------------------------
 
-def wfTy : Sig -> Ty ->{Diverge, Panic} Option (List u8) =
+def wfTy : Sig -> Ty ->{Diverge, Panic} Option (Array u8) =
   \s t. case t of
     { TFun(p, e, r) -> orErr (wfEff s e) (orErr (wfTy s (unbox p)) (wfTy s (unbox r)))
     | TLFun(p, e, r) -> orErr (wfEff s e) (orErr (wfTy s (unbox p)) (wfTy s (unbox r)))
     | TBox(a) -> wfTy s (unbox a)
     | TPair(a, b) -> orErr (wfTy s (unbox a)) (wfTy s (unbox b))
-    | TVar(a) -> if has a (sigTv s) then None else Some(errLine "Unbound" (append "type variable " (symStr (sigTab s) a)))
+    | TVar(a) -> if has a (sigTv s) then None else Some(errLine "Unbound" (string.concat "type variable " (symStr (sigTab s) a)))
     | TData(d, ts) ->
-        if not (has d (sigData s) || has d (sigCodata s)) then Some(errLine "Unbound" (append "type " (symStr (sigTab s) d)))
-        else if length (paramsOf s d) != length (unbox ts) then Some(errLine "Mismatch" (append (symStr (sigTab s) d) ": wrong number of type arguments"))
+        if not (has d (sigData s) || has d (sigCodata s)) then Some(errLine "Unbound" (string.concat "type " (symStr (sigTab s) d)))
+        else if length (paramsOf s d) != length (unbox ts) then Some(errLine "Mismatch" (string.concat (symStr (sigTab s) d) ": wrong number of type arguments"))
         else foldl (\acc a. orErr acc (wfTy s a)) None (unbox ts)
-    | TForall(vs, es, b) -> Some(errLine "HigherRank" (append "∀ is only allowed at the top of a definition's type: " (showTy (sigTab s) t)))
+    | TForall(vs, es, b) -> Some(errLine "HigherRank" (string.concat "∀ is only allowed at the top of a definition's type: " (showTy (sigTab s) t)))
     | TRef(a) -> Some(errLine "RefEscape" "reference type in core")
     | TMut(a) -> Some(errLine "RefEscape" "reference type in core")
     | _ -> None }
 
-def wfEff : Sig -> List u32 ->{Diverge, Panic} Option (List u8) =
+def wfEff : Sig -> List u32 ->{Diverge, Panic} Option (Array u8) =
   \s e. case e of
     { Nil -> None
     | Cons(l, rest) ->
         if has l (sigEffs s) || elem l (Cons(sThread (), box Cons(sPanic (), box Cons(sDiverge (), box Cons(sAlloc (), box Nil))))) || elem l (sigEv s)
         then wfEff s (unbox rest)
-        else Some(errLine "Unbound" (append "effect " (symStr (sigTab s) l))) }
+        else Some(errLine "Unbound" (string.concat "effect " (symStr (sigTab s) l))) }
 
 -- Some name in the list twice?
 private def dupGo : map.Map u32 Bool -> List u32 ->{Diverge} Bool =
@@ -422,14 +422,14 @@ private def dupGo : map.Map u32 Bool -> List u32 ->{Diverge} Bool =
 
 def dup : List u32 ->{Diverge} Bool = \xs. dupGo map.Tip xs
 
-def unique : List u8 -> List u32 ->{Diverge} Option (List u8) =
-  \what ns. if dup ns then Some(errLine "BadDecl" (append "duplicate " (append what " name"))) else None
+def unique : Array u8 -> List u32 ->{Diverge, Panic} Option (Array u8) =
+  \what ns. if dup ns then Some(errLine "BadDecl" (string.concat "duplicate " (string.concat what " name"))) else None
 
 def ctorName : Ctor -> u32 = \c. case c of { Ctor(n, fs) -> n }
 def ctorFields : Ctor -> List Ty = \c. case c of { Ctor(n, fs) -> fs }
 
 -- Each item, with the error of the first that has one.
-def firstErr : forall (a : Free) 'e. (a ->{'e} Option (List u8)) -> List a ->{'e, Diverge} Option (List u8) =
+def firstErr : forall (a : Free) 'e. (a ->{'e} Option (Array u8)) -> List a ->{'e, Diverge} Option (Array u8) =
   \f xs. case xs of { Nil -> None | Cons(x, rest) -> case f x of { None -> firstErr f (unbox rest) | Some(m) -> Some(m) } }
 
 -- Build only the Sig tables (without declaration validation), for pass 1.
@@ -449,7 +449,7 @@ def buildSigOnly : SymTab -> List Decl ->{Diverge, Panic} Sig =
 
 -- Keel.Check.buildSig: the signature of the declarations (with Option and Array), and the
 -- first error in them.
-def buildSig : SymTab -> List Decl ->{Diverge, Panic} (Sig, Option (List u8)) =
+def buildSig : SymTab -> List Decl ->{Diverge, Panic} (Sig, Option (Array u8)) =
   \tab userDecls.
     let decls = append (builtinData ()) userDecls in
     let datas = concatMap (\d. case d of { DData(lin, n, ps, cs) -> Cons((n, (lin, (ps, cs))), box Nil) | _ -> Nil }) decls in
@@ -478,13 +478,13 @@ def buildSig : SymTab -> List Decl ->{Diverge, Panic} (Sig, Option (List u8)) =
                 firstErr (\c. firstErr (\f.
                   orErr (wfTy (inDecl ps) f)
                     (if not lin && isLin (inDecl ps) f
-                     then Some(errLine "LinearField" (append (symStr tab n) (append "." (append (symStr tab (ctorName c)) (append " has a linear field but " (append (symStr tab n) " is not linear"))))))
+                     then Some(errLine "LinearField" (string.concat (symStr tab n) (string.concat "." (string.concat (symStr tab (ctorName c)) (string.concat " has a linear field but " (string.concat (symStr tab n) " is not linear"))))))
                      else None)) (ctorFields c)) cs) datas)
       (orErr (firstErr (\d. let (n, po) = d in let (ps, os) = po in firstErr (\o. firstErr (\t. wfTy (inDecl ps) t) (ctorFields o)) os) codatas)
       (orErr (firstErr (\d. let (n, info) = d in
-                  if elem n (reachUnboxed s n) then Some(errLine "InfiniteSize" (append (symStr tab n) " contains itself without Box")) else None) datas)
+                  if elem n (reachUnboxed s n) then Some(errLine "InfiniteSize" (string.concat (symStr tab n) " contains itself without Box")) else None) datas)
       (let vm = variances s types in
-       firstErr (\d. if any (\f. negative vm d true f) (fieldsOf s d) then Some(errLine "NonPositive" (append (symStr tab d) " occurs to the left of an arrow in its own definition")) else None) types)))))))))))) in
+       firstErr (\d. if any (\f. negative vm d true f) (fieldsOf s d) then Some(errLine "NonPositive" (string.concat (symStr tab d) " occurs to the left of an arrow in its own definition")) else None) types)))))))))))) in
     (s, err)
 
 def fst : forall (a : Free) (b : Free). (a, b) -> a = \p. let (a, b) = p in a
@@ -579,24 +579,24 @@ data Iv = Iv(i64, i64, Bool)
 data RangeInfo = RangeInfo(u32, Bool, u64, Bool, u64)
 
 -- Surf(bitdata map, range map, interval of the expression just inferred/checked, first range-Panic cause, symtab).
-data Surf = Surf(map.Map u32 (u32, List Field), map.Map u32 RangeInfo, Option Iv, Option (List u8), SymTab)
+data Surf = Surf(map.Map u32 (u32, List Field), map.Map u32 RangeInfo, Option Iv, Option (Array u8), SymTab)
 
 -- St(next variable number, solved type variables, effect variables ↦ labels so far, names
 -- taken in this definition, the variables of width-inferred literals, the first error, surf).
-data St = St(i64, map.Map u32 Ty, map.Map u32 (List u32), map.Map u32 Bool, List u32, Option (List u8), Surf)
+data St = St(i64, map.Map u32 Ty, map.Map u32 (List u32), map.Map u32 Bool, List u32, Option (Array u8), Surf)
 
 def stTab : St -> SymTab =
   \st. case st of { St(n, ts, es, used, lits, e, sf) -> case sf of { Surf(bn, rn, iv, ov, tb) -> tb } }
 
-def stErr : St -> Option (List u8) = \st. case st of { St(n, ts, es, used, lits, e, bn) -> e }
+def stErr : St -> Option (Array u8) = \st. case st of { St(n, ts, es, used, lits, e, bn) -> e }
 
-def failSt : St -> List u8 -> List u8 ->{Diverge} St =
+def failSt : St -> Array u8 -> Array u8 ->{Diverge, Panic} St =
   \st kind msg. case st of { St(n, ts, es, used, lits, e, bn) -> St(n, ts, es, used, lits, orErr e (Some(errLine kind msg)), bn) }
 
-def unsupported : St -> List u8 ->{Diverge} St =
-  \st what. case st of { St(n, ts, es, used, lits, e, bn) -> St(n, ts, es, used, lits, orErr e (Some(append "unsupported: " what)), bn) }
+def unsupported : St -> Array u8 ->{Diverge, Panic} St =
+  \st what. case st of { St(n, ts, es, used, lits, e, bn) -> St(n, ts, es, used, lits, orErr e (Some(string.concat "unsupported: " what)), bn) }
 
-def withErr : St -> Option (List u8) -> St =
+def withErr : St -> Option (Array u8) -> St =
   \st m. case st of { St(n, ts, es, used, lits, e, bn) -> St(n, ts, es, used, lits, orErr e m, bn) }
 
 def freshName : St ->{Diverge, Panic} (u32, St) =
@@ -667,12 +667,12 @@ def isIntTy : Ty -> Bool = \t. case t of { TInt(n) -> not ((n == sF64 ())) | _ -
 def bindMeta : St -> u32 -> Ty ->{Diverge, Panic} St =
   \st n t.
     let t2 = zonk st t in
-    if occurs n t2 then failSt st "Mismatch" (append "infinite type: " (append (symStr (stTab st) n) (append " = " (showTy (stTab st) t2))))
+    if occurs n t2 then failSt st "Mismatch" (string.concat "infinite type: " (string.concat (symStr (stTab st) n) (string.concat " = " (showTy (stTab st) t2))))
     else
       let st = case st of { St(k, ts, es, used, lits, e, bn) ->
         if elem n lits then (case t2 of
-          { TVar(m) -> if isMeta m then St(k, ts, es, used, Cons(m, box lits), e, bn) else failSt (St(k, ts, es, used, lits, e, bn)) "Mismatch" (append "expected " (append (showTy (stTab st) t2) ", got an integer"))
-          | _ -> if isIntOrRange (stRanges (St(k, ts, es, used, lits, e, bn))) t2 then St(k, ts, es, used, lits, e, bn) else failSt (St(k, ts, es, used, lits, e, bn)) "Mismatch" (append "expected " (append (showTy (stTab st) t2) ", got an integer")) })
+          { TVar(m) -> if isMeta m then St(k, ts, es, used, Cons(m, box lits), e, bn) else failSt (St(k, ts, es, used, lits, e, bn)) "Mismatch" (string.concat "expected " (string.concat (showTy (stTab st) t2) ", got an integer"))
+          | _ -> if isIntOrRange (stRanges (St(k, ts, es, used, lits, e, bn))) t2 then St(k, ts, es, used, lits, e, bn) else failSt (St(k, ts, es, used, lits, e, bn)) "Mismatch" (string.concat "expected " (string.concat (showTy (stTab st) t2) ", got an integer")) })
         else St(k, ts, es, used, lits, e, bn) } in
       case st of { St(k, ts, es, used, lits, e, bn) -> St(k, put n t2 ts, es, used, lits, e, bn) }
 
@@ -702,7 +702,7 @@ def rel : St -> Bool -> Ty -> Ty ->{Diverge, Panic} St =
 
 def relOther : St -> Ty -> Ty ->{Diverge, Panic} St =
   \st a b. if tyEq a b then st
-    else failSt st "Mismatch" (append "expected " (append (showTy (stTab st) (zonk st b)) (append ", got " (showTy (stTab st) (zonk st a)))))
+    else failSt st "Mismatch" (string.concat "expected " (string.concat (showTy (stTab st) (zonk st b)) (string.concat ", got " (showTy (stTab st) (zonk st a)))))
 
 def relAll : St -> List Ty -> List Ty ->{Diverge, Panic} St =
   \st ts us. case (ts, us) of
@@ -788,7 +788,7 @@ def content : Ty -> Ty = \t. case t of { TMut(c) -> unbox c | TRef(c) -> unbox c
 -- A constructor's data type, field types, and type arguments (fresh when none are given).
 def conInfo : St -> Env -> u32 -> List Ty ->{Diverge, Panic} (u32, (List Ty, (List Ty, St))) =
   \st env c tys. case get c (sigCons (envSig env)) of
-    { None -> (sEmpty (), (Nil, (Nil, failSt st "Unbound" (append "constructor " (symStr (stTab st) c)))))
+    { None -> (sEmpty (), (Nil, (Nil, failSt st "Unbound" (string.concat "constructor " (symStr (stTab st) c)))))
     | Some(info) -> let (fields, d) = info in
         let ps = dataParams (envSig env) d in
         let (tys2, st) = if isNil tys then freshTys st ps else fills st (map allocTy tys) in
@@ -830,7 +830,7 @@ def check : St -> Env -> Term -> Ty ->{Diverge, Panic} C =
                 { Some(ri) -> case ri of
                     { RangeInfo(it, loN, loV, hiN, hiV) ->
                         if inRange ri neg mag then C(ENum(neg, mag, it), Nil, setIv st (numIv neg mag))
-                        else C(tm, Nil, failSt st "Mismatch" (append "literal is out of range for " (symStr (stTab st) r))) }
+                        else C(tm, Nil, failSt st "Mismatch" (string.concat "literal is out of range for " (symStr (stTab st) r))) }
                 | None -> checkBy st env tm ex })
             else checkBy st env tm ex
         | _ -> checkBy st env tm ex })
@@ -880,7 +880,7 @@ def cocaseTerm : St -> Env -> u32 -> List Ty -> List Alt ->{Diverge, Panic} C =
     let tv = fromPairs (zipL ps tys) in
     let step = \acc b. let (done, st) = acc in case b of
       { Alt(o, xs, body) -> case firstOf (\c. case c of { Ctor(n, ts) -> if eq n o then Some(nth 0 ts) else None }) obs of
-          { None -> (done, failSt st "NonExhaustive" (append (symStr (stTab st) d) (append " has no observation " (symStr (stTab st) o))))
+          { None -> (done, failSt st "NonExhaustive" (string.concat (symStr (stTab st) d) (string.concat " has no observation " (symStr (stTab st) o))))
           | Some(ot) -> case check st env body (substTy tv map.Tip ot) of
               { C(b2, eb, st) -> (append done (Cons(Alt(o, xs, b2), box Nil)), st) } } } in
     let (bs2, st) = foldl step (Nil, st) bs in
@@ -892,7 +892,7 @@ def firstOf : forall (a : Free) (b : Free) 'e. (a ->{'e} Option b) -> List a ->{
 -- A constructor with fields written without them: usually C (x) for C(x) (Keel.Infer.noFields).
 def noFields : St -> u32 -> List Ty -> List Term ->{Diverge, Panic} St =
   \st c fields args.
-    if isNil args && not (isNil fields) then failSt st "Mismatch" (append (symStr (stTab st) c) " has fields: write it with them, with no space before the parenthesis")
+    if isNil args && not (isNil fields) then failSt st "Mismatch" (string.concat (symStr (stTab st) c) " has fields: write it with them, with no space before the parenthesis")
     else st
 
 def conFields : Env -> u32 ->{Diverge} List Ty =
@@ -936,12 +936,12 @@ def infer : St -> Env -> Term ->{Diverge, Panic} R =
                     instantiate st env x vs es (unbox b) tys
                 | _ -> R(tm, t, diverge env x, setIv st (tyIv (envRanges env) t)) })
             | None ->
-                if has x (sigOps (envSig env)) then R(tm, TUnit, Nil, failSt st "Mismatch" (append "operation " (append (symStr (stTab st) x) " must be applied")))
+                if has x (sigOps (envSig env)) then R(tm, TUnit, Nil, failSt st "Mismatch" (string.concat "operation " (string.concat (symStr (stTab st) x) " must be applied")))
                 else if has x (envCells env) then (case get x (envCells env) of
                   { Some(info) -> let (it, lenp) = info in let (arr, no) = lenp in R(tm, TUnit, Nil, failSt st "Mismatch" (cellUse (stTab st) x arr))
                   | None -> R(tm, TUnit, Nil, st) })
                 else if (x == sArrayEmpty ()) then (let (m, st) = freshTy st in R(ETyApp(x, box (ty1 m)), TData(sArray (), box (ty1 m)), Nil, setIv st None))
-                else if isSome (floatOpType x) || isSome (arrayOpType x TUnit) || (x == sArena ()) || (x == sPar ()) || (x == sParMap ()) || (x == sThreadSpawn ()) then R(tm, TUnit, Nil, failSt st "Mismatch" (append (symStr (stTab st) x) " must be applied to its arguments"))
+                else if isSome (floatOpType x) || isSome (arrayOpType x TUnit) || (x == sArena ()) || (x == sPar ()) || (x == sParMap ()) || (x == sThreadSpawn ()) then R(tm, TUnit, Nil, failSt st "Mismatch" (string.concat (symStr (stTab st) x) " must be applied to its arguments"))
                 else if isSpecial x then R(tm, TUnit, Nil, unsupported st (symStr (stTab st) x))
                 else R(tm, TUnit, Nil, failSt st "Unbound" (symStr (stTab st) x)) } })
     | EUnit -> R(tm, TUnit, Nil, setIv st None)
@@ -954,6 +954,7 @@ def infer : St -> Env -> Term ->{Diverge, Panic} R =
         else if (suffix == sF64 ()) then R(tm, TUnit, Nil, unsupported st "floats")
         else R(tm, TInt(suffix), Nil, setIv st (numIv neg mag))
     | EFloat(neg, m, e) -> R(tm, TInt(sF64 ()), Nil, setIv st None)
+    | EStr(bs) -> R(tm, tBytes (), Nil, setIv st None)
     | EConvert(to, e) -> inferConvert st env tm to (unbox e)
     | EIf(c, a, b) -> (case notLess (unbox c) of
         { Some(ge) -> if isNotLess (unbox a) (unbox b) then infer st env ge else inferIf st env c a b
@@ -1028,24 +1029,24 @@ def infer : St -> Env -> Term ->{Diverge, Panic} R =
          let (x2, es) = binder st env x te in let (env2, st) = es in
          case infer st env2 (unbox b) of { R(b2, tb, eb, st) -> R(EVarIn(x2, box e2, box b2), tb, sUnion ee eb, st) } })
     | EAssign(x, e) -> (case envLocal env x of
-        { None -> R(tm, TUnit, Nil, failSt st "NotAPlace" (append (symStr (stTab st) x) " is not a local variable"))
+        { None -> R(tm, TUnit, Nil, failSt st "NotAPlace" (string.concat (symStr (stTab st) x) " is not a local variable"))
         | Some(xt) -> let (x2, t) = xt in
             (case check st env (unbox e) t of { C(e2, ee, st) -> R(EAssign(x2, box e2), TUnit, ee, st) }) })
     | EHandle(l, b, cs) -> (case infer st env (unbox b) of
         { R(b2, tb, eb, st) -> case clauses st env (unbox cs) of
             { CA(cs2, ecs, st) -> R(EHandle(l, box b2, box cs2), tb, sUnion (sDelete l (expand st eb)) ecs, st) } })
     | ECocase(d, tys, bs) -> (case get d (sigCodata (envSig env)) of
-        { None -> R(tm, TUnit, Nil, failSt st "Unbound" (append "codata " (symStr (stTab st) d)))
+        { None -> R(tm, TUnit, Nil, failSt st "Unbound" (string.concat "codata " (symStr (stTab st) d)))
         | Some(po) -> let (ps, obs) = po in
             let (tys2, st) = if isNil (unbox tys) then freshTys st ps else fills st (map allocTy (unbox tys)) in
             (case cocaseTerm st env d tys2 (unbox bs) of { C(c2, ec, st) -> R(c2, TData(d, box tys2), Nil, st) }) })
     | ETyApp(f, tys) -> (case get f (sigDefs (envSig env)) of
         { Some(t) -> (case t of
             { TForall(vs, es, b) ->
-                if length (unbox tys) != length vs then R(tm, TUnit, Nil, failSt st "Mismatch" (append (symStr (stTab st) f) ": wrong type arguments"))
+                if length (unbox tys) != length vs then R(tm, TUnit, Nil, failSt st "Mismatch" (string.concat (symStr (stTab st) f) ": wrong type arguments"))
                 else (let (tys2, st) = fills st (unbox tys) in instantiate st env f vs es (unbox b) tys2)
-            | _ -> R(tm, TUnit, Nil, failSt st "Mismatch" (append (symStr (stTab st) f) ": wrong type arguments")) })
-        | None -> R(tm, TUnit, Nil, failSt st "Mismatch" (append (symStr (stTab st) f) ": wrong type arguments")) })
+            | _ -> R(tm, TUnit, Nil, failSt st "Mismatch" (string.concat (symStr (stTab st) f) ": wrong type arguments")) })
+        | None -> R(tm, TUnit, Nil, failSt st "Mismatch" (string.concat (symStr (stTab st) f) ": wrong type arguments")) })
     | EProj(e, o) -> (case infer st env (unbox e) of
         { R(e2, te, ee, st) -> case zonk st te of
             { TData(d, tys) -> if isNil (unbox tys) && has d (envBits env) then bitsProj st env e2 ee d o
@@ -1054,21 +1055,21 @@ def infer : St -> Env -> Term ->{Diverge, Panic} R =
                 { Some(po) -> let (ps, obs) = po in
                     (case firstOf (\c. case c of { Ctor(n, ts) -> if eq n o then Some(nth 0 ts) else None }) obs of
                       { Some(ot) -> R(EProj(box e2, o), substTy (fromPairs (zipL ps (unbox tys))) map.Tip ot, ee, st)
-                      | None -> R(tm, TUnit, Nil, failSt st "Mismatch" (append "can't tell the type before ." (symStr (stTab st) o))) })
-                | None -> R(tm, TUnit, Nil, failSt st "Mismatch" (append "can't tell the type before ." (symStr (stTab st) o))) })
-            | z -> R(tm, TUnit, Nil, failSt st "Mismatch" (append "can't tell the type before ." (symStr (stTab st) o))) } })
+                      | None -> R(tm, TUnit, Nil, failSt st "Mismatch" (string.concat "can't tell the type before ." (symStr (stTab st) o))) })
+                | None -> R(tm, TUnit, Nil, failSt st "Mismatch" (string.concat "can't tell the type before ." (symStr (stTab st) o))) })
+            | z -> R(tm, TUnit, Nil, failSt st "Mismatch" (string.concat "can't tell the type before ." (symStr (stTab st) o))) } })
     | EBorrow(x) -> (case envLocal env x of
         { Some(xt) -> let (x2, t) = xt in R(EBorrow(x2), t, Nil, st)
-        | None -> R(tm, TUnit, Nil, failSt st "NotAPlace" (append (symStr (stTab st) x) " is not a local variable")) })
+        | None -> R(tm, TUnit, Nil, failSt st "NotAPlace" (string.concat (symStr (stTab st) x) " is not a local variable")) })
     | EBorrowMut(x) -> (case envLocal env x of
         { Some(xt) -> let (x2, t) = xt in R(EBorrowMut(x2), t, Nil, st)
-        | None -> R(tm, TUnit, Nil, failSt st "NotAPlace" (append (symStr (stTab st) x) " is not a local variable")) })
+        | None -> R(tm, TUnit, Nil, failSt st "NotAPlace" (string.concat (symStr (stTab st) x) " is not a local variable")) })
     | EBits(c, fs) ->
         if string.equal (symStr (stTab st) c) "%upd" then recordUpd st env (unbox fs)
         else (case get c (sigRecords (envSig env)) of
           { Some(rfs) -> recordLit st env c rfs (unbox fs)
           | None -> (case get c (envBits env) of
-              { None -> R(tm, TUnit, Nil, failSt st "Unbound" (append "bitdata " (symStr (stTab st) c)))
+              { None -> R(tm, TUnit, Nil, failSt st "Unbound" (string.concat "bitdata " (symStr (stTab st) c)))
               | Some(info) -> let (it, fields) = info in bitsLit st env c it fields (unbox fs) }) }) }
 
 -- A polymorphic definition at these types and fresh effect variables: f[τ̄; ε̄]. The core
@@ -1143,8 +1144,8 @@ def applyFn : St -> Env -> Term -> Term ->{Diverge, Panic} R =
             if isMeta m then
               (let (p, st) = freshTy st in let (r, st) = freshTy st in let (v, st) = freshName st in
                (p, (one v, (r, rel st false (TVar(m)) (TFun(box p, one v, box r))))))
-            else (TUnit, (Nil, (TUnit, failSt st "Mismatch" (append "applying a non-function of type " (showTy (stTab st) (zonk st tf))))))
-        | z -> (TUnit, (Nil, (TUnit, failSt st "Mismatch" (append "applying a non-function of type " (showTy (stTab st) (zonk st z)))))) } in
+            else (TUnit, (Nil, (TUnit, failSt st "Mismatch" (string.concat "applying a non-function of type " (showTy (stTab st) (zonk st tf))))))
+        | z -> (TUnit, (Nil, (TUnit, failSt st "Mismatch" (string.concat "applying a non-function of type " (showTy (stTab st) (zonk st z)))))) } in
       let (p, rest) = pler in let (latent, rest) = rest in let (r, st) = rest in
       case a of
         { EBorrow(x) -> borrowArg st env f2 (sUnion ef latent) r p x false
@@ -1154,7 +1155,7 @@ def applyFn : St -> Env -> Term -> Term ->{Diverge, Panic} R =
 -- A borrow argument f(&x) or f(&mut x): the parameter must be a reference to x's type.
 def borrowArg : St -> Env -> Term -> List u32 -> Ty -> Ty -> u32 -> Bool ->{Diverge, Panic} R =
   \st env f2 eff r p x isMut. case envLocal env x of
-    { None -> R(f2, TUnit, Nil, failSt st "NotAPlace" (append (symStr (stTab st) x) " is not a local variable"))
+    { None -> R(f2, TUnit, Nil, failSt st "NotAPlace" (string.concat (symStr (stTab st) x) " is not a local variable"))
     | Some(xt) -> let (x2, t) = xt in
         let st = rel st false p (if isMut then TMut(box t) else TRef(box t)) in
         R(EApp(box f2, box (if isMut then EBorrowMut(x2) else EBorrow(x2))), r, eff, setIv st (tyIv (envRanges env) (zonk st r))) }
@@ -1234,7 +1235,7 @@ def isSome : forall (a : Free). Option a -> Bool = \o. case o of { Some(x) -> tr
 def builtinApp : St -> Env -> u32 -> Term -> List Term -> List Ty -> Ty -> List u32 ->{Diverge, Panic} R =
   \st env x h args tys r eff.
     if length args != length tys then
-      R(h, TUnit, Nil, failSt st "Mismatch" (append (symStr (stTab st) x) (append " takes " (append (string.fromInt (length tys)) " arguments"))))
+      R(h, TUnit, Nil, failSt st "Mismatch" (string.concat (symStr (stTab st) x) (string.concat " takes " (string.concat (string.fromInt (length tys)) " arguments"))))
     else case checkArgs st env args tys of
       { C3(args2, ea, st) -> R(foldl (\f a. EApp(box f, box a)) h args2, r, sUnion eff ea, st) }
 
@@ -1244,7 +1245,7 @@ def clauses : St -> Env -> List Alt ->{Diverge, Panic} CA =
     { Nil -> CA(Nil, Nil, st)
     | Cons(c, more) -> case c of
         { Alt(op, xs, b) -> case get op (sigOps (envSig env)) of
-            { None -> CA(Nil, Nil, failSt st "Unbound" (append "operation " (symStr (stTab st) op)))
+            { None -> CA(Nil, Nil, failSt st "Unbound" (string.concat "operation " (symStr (stTab st) op)))
             | Some(info) -> let (l, ar) = info in let (ta, tr) = ar in
                 let (xs2, es) = binders st env (zipL xs (Cons(ta, box Nil))) in let (env2, st) = es in
                 case check st env2 b tr of
@@ -1287,7 +1288,7 @@ def checkAlts : St -> Env -> u32 -> List Ty -> Ty -> List Alt ->{Diverge, Panic}
             let one = if (c == sUnderscore ()) then (case check st env b resTy of { C(b2, eb, st) -> CA(ty1Alt (Alt(sUnderscore (), Nil, b2)), eb, st) })
               else
                 (let (d2, rest) = conInfo st env c Nil in let (fields, rest) = rest in let (tys0, st) = rest in
-                 if length xs != length fields then CA(Nil, Nil, failSt st "Mismatch" (append (symStr (stTab st) c) ": wrong number of pattern variables"))
+                 if length xs != length fields then CA(Nil, Nil, failSt st "Mismatch" (string.concat (symStr (stTab st) c) ": wrong number of pattern variables"))
                  else
                    (let (xs2, es) = binders st env (zipL xs (instFields (envSig env) d tys fields)) in let (env2, st) = es in
                     case check st env2 b resTy of { C(b2, eb, st) -> CA(ty1Alt (Alt(c, xs2, b2)), eb, st) })) in
@@ -1375,13 +1376,13 @@ def stIv : St -> Option Iv =
 def setIv : St -> Option Iv -> St =
   \st iv. case st of { St(n, ts, es, used, lits, e, sf) -> case sf of { Surf(bn, rn, old, ov, tb) -> St(n, ts, es, used, lits, e, Surf(bn, rn, iv, ov, tb)) } }
 
-def stOv : St -> Option (List u8) =
+def stOv : St -> Option (Array u8) =
   \st. case st of { St(n, ts, es, used, lits, e, sf) -> case sf of { Surf(bn, rn, iv, ov, tb) -> ov } }
 
-def setOv : St -> Option (List u8) -> St =
+def setOv : St -> Option (Array u8) -> St =
   \st ov. case st of { St(n, ts, es, used, lits, e, sf) -> case sf of { Surf(bn, rn, iv, old, tb) -> St(n, ts, es, used, lits, e, Surf(bn, rn, iv, ov, tb)) } }
 
-def recordOv : St -> List u8 ->{Diverge} St =
+def recordOv : St -> Array u8 ->{Diverge, Panic} St =
   \st msg. setOv st (orErr (stOv st) (Some(errLine "EffectMismatch" msg)))
 
 def ivFromRange : Iv -> Bool = \iv. case iv of { Iv(lo, hi, r) -> r }
@@ -1435,11 +1436,11 @@ def rangeIv : RangeInfo -> Option Iv =
         { (Some(lo), Some(hi)) -> Some(Iv(lo, hi, true))
         | _ -> None } }
 
-def rangeErr : SymTab -> Decl ->{Diverge, Panic} Option (List u8) =
+def rangeErr : SymTab -> Decl ->{Diverge, Panic} Option (Array u8) =
   \tab d. case d of
     { DRange(n, it, ln, lv, hn, hv) ->
-        if cmpBound ln lv hn hv > 0 then Some(errLine "Mismatch" (append "type " (append (symStr tab n) ": lower bound is greater than upper bound")))
-        else if not (fits it ln lv) || not (fits it hn hv) then Some(errLine "Mismatch" (append "type " (append (symStr tab n) (append ": range does not fit in " (symStr tab it)))))
+        if cmpBound ln lv hn hv > 0 then Some(errLine "Mismatch" (string.concat "type " (string.concat (symStr tab n) ": lower bound is greater than upper bound")))
+        else if not (fits it ln lv) || not (fits it hn hv) then Some(errLine "Mismatch" (string.concat "type " (string.concat (symStr tab n) (string.concat ": range does not fit in " (symStr tab it)))))
         else None
     | _ -> None }
 
@@ -1521,7 +1522,7 @@ def inferConvert : St -> Env -> Term -> u32 -> Term ->{Diverge, Panic} R =
                 else R(EConvert(to, box e2), TInt(to), ee, setIv st None)
             | TVar(v) -> if isMeta v then R(EConvert(to, box e2), TInt(to), ee, setIv st None) else R(tm, TUnit, Nil, failSt st "Mismatch" "conversion of non-integer")
             | _ -> if isIntOrRange rn z then R(EConvert(to, box e2), TInt(to), ee, setIv st None)
-                   else R(tm, TUnit, Nil, failSt st "Mismatch" (append "conversion of non-integer " (showTy (stTab st) z))) })
+                   else R(tm, TUnit, Nil, failSt st "Mismatch" (string.concat "conversion of non-integer " (showTy (stTab st) z))) })
         else
           (case intBase rn z of
             { Some(base) ->
@@ -1533,10 +1534,10 @@ def inferConvert : St -> Env -> Term -> u32 -> Term ->{Diverge, Panic} R =
                 { TInt(n) -> R(EConvert(to, box e2), TInt(to), ee, setIv st (fullBounds to))
                 | TVar(v) -> if isMeta v then R(EConvert(to, box e2), TInt(to), ee, setIv st (fullBounds to))
                              else R(tm, TUnit, Nil, failSt st "Mismatch" "conversion of non-integer")
-                | _ -> R(tm, TUnit, Nil, failSt st "Mismatch" (append "conversion of non-integer " (showTy (stTab st) z))) } }) })
+                | _ -> R(tm, TUnit, Nil, failSt st "Mismatch" (string.concat "conversion of non-integer " (showTy (stTab st) z))) } }) })
     else
       case get to rn of
-        { None -> R(tm, TUnit, Nil, failSt st "Unbound" (append "range type " (symStr (stTab st) to)))
+        { None -> R(tm, TUnit, Nil, failSt st "Unbound" (string.concat "range type " (symStr (stTab st) to)))
         | Some(ri) -> case ri of
             { RangeInfo(it, loN, loV, hiN, hiV) ->
                 case infer st env e of { R(e2, te, ee, st) ->
@@ -1554,14 +1555,14 @@ def inferConvert : St -> Env -> Term -> u32 -> Term ->{Diverge, Panic} R =
                                  | _ -> it } in
                                (e2, (target, (ive, rel st false z (TInt(target))))))
                             else (e2, (it, (None, failSt st "Mismatch" "conversion of non-integer")))
-                        | _ -> (e2, (it, (None, failSt st "Mismatch" (append "conversion of non-integer " (showTy (stTab st) z))))) } } in
+                        | _ -> (e2, (it, (None, failSt st "Mismatch" (string.concat "conversion of non-integer " (showTy (stTab st) z))))) } } in
                   let (srcTerm, rest1) = src in let (srcIt, rest2) = rest1 in let (srcIv, st) = rest2 in
                   let safe = case (srcIv, rIv) of { (Some(siv), Some(riv)) -> fitsIv siv riv | _ -> false } in
                   if safe then
                     let outIv = case srcIv of { Some(Iv(a, b, r)) -> Some(Iv(a, b, true)) | None -> None } in
                     R(if eq srcIt it then srcTerm else EConvert(it, box srcTerm), TData(to, box Nil), ee, setIv st outIv)
                   else
-                    let st = recordOv st (append "conversion to " (append (symStr (stTab st) to) " can fail; this makes the function Panic")) in
+                    let st = recordOv st (string.concat "conversion to " (string.concat (symStr (stTab st) to) " can fail; this makes the function Panic")) in
                     let (tmp, es) = binder st env (symTemp 1) (TInt(srcIt)) in let (envTmp, st) = es in
                     let panicVal = EConvert(it, box (mPrim (sSub ()) (ENum(false, 0u64, sU8 ())) (ENum(false, 1u64, sU8 ())))) in
                     let okVal = if eq srcIt it then EVar(tmp) else EConvert(it, box (EVar(tmp))) in
@@ -1611,7 +1612,7 @@ def checkCompatInfer : St -> Env -> Ty -> u32 -> Term ->{Diverge, Panic} C =
       case intBase rn zb of
         { Some(it2) ->
             if eq it it2 then C(b2, eb, setIv st (orIv ivb (tyIv rn zb)))
-            else C(b2, eb, failSt st "Mismatch" (append "expected " (append (symStr (stTab st) it) (append ", got " (showTy (stTab st) zb)))))
+            else C(b2, eb, failSt st "Mismatch" (string.concat "expected " (string.concat (symStr (stTab st) it) (string.concat ", got " (showTy (stTab st) zb)))))
         | None -> case zb of
             { TVar(v) -> if isMeta v then C(b2, eb, setIv (rel st false tb (TInt(it))) (orIv ivb (fullBounds it)))
                          else C(b2, eb, rel st false tb za)
@@ -1650,7 +1651,7 @@ def inferPrim : St -> Env -> Option u32 -> u32 -> Term -> Term ->{Diverge, Panic
                { Some(r) -> R(EPrim(toWrapOpSym op, box a2, box b2), TInt(it), eff, setIv st (Some(r)))
                | None ->
                    let hasR = (case aIv of { Some(ia) -> ivFromRange ia | None -> false }) || (case bIv of { Some(ib) -> ivFromRange ib | None -> false }) in
-                   let st = if hasR then recordOv st (append "arithmetic can overflow " (append (symStr (stTab st) it) "; this makes the function Panic")) else st in
+                   let st = if hasR then recordOv st (string.concat "arithmetic can overflow " (string.concat (symStr (stTab st) it) "; this makes the function Panic")) else st in
                    R(EPrim(op, box a2, box b2), TInt(it), sInsert (sPanic ()) eff, setIv st (fullBounds it)) })
           else if (op == sDiv ()) || (op == sRem ()) then R(EPrim(op, box a2, box b2), TInt(it), sInsert (sPanic ()) eff, setIv st (fullBounds it))
           else if (op == sAddW ()) || (op == sSubW ()) || (op == sMulW ()) then
@@ -1705,17 +1706,17 @@ private def firstDup : List u32 -> List u32 ->{Diverge} Option u32 =
   \seen xs. case xs of { Nil -> None | Cons(x, rest) -> if elem x seen then Some(x) else firstDup (Cons(x, box seen)) (unbox rest) }
 
 -- Every field written once, and only the record's fields: (error kind, message) otherwise.
-private def fieldErr : SymTab -> u32 -> List Ctor -> List Alt -> Bool ->{Diverge, Panic} Option (List u8, List u8) =
+private def fieldErr : SymTab -> u32 -> List Ctor -> List Alt -> Bool ->{Diverge, Panic} Option (Array u8, Array u8) =
   \tab r rfs fs complete.
     let names = map (\a. case a of { Alt(f, xs, e) -> f }) fs in
     let rn = symStr tab r in
     case firstOf (\f. if fieldIndex f rfs 0 < 0 then Some(f) else None) names of
-      { Some(f) -> Some(("Unbound", append rn (append " has no field " (symStr tab f))))
+      { Some(f) -> Some(("Unbound", string.concat rn (string.concat " has no field " (symStr tab f))))
       | None -> case firstDup Nil names of
-          { Some(f) -> Some(("Mismatch", append rn (append ": field " (append (symStr tab f) " is written twice"))))
+          { Some(f) -> Some(("Mismatch", string.concat rn (string.concat ": field " (string.concat (symStr tab f) " is written twice"))))
           | None -> if not complete then None else
               case firstOf (\c. if elem (ctorName c) names then None else Some(ctorName c)) rfs of
-                { Some(f) -> Some(("Mismatch", append rn (append " { … } has no field " (append (symStr tab f) "; write every field"))))
+                { Some(f) -> Some(("Mismatch", string.concat rn (string.concat " { … } has no field " (string.concat (symStr tab f) "; write every field"))))
                 | None -> None } } }
 
 -- Field values in the order written, each checked and given a hidden name:
@@ -1786,8 +1787,8 @@ private def recordUpd : St -> Env -> List Alt ->{Diverge, Panic} R =
                       | None -> R(e2, TUnit, Nil, failSt st "Mismatch" (updMsg (stTab st) fs)) })
                   | _ -> R(e2, TUnit, Nil, failSt st "Mismatch" (updMsg (stTab st) fs)) } } } }
 
-private def updMsg : SymTab -> List Alt ->{Diverge, Panic} List u8 =
-  \tab fs. append "can't tell the type before { " (append (string.join " " (map (\a. case a of { Alt(f, xs, e) -> symStr tab f }) fs)) " = … }; add a type annotation")
+private def updMsg : SymTab -> List Alt ->{Diverge, Panic} Array u8 =
+  \tab fs. string.concat "can't tell the type before { " (string.concat (string.join " " (map (\a. case a of { Alt(f, xs, e) -> symStr tab f }) fs)) " = … }; add a type annotation")
 
 private def recordRebuild : St -> Env -> Term -> List u32 -> u32 -> List Ty -> List Ctor -> List Alt -> Ty ->{Diverge, Panic} R =
   \st env e2 ee r tys rfs fs zt. case fieldErr (stTab st) r rfs fs false of
@@ -1808,7 +1809,7 @@ def bitsLit : St -> Env -> u32 -> u32 -> List Field -> List Alt ->{Diverge, Pani
       { Alt(f, xs, e) -> case findField f fields of
           { Some(lw) -> let (lo, w) = lw in case check st env e (TInt(it)) of
               { C(e2, ee, st) -> (append parts (Cons(mPrim (sLsl ()) (mPrim (sLand ()) e2 (num (mask w) it)) (num lo it), box Nil)), (sUnion eff ee, st)) }
-          | None -> (parts, (eff, failSt st "Unbound" (append (symStr (stTab st) b) (append " has no field " (symStr (stTab st) f))))) } } in
+          | None -> (parts, (eff, failSt st "Unbound" (string.concat (symStr (stTab st) b) (string.concat " has no field " (symStr (stTab st) f))))) } } in
     let (parts, rest) = foldl step (Nil, (Nil, st)) fs in
     let (eff, st) = rest in
     R(foldl (\acc p. mPrim (sLor ()) acc p) (num 0 it) parts, TData(b, box Nil), eff, st)
@@ -1821,11 +1822,11 @@ def bitsProj : St -> Env -> Term -> List u32 -> u32 -> u32 ->{Diverge, Panic} R 
         if (o == sRaw ()) then R(e2, TInt(it), ee, st)
         else case findField o fields of
           { Some(lw) -> let (lo, w) = lw in R(mPrim (sLand ()) (mPrim (sLsr ()) e2 (num lo it)) (num (mask w) it), TInt(it), ee, st)
-          | None -> R(e2, TUnit, Nil, failSt st "Unbound" (append (symStr (stTab st) d) (append " has no field " (symStr (stTab st) o)))) } }
+          | None -> R(e2, TUnit, Nil, failSt st "Unbound" (string.concat (symStr (stTab st) d) (string.concat " has no field " (symStr (stTab st) o)))) } }
 
-def cellUse : SymTab -> u32 -> Bool ->{Diverge, Panic} List u8 =
-  \tab c arr. let cs = symStr tab c in if arr then append "cell " (append cs (append " is an array: read it with getAt(" (append cs (append ", i) and write it with setAt(" (append cs ", i, v)")))))
-    else append "cell " (append cs (append " is read with get(" (append cs (append ") and written with set(" (append cs ", v)")))))
+def cellUse : SymTab -> u32 -> Bool ->{Diverge, Panic} Array u8 =
+  \tab c arr. let cs = symStr tab c in if arr then string.concat "cell " (string.concat cs (string.concat " is an array: read it with getAt(" (string.concat cs (string.concat ", i) and write it with setAt(" (string.concat cs ", i, v)")))))
+    else string.concat "cell " (string.concat cs (string.concat " is read with get(" (string.concat cs (string.concat ") and written with set(" (string.concat cs ", v)")))))
 
 -- An access written like a call, c, (c, x) or (c, x, y): the name and the rest.
 -- ponytail: keelc strips the positions out of the whole argument (stripAt); this strips the
@@ -1861,7 +1862,7 @@ def xsApp : St -> Env -> Term -> Term ->{Diverge, Panic} Option R =
                   | Some(info) -> let (n, dcs) = info in let (d, cs) = dcs in Some(postTerm st env q n d cs args) }) })
         else if (x == sReceive ()) then
           (case unAt a of
-            { EVar(q) -> if has q (envQueues env) then Some(R(EUnit, TUnit, Nil, failSt st "Mismatch" (append "receive(" (append (symStr (stTab st) q) ") is only the scrutinee of a case with one alternative per message and no _")))) else None
+            { EVar(q) -> if has q (envQueues env) then Some(R(EUnit, TUnit, Nil, failSt st "Mismatch" (string.concat "receive(" (string.concat (symStr (stTab st) q) ") is only the scrutinee of a case with one alternative per message and no _")))) else None
             | _ -> None })
         else None
     | _ -> None }
@@ -1878,7 +1879,7 @@ def cellAccess : St -> Env -> u32 -> u32 -> u32 -> Bool -> u64 -> u64 -> List Te
     let markOob = \st ok iv.
       if ok then st
       else case iv of
-        { Some(x) -> if ivFromRange x then recordOv st (append (symStr (stTab st) acc) (append "(" (append (symStr (stTab st) c) ", …) can be out of bounds; this makes the function Panic"))) else st
+        { Some(x) -> if ivFromRange x then recordOv st (string.concat (symStr (stTab st) acc) (string.concat "(" (string.concat (symStr (stTab st) c) ", …) can be out of bounds; this makes the function Panic"))) else st
         | None -> st } in
     if (acc == sGet ()) && not arr then
       (case args of { Nil -> R(cellLd it (numL off (sUsize ())), TInt(it), shared, setIv st (fullBounds it)) | _ -> bad })
@@ -1930,13 +1931,13 @@ def cellIndexOf : St -> Env -> u32 -> u32 -> Term ->{Diverge, Panic} C =
         let z = zonk st ti in
         case intBase (envRanges env) z of
           { Some(base) -> C(if (base == sUsize ()) then i2 else mConv (sUsize ()) i2, ei, setIv st (orIv ivi (tyIv (envRanges env) z)))
-          | None -> C(i2, ei, failSt st "Mismatch" (append "the index of " (append (symStr (stTab st) acc) (append "(" (append (symStr (stTab st) c) (append ", …) is a " (append (showTy (stTab st) z) ", not an integer"))))))) } }
+          | None -> C(i2, ei, failSt st "Mismatch" (string.concat "the index of " (string.concat (symStr (stTab st) acc) (string.concat "(" (string.concat (symStr (stTab st) c) (string.concat ", …) is a " (string.concat (showTy (stTab st) z) ", not an integer"))))))) } }
 
 -- post(q, C(e, …)): the arguments, then the tag and fields in the slot at head, then head
 -- moves on; a full queue counts the message as lost.
 def postTerm : St -> Env -> u32 -> u64 -> u32 -> List (u32, List u32) -> List Term ->{Diverge, Panic} R =
   \st env q n d cs args.
-    let bad = R(EUnit, TUnit, Nil, failSt st "Mismatch" (append "post(" (append (symStr (stTab st) q) (append ", m): m is a " (append (symStr (stTab st) d) " constructor written out there, as in post(q, C(…))"))))) in
+    let bad = R(EUnit, TUnit, Nil, failSt st "Mismatch" (string.concat "post(" (string.concat (symStr (stTab st) q) (string.concat ", m): m is a " (string.concat (symStr (stTab st) d) " constructor written out there, as in post(q, C(…))"))))) in
     case args of
       { Cons(m, rest) -> if not (isNil (unbox rest)) then bad else
           (case m of
@@ -1944,7 +1945,7 @@ def postTerm : St -> Env -> u32 -> u64 -> u32 -> List (u32, List u32) -> List Te
                 (case ctorIndex c cs 0 of
                   { None -> bad
                   | Some(jf) -> let (j, fs) = jf in
-                      if length (unbox es) != length fs then R(EUnit, TUnit, Nil, failSt st "Mismatch" (append (symStr (stTab st) c) " has a different number of fields"))
+                      if length (unbox es) != length fs then R(EUnit, TUnit, Nil, failSt st "Mismatch" (string.concat (symStr (stTab st) c) " has a different number of fields"))
                       else postBody st env q n j fs (unbox es) })
             | _ -> bad })
       | Nil -> bad }
@@ -2027,10 +2028,10 @@ def receiveTerm : St -> Env -> u32 -> List Alt ->{Diverge, Panic} (Term, St) =
         let want = append (map (\m. let (c, fs) = m in (c, length fs)) cs) (Cons((sLost (), 1), box Cons((sEmptyCtor (), 0), box Nil))) in
         let names = map (\al. case al of { Alt(c, xs, b) -> c }) alts in
         let st = foldl (\st al. case al of { Alt(c, xs, b) -> case lookupArity c want of
-          { None -> failSt st "Mismatch" (append "receive(" (append (symStr tab q) (append "): " (if (c == sUnderscore ()) then "_ would hide a message" else append (symStr tab c) (append " is not a " (append (symStr tab d) " message"))))))
-          | Some(k) -> if length xs != k then failSt st "Mismatch" (append "receive(" (append (symStr tab q) (append "): " (append (symStr tab c) " has a different number of fields")))) else st } }) st alts in
+          { None -> failSt st "Mismatch" (string.concat "receive(" (string.concat (symStr tab q) (string.concat "): " (if (c == sUnderscore ()) then "_ would hide a message" else string.concat (symStr tab c) (string.concat " is not a " (string.concat (symStr tab d) " message"))))))
+          | Some(k) -> if length xs != k then failSt st "Mismatch" (string.concat "receive(" (string.concat (symStr tab q) (string.concat "): " (string.concat (symStr tab c) " has a different number of fields")))) else st } }) st alts in
         let st = if all (\w. let (c, k) = w in elem c names) want && not (dup names) then st
-                 else failSt st "NonExhaustive" (append "receive(" (append (symStr tab q) ") lists a message twice or nowhere")) in
+                 else failSt st "NonExhaustive" (string.concat "receive(" (string.concat (symStr tab q) ") lists a message twice or nowhere")) in
         (case stErr st of
           { Some(m) -> (EUnit, st)
           | None ->
@@ -2051,18 +2052,18 @@ def receiveTerm : St -> Env -> u32 -> List Alt ->{Diverge, Panic} (Term, St) =
 def smallInt : u32 ->{Panic} Bool = \n. (n == sUsize ()) || intBits n <= 32
 
 -- Keel.Infer.queueInfo: the first problem with a queue declaration.
-def queueErr : Sig -> u32 -> u32 -> u64 ->{Diverge, Panic} Option (List u8) =
+def queueErr : Sig -> u32 -> u32 -> u64 ->{Diverge, Panic} Option (Array u8) =
   \s q d n. case get d (sigData s) of
-    { None -> Some(errLine "Mismatch" (append "queue " (append (symStr (sigTab s) q) (append ": " (append (symStr (sigTab s) d) " is not a data type")))))
+    { None -> Some(errLine "Mismatch" (string.concat "queue " (string.concat (symStr (sigTab s) q) (string.concat ": " (string.concat (symStr (sigTab s) d) " is not a data type")))))
     | Some(info) -> let (lin, pc) = info in let (ps, cs) = pc in
-        if lin then Some(errLine "Mismatch" (append "queue " (append (symStr (sigTab s) q) ": a message is copied out of the queue, so it can't be linear")))
-        else if not (isNil ps) then Some(errLine "Mismatch" (append "queue " (append (symStr (sigTab s) q) ": the message type can't have type parameters")))
-        else if n < 1 || n > 2147483648 || (n land (n -% 1)) != 0 then Some(errLine "Mismatch" (append "queue " (append (symStr (sigTab s) q) ": the capacity must be a power of two, up to 2^31")))
+        if lin then Some(errLine "Mismatch" (string.concat "queue " (string.concat (symStr (sigTab s) q) ": a message is copied out of the queue, so it can't be linear")))
+        else if not (isNil ps) then Some(errLine "Mismatch" (string.concat "queue " (string.concat (symStr (sigTab s) q) ": the message type can't have type parameters")))
+        else if n < 1 || n > 2147483648 || (n land (n -% 1)) != 0 then Some(errLine "Mismatch" (string.concat "queue " (string.concat (symStr (sigTab s) q) ": the capacity must be a power of two, up to 2^31")))
         else case filterL (\c. ((ctorName c) == sLost ()) || ((ctorName c) == sEmptyCtor ())) cs of
-          { Cons(c, more) -> Some(errLine "Mismatch" (append "queue " (append (symStr (sigTab s) q) (append ": " (append (symStr (sigTab s) (ctorName c)) " is an alternative of every receive")))))
+          { Cons(c, more) -> Some(errLine "Mismatch" (string.concat "queue " (string.concat (symStr (sigTab s) q) (string.concat ": " (string.concat (symStr (sigTab s) (ctorName c)) " is an alternative of every receive")))))
           | Nil -> firstErr (\c. firstErr (\f. case f of
-              { TInt(it) -> if isIntTy f && smallInt it then None else Some(errLine "Mismatch" (append "queue message " (append (symStr (sigTab s) (ctorName c)) ": a field is an integer of up to 32 bits, or a usize")))
-              | _ -> Some(errLine "Mismatch" (append "queue message " (append (symStr (sigTab s) (ctorName c)) ": a field is an integer of up to 32 bits, or a usize"))) }) (ctorFields c)) cs }}
+              { TInt(it) -> if isIntTy f && smallInt it then None else Some(errLine "Mismatch" (string.concat "queue message " (string.concat (symStr (sigTab s) (ctorName c)) ": a field is an integer of up to 32 bits, or a usize")))
+              | _ -> Some(errLine "Mismatch" (string.concat "queue message " (string.concat (symStr (sigTab s) (ctorName c)) ": a field is an integer of up to 32 bits, or a usize"))) }) (ctorFields c)) cs }}
 
 def queueDecls : List Decl -> List (u32, (u32, u64)) =
   \ds. case ds of { Nil -> Nil | Cons(d, rest) -> (case d of { DQueue(n, dn, len) -> Cons((n, (dn, len)), box (queueDecls (unbox rest))) | _ -> queueDecls (unbox rest) }) }
@@ -2092,7 +2093,7 @@ def queueCells : u32 -> u64 -> i64 ->{Diverge, Panic} List Decl =
 
 -- Keel.Infer.queueSides: only def interrupt, and what it calls, posts to a queue; only main's
 -- side (what main calls, without going through def interrupt) receives.
-def sidesErr : map.Map u32 (u64, (u32, List (u32, List u32))) -> List Decl -> Term ->{Diverge, Panic} Option (List u8) =
+def sidesErr : map.Map u32 (u64, (u32, List (u32, List u32))) -> List Decl -> Term ->{Diverge, Panic} Option (Array u8) =
   \queues user prog.
     if isNil (map.toList queues) then None else
     let defs = defsOf user in
@@ -2126,11 +2127,11 @@ def reachDefs : map.Map u32 Term -> List u32 -> List u32 -> List u32 ->{Diverge}
         else reachDefs bodies names (Cons(f, box seen)) (append (sInter (freeVars (defBody bodies f)) names) (unbox rest)) }
 
 -- Keel.Infer.inferDecls, for a cell: its element, initial value and length.
-def cellErr : SymTab -> u32 -> u32 -> Bool -> u64 -> u64 ->{Diverge, Panic} Option (List u8) =
+def cellErr : SymTab -> u32 -> u32 -> Bool -> u64 -> u64 ->{Diverge, Panic} Option (Array u8) =
   \tab n it arr len v.
-    if not (smallInt it) then Some(errLine "Mismatch" (append "cell " (append (symStr tab n) (append " : " (append (symStr tab it) ": a cell holds an integer of up to 32 bits, or a usize")))))
-    else if not (fits it false v) then Some(errLine "Mismatch" (append "cell " (append (symStr tab n) (append ": the initial value does not fit in " (symStr tab it)))))
-    else if arr && len == 0 then Some(errLine "Mismatch" (append "cell " (append (symStr tab n) ": an array cell needs at least one element")))
+    if not (smallInt it) then Some(errLine "Mismatch" (string.concat "cell " (string.concat (symStr tab n) (string.concat " : " (string.concat (symStr tab it) ": a cell holds an integer of up to 32 bits, or a usize")))))
+    else if not (fits it false v) then Some(errLine "Mismatch" (string.concat "cell " (string.concat (symStr tab n) (string.concat ": the initial value does not fit in " (symStr tab it)))))
+    else if arr && len == 0 then Some(errLine "Mismatch" (string.concat "cell " (string.concat (symStr tab n) ": an array cell needs at least one element")))
     else None
 
 -- Finishing: literals nothing constrained are i64, other unsolved types Unit, unsolved effect
@@ -2171,11 +2172,11 @@ def zonkTerm : St -> Term ->{Diverge, Panic} (Term, St) =
                   { Some(ri) -> case ri of
                       { RangeInfo(it, ln, lv, hn, hv) ->
                           if inRange ri neg mag then (ENum(neg, mag, it), st)
-                          else (tm, failSt st "Mismatch" (append "literal is out of range for " (symStr (stTab st) r))) }
-                  | None -> (tm, failSt st "Mismatch" (append "integer literal used as " (symStr (stTab st) r))) })
-              else (tm, failSt st "Mismatch" (append "integer literal used as " (symStr (stTab st) r)))
-          | TVar(v) -> if isMeta v then (ENum(neg, mag, sI64 ()), st) else (tm, failSt st "Mismatch" (append "integer literal used as " (symStr (stTab st) v)))
-          | z -> (tm, failSt st "Mismatch" (append "integer literal used as " (showTy (stTab st) z))) })
+                          else (tm, failSt st "Mismatch" (string.concat "literal is out of range for " (symStr (stTab st) r))) }
+                  | None -> (tm, failSt st "Mismatch" (string.concat "integer literal used as " (symStr (stTab st) r))) })
+              else (tm, failSt st "Mismatch" (string.concat "integer literal used as " (symStr (stTab st) r)))
+          | TVar(v) -> if isMeta v then (ENum(neg, mag, sI64 ()), st) else (tm, failSt st "Mismatch" (string.concat "integer literal used as " (symStr (stTab st) v)))
+          | z -> (tm, failSt st "Mismatch" (string.concat "integer literal used as " (showTy (stTab st) z))) })
         else (tm, st)
     | EConvert(to, e) -> let (e2, st) = zonkTerm st (unbox e) in (EConvert(to, box e2), st)
     | EPrim(op, a, b) -> let (a2, st) = zonkTerm st (unbox a) in let (b2, st) = zonkTerm st (unbox b) in (EPrim(op, box a2, box b2), st)
@@ -2221,19 +2222,19 @@ def zonkAlts : St -> List Alt ->{Diverge, Panic} (List Alt, St) =
 -- Pass 2: the core checker (Keel.Check) ----------------------------------------------------
 
 -- Q(type, effect, linear locals used, first error): Γ ⊢ e ⇒ τ ! ε ▷ U.
-data Q = Q(Ty, List u32, List u32, Option (List u8))
+data Q = Q(Ty, List u32, List u32, Option (Array u8))
 
-def qErr : List u8 -> List u8 ->{Diverge} Q = \kind msg. Q(TUnit, Nil, Nil, Some(errLine kind msg))
+def qErr : Array u8 -> Array u8 ->{Diverge, Panic} Q = \kind msg. Q(TUnit, Nil, Nil, Some(errLine kind msg))
 
-def qFail : Q -> Option (List u8) = \q. case q of { Q(t, e, u, er) -> er }
+def qFail : Q -> Option (Array u8) = \q. case q of { Q(t, e, u, er) -> er }
 
 -- §2.5: building or holding a heap block is Alloc.
 def allocOf : Sig -> Ty -> List u32 = \s t. if heapTy s t then one (sAlloc ()) else Nil
 
 -- Two subterms evaluated together: their linear usage must be disjoint.
-def join2 : SymTab -> List u32 -> List u32 ->{Diverge, Panic} (List u32, Option (List u8)) =
+def join2 : SymTab -> List u32 -> List u32 ->{Diverge, Panic} (List u32, Option (Array u8)) =
   \tab a b. let both = sInter a b in
-    if isNil both then (sUnion a b, None) else (sUnion a b, Some(errLine "Duplicate" (append (string.join ", " (map (\x. symStr tab x) both)) " used twice")))
+    if isNil both then (sUnion a b, None) else (sUnion a b, Some(errLine "Duplicate" (string.concat (string.join ", " (map (\x. symStr tab x) both)) " used twice")))
 
 def isSigned : u32 -> Bool = \n. symIsSigned n
 
@@ -2261,27 +2262,28 @@ def cinfer : Sig -> List u32 -> map.Map u32 Ty -> Term ->{Diverge, Panic} Q =
         { Some(t) -> Q(t, allocOf s t, (if isLin s t then one x else Nil), None)
         | None -> case get x (sigDefs s) of
             { Some(t) -> (case t of
-                { TForall(vs, es, b) -> qErr "Mismatch" (append (symStr (sigTab s) x) " is polymorphic: apply it to types")
+                { TForall(vs, es, b) -> qErr "Mismatch" (string.concat (symStr (sigTab s) x) " is polymorphic: apply it to types")
                 | _ -> Q(t, sUnion (if elem x rec then one (sDiverge ()) else Nil) (allocOf s t), Nil, None) })
             | None -> qErr "Unbound" (symStr (sigTab s) x) } })
     | EUnit -> Q(TUnit, Nil, Nil, None)
     | EBool(b) -> Q(TBool, Nil, Nil, None)
     | ENum(neg, mag, n) ->
         if fits n neg mag then Q(TInt(n), Nil, Nil, None)
-        else qErr "Mismatch" (append (string.fromInt (mag as i64)) (append " does not fit " (symStr (sigTab s) n)))
+        else qErr "Mismatch" (string.concat (string.fromInt (mag as i64)) (string.concat " does not fit " (symStr (sigTab s) n)))
     | EFloat(neg, m, e) -> Q(TInt(sF64 ()), Nil, Nil, None)
+    | EStr(bs) -> Q(tBytes (), one (sAlloc ()), Nil, None)
     | ETyApp(x, tys) -> if has x (sigDefs s) then ctyapp s rec x (unbox tys) else carray s rec ctx x (unbox tys) Nil
     | EConvert(to, e) -> (case cinfer s rec ctx (unbox e) of
         { Q(te, ee, ue, er) -> case er of
             { Some(m) -> Q(TUnit, Nil, Nil, er)
             | None ->
                 if isIntTy te || (tyEq te (TInt(sF64 ())) && not ((to == sF64 ()))) then Q(TInt(to), ee, ue, None)
-                else qErr "Mismatch" (append "conversion of non-integer " (showTy (sigTab s) te)) } })
+                else qErr "Mismatch" (string.concat "conversion of non-integer " (showTy (sigTab s) te)) } })
     | EPrim(op, a, b) -> (case cinfer s rec ctx (unbox a) of
         { Q(ta, ea, ua, er) -> case er of
             { Some(m) -> Q(TUnit, Nil, Nil, er)
             | None ->
-                if not (isIntTy ta || tyEq ta (TInt(sF64 ())) || (tyEq ta TBool && (op == sEq ()))) then qErr "Mismatch" (append "arithmetic on " (showTy (sigTab s) ta))
+                if not (isIntTy ta || tyEq ta (TInt(sF64 ())) || (tyEq ta TBool && (op == sEq ()))) then qErr "Mismatch" (string.concat "arithmetic on " (showTy (sigTab s) ta))
                 else if (op == sFGe ()) && not (tyEq ta (TInt(sF64 ()))) then qErr "Mismatch" "core >= is only on f64"
                 else if tyEq ta (TInt(sF64 ())) && not ((op == sAdd ()) || (op == sSub ()) || (op == sMul ()) || (op == sDiv ()) || (op == sEq ()) || (op == sLt ()) || (op == sFGe ())) then
                   qErr "Mismatch" "f64 has only + - * / and comparisons (no %, +% +| +? or bit operations)"
@@ -2338,7 +2340,7 @@ def cinfer : Sig -> List u32 -> map.Map u32 Ty -> Term ->{Diverge, Panic} Q =
     | EUnbox(e) -> (case cinfer s rec ctx (unbox e) of
         { Q(t, eff, u, er) -> case er of
             { Some(m) -> Q(TUnit, Nil, Nil, er)
-            | None -> case t of { TBox(a) -> Q(unbox a, eff, u, None) | _ -> qErr "Mismatch" (append "unbox of non-Box type " (showTy (sigTab s) t)) } } })
+            | None -> case t of { TBox(a) -> Q(unbox a, eff, u, None) | _ -> qErr "Mismatch" (string.concat "unbox of non-Box type " (showTy (sigTab s) t)) } } })
     | EPair(a, b) -> (case cinfer s rec ctx (unbox a) of
         { Q(ta, ea, ua, er) -> case er of
             { Some(m) -> Q(TUnit, Nil, Nil, er)
@@ -2354,27 +2356,27 @@ def cinfer : Sig -> List u32 -> map.Map u32 Ty -> Term ->{Diverge, Panic} Q =
                     { Q(tr, eb, ub, er) -> case er of
                         { Some(m) -> Q(TUnit, Nil, Nil, er)
                         | None -> let (u, er) = join2 (sigTab s) ue ub in Q(tr, sUnion ee eb, u, er) } })
-                | _ -> qErr "Mismatch" (append "let-pair of non-pair type " (showTy (sigTab s) te)) } } })
+                | _ -> qErr "Mismatch" (string.concat "let-pair of non-pair type " (showTy (sigTab s) te)) } } })
     | EHandle(l, b, cs) -> (case get l (sigEffs s) of
-        { None -> qErr "Unbound" (append "effect " (append (symStr (sigTab s) l) " cannot be handled"))
+        { None -> qErr "Unbound" (string.concat "effect " (string.concat (symStr (sigTab s) l) " cannot be handled"))
         | Some(ops) ->
             let names = map (\o. case o of { Ctor(op, ts) -> op }) ops in
             if not (namesEq (sortL (map (\c. case c of { Alt(op, xs, e) -> op }) (unbox cs))) (sortL names)) then
-              qErr "NonExhaustive" (append "handler for " (append (symStr (sigTab s) l) " must handle each operation exactly once"))
+              qErr "NonExhaustive" (string.concat "handler for " (string.concat (symStr (sigTab s) l) " must handle each operation exactly once"))
             else case cinfer s rec ctx (unbox b) of
               { Q(tb, eb, ub, er) -> case er of
                   { Some(m) -> Q(TUnit, Nil, Nil, er)
                   | None -> case handled s rec ctx (unbox cs) of
                       { Q(t0, ecs, u0, er) -> Q(tb, sUnion (sInsert (sAlloc ()) (sDelete l eb)) ecs, ub, er) } } } })
     | ECocase(d, tys, bs) -> (case get d (sigCodata s) of
-        { None -> qErr "Unbound" (append "codata " (symStr (sigTab s) d))
+        { None -> qErr "Unbound" (string.concat "codata " (symStr (sigTab s) d))
         | Some(po) -> let (ps, obs) = po in
-            if length (unbox tys) != length ps then qErr "Mismatch" (append (symStr (sigTab s) d) ": wrong number of type arguments")
+            if length (unbox tys) != length ps then qErr "Mismatch" (string.concat (symStr (sigTab s) d) ": wrong number of type arguments")
             else case firstErr (\t. wfTy s t) (unbox tys) of
               { Some(m) -> Q(TUnit, Nil, Nil, Some(m))
               | None ->
                   if not (namesEq (sortL (map (\b. case b of { Alt(o, xs, e) -> o }) (unbox bs))) (sortL (map ctorName obs))) then
-                    qErr "NonExhaustive" (append "cocase must define each observation of " (append (symStr (sigTab s) d) " exactly once"))
+                    qErr "NonExhaustive" (string.concat "cocase must define each observation of " (string.concat (symStr (sigTab s) d) " exactly once"))
                   else
                     let tv = fromPairs (zipL ps (unbox tys)) in
                     case firstErr (\b. case b of
@@ -2384,8 +2386,8 @@ def cinfer : Sig -> List u32 -> map.Map u32 Ty -> Term ->{Diverge, Panic} Q =
                                 | None ->
                                     let want = substTy tv map.Tip (case firstOf (\c. case c of { Ctor(n, ts) -> if eq n o then Some(nth 0 ts) else None }) obs of { Some(t) -> t | None -> TUnit }) in
                                     let ee = sDelete (sAlloc ()) ee0 in
-                                    if not (isNil ue) then Some(errLine "LinearCapture" (append "cocase branch " (append (symStr (sigTab s) o) " captures linear values")))
-                                    else if not (isNil ee) then Some(errLine "EffectMismatch" (append "cocase branch " (append (symStr (sigTab s) o) (append " has effects " (showSet (sigTab s) ee)))))
+                                    if not (isNil ue) then Some(errLine "LinearCapture" (string.concat "cocase branch " (string.concat (symStr (sigTab s) o) " captures linear values")))
+                                    else if not (isNil ee) then Some(errLine "EffectMismatch" (string.concat "cocase branch " (string.concat (symStr (sigTab s) o) (string.concat " has effects " (showSet (sigTab s) ee)))))
                                     else if not (sub te want) then Some(mismatch (sigTab s) want te)
                                     else None } } }) (unbox bs) of
                       { Some(m) -> Q(TUnit, Nil, Nil, Some(m))
@@ -2398,9 +2400,9 @@ def cinfer : Sig -> List u32 -> map.Map u32 Ty -> Term ->{Diverge, Panic} Q =
                     { Some(po) -> let (ps, obs) = po in
                         (case firstOf (\c. case c of { Ctor(n, ts) -> if eq n o then Some(nth 0 ts) else None }) obs of
                           { Some(ot) -> let t2 = substTy (fromPairs (zipL ps (unbox tys))) map.Tip ot in Q(t2, sUnion ee (allocOf s t2), ue, None)
-                          | None -> qErr "Mismatch" (append "no observation " (symStr (sigTab s) o)) })
-                    | None -> qErr "Mismatch" (append "no observation " (symStr (sigTab s) o)) })
-                | _ -> qErr "Mismatch" (append "no observation " (symStr (sigTab s) o)) } } })
+                          | None -> qErr "Mismatch" (string.concat "no observation " (symStr (sigTab s) o)) })
+                    | None -> qErr "Mismatch" (string.concat "no observation " (symStr (sigTab s) o)) })
+                | _ -> qErr "Mismatch" (string.concat "no observation " (symStr (sigTab s) o)) } } })
     | _ -> Q(TUnit, Nil, Nil, Some("unsupported: core construct")) }
 
 -- Handler clauses: none captures a linear value, each returns its operation's result type.
@@ -2409,19 +2411,19 @@ def handled : Sig -> List u32 -> map.Map u32 Ty -> List Alt ->{Diverge, Panic} Q
     { Nil -> Q(TUnit, Nil, Nil, None)
     | Cons(c, more) -> case c of
         { Alt(op, xs, e) -> case get op (sigOps s) of
-            { None -> qErr "Unbound" (append "operation " (symStr (sigTab s) op))
+            { None -> qErr "Unbound" (string.concat "operation " (symStr (sigTab s) op))
             | Some(info) -> let (l, ar) = info in let (targ, tres) = ar in
                 case bindIn s rec ctx (zipL xs (Cons(targ, box Nil))) e of
                   { Q(tc, ec, uc, er) -> case er of
                       { Some(m) -> Q(TUnit, Nil, Nil, er)
                       | None ->
-                          if not (isNil uc) then qErr "LinearCapture" (append "handler clause " (append (symStr (sigTab s) op) " captures linear values"))
+                          if not (isNil uc) then qErr "LinearCapture" (string.concat "handler clause " (string.concat (symStr (sigTab s) op) " captures linear values"))
                           else if not (sub tc tres) then Q(TUnit, Nil, Nil, Some(mismatch (sigTab s) tres tc))
                           else case handled s rec ctx (unbox more) of
                             { Q(t0, er2, u0, er) -> Q(TUnit, sUnion ec er2, Nil, er) } } } } } }
 
-def branches : SymTab -> List u32 -> List u32 ->{Diverge, Panic} List u8 =
-  \tab a b. append "branches use [" (append (string.join ", " (map (\x. symStr tab x) a)) (append "] and [" (append (string.join ", " (map (\x. symStr tab x) b)) "]")))
+def branches : SymTab -> List u32 -> List u32 ->{Diverge, Panic} Array u8 =
+  \tab a b. string.concat "branches use [" (string.concat (string.join ", " (map (\x. symStr tab x) a)) (string.concat "] and [" (string.concat (string.join ", " (map (\x. symStr tab x) b)) "]")))
 
 -- Infer, then require a subtype of t.
 def expect : Sig -> List u32 -> map.Map u32 Ty -> Ty -> Term ->{Diverge, Panic} Q =
@@ -2442,7 +2444,7 @@ def bindIn : Sig -> List u32 -> map.Map u32 Ty -> List (u32, Ty) -> Term ->{Dive
             { Q(tb, eff, u, er) -> case er of
                 { Some(m) -> Q(TUnit, Nil, Nil, er)
                 | None -> case filterL (\xt. let (x, t) = xt in isLin s t && not (elem x u)) xts of
-                    { Cons(xt, more) -> let (x, t) = xt in qErr "Dropped" (append (symStr (sigTab s) x) " is linear but unused")
+                    { Cons(xt, more) -> let (x, t) = xt in qErr "Dropped" (string.concat (symStr (sigTab s) x) " is linear but unused")
                     | Nil -> Q(tb, eff, sDiff u xs, None) } } }) }
 
 -- The head and arguments of an application.
@@ -2488,9 +2490,9 @@ def ctyapp : Sig -> List u32 -> u32 -> List Ty ->{Diverge, Panic} Q =
     { Some(t) -> (case t of
         { TForall(vs, es, body) ->
             let tys = takeL (length vs) args in let effs = map effOf (dropL (length vs) args) in
-            if length args != length vs + length es then qErr "Mismatch" (append (symStr (sigTab s) f) ": wrong number of type or effect arguments")
+            if length args != length vs + length es then qErr "Mismatch" (string.concat (symStr (sigTab s) f) ": wrong number of type or effect arguments")
             else (case firstErr (\vt. let (vk, ty) = vt in let (v, k) = vk in
-                    orErr (wfTy s ty) (if (k == sFree ()) && isLin s ty then Some(errLine "KindMismatch" (append (symStr (sigTab s) f) (append ": " (append (symStr (sigTab s) v) (append " must be Free, got linear " (showTy (sigTab s) ty)))))) else None))
+                    orErr (wfTy s ty) (if (k == sFree ()) && isLin s ty then Some(errLine "KindMismatch" (string.concat (symStr (sigTab s) f) (string.concat ": " (string.concat (symStr (sigTab s) v) (string.concat " must be Free, got linear " (showTy (sigTab s) ty)))))) else None))
                   (zipL vs tys) of
               { Some(m) -> Q(TUnit, Nil, Nil, Some(m))
               | None -> case firstErr (\e. wfEff s e) effs of
@@ -2498,7 +2500,7 @@ def ctyapp : Sig -> List u32 -> u32 -> List Ty ->{Diverge, Panic} Q =
                   | None ->
                       let t2 = substTy (fromPairs (zipL (map fst vs) tys)) (fromPairs (zipL es effs)) (unbox body) in
                       Q(t2, sUnion (if elem f rec then one (sDiverge ()) else Nil) (allocOf s t2), Nil, None) } })
-        | _ -> qErr "Mismatch" (append (symStr (sigTab s) f) " is not polymorphic") })
+        | _ -> qErr "Mismatch" (string.concat (symStr (sigTab s) f) " is not polymorphic") })
     | None -> qErr "Unbound" (symStr (sigTab s) f) }
 
 def takeL : forall (a : Free). i64 -> List a ->{Diverge} List a =
@@ -2534,8 +2536,8 @@ def cparMap : Sig -> List u32 -> map.Map u32 Ty -> List Ty -> List Term ->{Diver
             (case orErr (wfTy s a) (wfTy s b) of
               { Some(m) -> Q(TUnit, Nil, Nil, Some(m))
               | None ->
-                  if isLin s a then qErr "KindMismatch" (append "parMap elements must be Free, got linear " (showTy (sigTab s) a))
-                  else if isLin s b then qErr "KindMismatch" (append "parMap elements must be Free, got linear " (showTy (sigTab s) b))
+                  if isLin s a then qErr "KindMismatch" (string.concat "parMap elements must be Free, got linear " (showTy (sigTab s) a))
+                  else if isLin s b then qErr "KindMismatch" (string.concat "parMap elements must be Free, got linear " (showTy (sigTab s) b))
                   else case args of
                     { Cons(f, a1) -> (case unbox a1 of
                         { Cons(xs, a2) -> if not (isNil (unbox a2)) then qErr "Mismatch" "parMap: wrong number of arguments" else
@@ -2584,7 +2586,7 @@ def carray : Sig -> List u32 -> map.Map u32 Ty -> u32 -> List Ty -> List Term ->
     { Cons(a, more) -> (case wfTy s a of
         { Some(m) -> Q(TUnit, Nil, Nil, Some(m))
         | None ->
-            if not (isThreadChanOp x) && isLin s a then qErr "KindMismatch" (append "array elements must be Free, got linear " (showTy (sigTab s) a))
+            if not (isThreadChanOp x) && isLin s a then qErr "KindMismatch" (string.concat "array elements must be Free, got linear " (showTy (sigTab s) a))
             else case arrayOpType x a of
               { None -> Q(TUnit, Nil, Nil, Some("unsupported: polymorphism"))
               | Some(ao) -> let (ptys, rest) = ao in let (r, eff) = rest in
@@ -2619,7 +2621,7 @@ def steps : Sig -> List u32 -> map.Map u32 Ty -> i64 -> Ty -> List u32 -> List u
           | TLFun(p, e, r) -> Some((unbox p, (e, unbox r)))
           | _ -> None } in
         case fn of
-          { None -> qErr "Mismatch" (append "applying a non-function of type " (showTy (sigTab s) t))
+          { None -> qErr "Mismatch" (string.concat "applying a non-function of type " (showTy (sigTab s) t))
           | Some(per) -> let (p, er) = per in let (latent, r) = er in
               case expect s rec ctx p a of
                 { Q(t0, ea, ua, er) -> case er of
@@ -2638,7 +2640,7 @@ def capp1 : Sig -> List u32 -> map.Map u32 Ty -> Term -> Term ->{Diverge, Panic}
               | TLFun(p, e, r) -> Some((unbox p, (e, unbox r)))
               | _ -> None } in
             case fn of
-              { None -> qErr "Mismatch" (append "applying a non-function of type " (showTy (sigTab s) tf))
+              { None -> qErr "Mismatch" (string.concat "applying a non-function of type " (showTy (sigTab s) tf))
               | Some(per) -> let (p, er) = per in let (latent, r) = er in
                   case expect s rec ctx p a of
                     { Q(t0, ea, ua, er) -> case er of
@@ -2647,7 +2649,7 @@ def capp1 : Sig -> List u32 -> map.Map u32 Ty -> Term -> Term ->{Diverge, Panic}
 
 def cperform : Sig -> List u32 -> map.Map u32 Ty -> u32 -> Term ->{Diverge, Panic} Q =
   \s rec ctx op a. case get op (sigOps s) of
-    { None -> qErr "Unbound" (append "operation " (symStr (sigTab s) op))
+    { None -> qErr "Unbound" (string.concat "operation " (symStr (sigTab s) op))
     | Some(info) -> let (l, ar) = info in let (targ, tres) = ar in
         let pair = case (a, targ) of
           { (EPair(x, y), TPair(tx, ty)) -> if elem op (registerPairOps ()) then Some((unbox x, (unbox y, (unbox tx, unbox ty)))) else None
@@ -2668,14 +2670,14 @@ def cperform : Sig -> List u32 -> map.Map u32 Ty -> u32 -> Term ->{Diverge, Pani
 
 def ccon : Sig -> List u32 -> map.Map u32 Ty -> u32 -> List Ty -> List Term ->{Diverge, Panic} Q =
   \s rec ctx c tys args. case get c (sigCons s) of
-    { None -> qErr "Unbound" (append "constructor " (symStr (sigTab s) c))
+    { None -> qErr "Unbound" (string.concat "constructor " (symStr (sigTab s) c))
     | Some(info) -> let (fields, d) = info in
         let ps = dataParams s d in
-        if length tys != length ps then qErr "Mismatch" (append (symStr (sigTab s) c) ": wrong number of type arguments")
+        if length tys != length ps then qErr "Mismatch" (string.concat (symStr (sigTab s) c) ": wrong number of type arguments")
         else case firstErr (\t. wfTy s t) tys of
           { Some(m) -> Q(TUnit, Nil, Nil, Some(m))
           | None ->
-              if length fields != length args then qErr "Mismatch" (append (symStr (sigTab s) c) ": wrong number of fields")
+              if length fields != length args then qErr "Mismatch" (string.concat (symStr (sigTab s) c) ": wrong number of fields")
               else case expectAll s rec ctx (instFields s d tys fields) args of
                 { Q(t0, eff, u, er) -> Q(TData(d, box tys), sUnion (if isNil args then Nil else one (sAlloc ())) eff, u, er) } } }
 
@@ -2712,7 +2714,7 @@ def ccase : Sig -> List u32 -> map.Map u32 Ty -> Term -> List Alt ->{Diverge, Pa
         | None ->
             let dt = case te of { TData(d, tys) -> if has d (sigData s) then Some((d, unbox tys)) else None | _ -> None } in
             case dt of
-              { None -> qErr "Mismatch" (append "case on non-data type " (showTy (sigTab s) te))
+              { None -> qErr "Mismatch" (string.concat "case on non-data type " (showTy (sigTab s) te))
               | Some(dt) -> let (d, tys) = dt in
                   let ctors = dataCtors s d in
                   let cnames = map ctorName ctors in
@@ -2722,16 +2724,16 @@ def ccase : Sig -> List u32 -> map.Map u32 Ty -> Term -> List Alt ->{Diverge, Pa
                   let exact = namesEq (sortL listed) (sortL cnames) in
                   let covered = not (dup listed) && all (\c. elem c cnames) listed && length listed < length cnames in
                   let shape = case defaults of
-                    { Nil -> if exact then None else Some(errLine "NonExhaustive" (append "case must match each of " (string.join ", " (map (\x. symStr (sigTab s) x) cnames))))
+                    { Nil -> if exact then None else Some(errLine "NonExhaustive" (string.concat "case must match each of " (string.join ", " (map (\x. symStr (sigTab s) x) cnames))))
                     | Cons(d1, more) ->
                         let ok = isNil (unbox more) && (case d1 of { Alt(c, xs, b) -> isNil xs }) && covered && namesEq names (append listed (one (sUnderscore ()))) in
-                        if ok then None else Some(errLine "NonExhaustive" (append "case must match some of " (string.join ", " (map (\x. symStr (sigTab s) x) cnames)))) } in
+                        if ok then None else Some(errLine "NonExhaustive" (string.concat "case must match some of " (string.join ", " (map (\x. symStr (sigTab s) x) cnames)))) } in
                   case shape of
                     { Some(m) -> Q(TUnit, Nil, Nil, Some(m))
                     | None ->
                         let dropped = if isNil defaults then None
                           else firstErr (\c. if elem (ctorName c) listed then None
-                                   else firstErr (\t. if isLin s t then Some(errLine "Dropped" (append "_ drops " (append (symStr (sigTab s) (ctorName c)) "'s linear field"))) else None)
+                                   else firstErr (\t. if isLin s t then Some(errLine "Dropped" (string.concat "_ drops " (string.concat (symStr (sigTab s) (ctorName c)) "'s linear field"))) else None)
                                           (instFields s d tys (ctorFields c))) ctors in
                         case dropped of
                           { Some(m) -> Q(TUnit, Nil, Nil, Some(m))
@@ -2743,7 +2745,7 @@ def ccase : Sig -> List u32 -> map.Map u32 Ty -> Term -> List Alt ->{Diverge, Pa
                                       | None -> case firstErr (\q. case q of { Q(t2, e2, u2, er2) ->
                                                     case er2 of
                                                       { Some(m) -> Some(m)
-                                                      | None -> if not (tyEq t2 t) then Some(errLine "Mismatch" (append "case branches (sigTab s) have types " (append (showTy (sigTab s) t) (append " and " (showTy (sigTab s) t2)))))
+                                                      | None -> if not (tyEq t2 t) then Some(errLine "Mismatch" (string.concat "case branches (sigTab s) have types " (string.concat (showTy (sigTab s) t) (string.concat " and " (showTy (sigTab s) t2)))))
                                                                 else if not (sEqual u2 u) then Some(errLine "BranchMismatch" (branches (sigTab s) u u2)) else None } }) (unbox more) of
                                           { Some(m) -> Q(TUnit, Nil, Nil, Some(m))
                                           | None ->
@@ -2757,7 +2759,7 @@ def caseAlts : Sig -> List u32 -> map.Map u32 Ty -> u32 -> List Ty -> List Ctor 
     | Cons(al, rest) -> case al of
         { Alt(c, xs, body) ->
             let fields = if (c == sUnderscore ()) then Nil else (case filterL (\k. eq (ctorName k) c) ctors of { Cons(k, more) -> ctorFields k | Nil -> Nil }) in
-            let q = if length xs != length fields then qErr "Mismatch" (append (symStr (sigTab s) c) ": wrong number of pattern variables")
+            let q = if length xs != length fields then qErr "Mismatch" (string.concat (symStr (sigTab s) c) ": wrong number of pattern variables")
                     else bindIn s rec ctx (zipL xs (instFields s d tys fields)) body in
             case qFail q of { Some(m) -> Cons(q, box Nil) | None -> Cons(q, box (caseAlts s rec ctx d tys ctors (unbox rest))) } } }
 
@@ -3329,7 +3331,7 @@ def parMapList : forall (a : Free) (b : Free). (a ->{Diverge, Panic} b) -> List 
     parSlice f arr 0 (arrayLength arr)
 
 -- Pass 1 on every user definition, then main: the core program, or the first error.
-def inferAll : Sig -> List Decl -> Term ->{Diverge, Panic} (List Decl, (Term, Option (List u8))) =
+def inferAll : Sig -> List Decl -> Term ->{Diverge, Panic} (List Decl, (Term, Option (Array u8))) =
   \s user prog.
     let groups = terminatingGroups (recordFieldNames user) (defsOf user) (recursiveGroups (defsOf user)) in
     let defNames = fromPairs (map (\fe. let (f, e) = fe in (f, true)) (map.toList (sigDefs s))) in
@@ -3366,7 +3368,7 @@ def resolveCtor : map.Map u32 (u32, List Field) -> map.Map u32 RangeInfo -> Ctor
 
 -- An elaborated program (every declaration, the prelude's first, and main) with main's type
 -- and effects, or the first error.
-data Core = Core(List Decl, Term, Ty, List u32) | Rejected(List u8)
+data Core = Core(List Decl, Term, Ty, List u32) | Rejected(Array u8)
 
 -- Keel.Check.checkProgram on the elaborated declarations and main.
 def checkCore : SymTab -> List Decl -> Term ->{Diverge, Panic} Core =
@@ -3389,7 +3391,7 @@ def checkCore : SymTab -> List Decl -> Term ->{Diverge, Panic} Core =
                           { Some(m) -> Some(m)
                           | None ->
                               let eff = sDelete (sAlloc ()) eff0 in
-                              atBody tab e (if not (isNil eff) then Some(errLine "Unhandled" (append "def " (append (symStr tab f) (append " has effects " (showSet tab eff)))))
+                              atBody tab e (if not (isNil eff) then Some(errLine "Unhandled" (string.concat "def " (string.concat (symStr tab f) (string.concat " has effects " (showSet tab eff)))))
                               else if sub t2 body then None
                               else Some(mismatch tab body t2)) } } })
             | _ -> None }) user in
@@ -3401,21 +3403,21 @@ def checkCore : SymTab -> List Decl -> Term ->{Diverge, Panic} Core =
                     { Some(m) -> Rejected(m)
                     | None ->
                         let extra = sDiff eff (topLevelEffects ()) in
-                        if not (isNil extra) then Rejected(errLine "Unhandled" (append "main performs " (showSet tab extra)))
+                        if not (isNil extra) then Rejected(errLine "Unhandled" (string.concat "main performs " (showSet tab extra)))
                         else case interruptErr tab user eff of { Some(m) -> Rejected(m) | None -> case polyRecursionWith tab rawGroups user of
                           { Some(m) -> Rejected(m)
                           | None -> Core(user, prog, t, eff) } } } } } }
 
 -- The trap handler: def interrupt takes the cause, may not allocate, and its effects are main's
 -- as well, since it runs inside main.
-def interruptErr : SymTab -> List Decl -> List u32 ->{Diverge, Panic} Option (List u8) =
+def interruptErr : SymTab -> List Decl -> List u32 ->{Diverge, Panic} Option (Array u8) =
   \tab user eff. firstErr (\d. case d of
     { DDef(f, t, e) -> if not (f == sInterrupt ()) then None else atBody tab e (case t of
         { TFun(p, row, r) ->
             if tyEq (unbox p) (TInt(sUsize ())) && tyEq (unbox r) TUnit && not (elem (sAlloc ()) row) then
               (let missing = sDiff row eff in
                if isNil missing then None
-               else Some(errLine "Unhandled" (append "def interrupt has effects " (append (showSet tab missing) " that main doesn't: an interrupt runs inside main, so main must have them too"))))
+               else Some(errLine "Unhandled" (string.concat "def interrupt has effects " (string.concat (showSet tab missing) " that main doesn't: an interrupt runs inside main, so main must have them too"))))
             else Some(errLine "Mismatch" "def interrupt is the interrupt handler: its type must be usize ->{…, !Alloc} Unit")
         | _ -> Some(errLine "Mismatch" "def interrupt is the interrupt handler: its type must be usize ->{…, !Alloc} Unit") })
     | _ -> None }) user
@@ -3424,10 +3426,10 @@ def interruptErr : SymTab -> List Decl -> List u32 ->{Diverge, Panic} Option (Li
 -- the members only at its own type variables.
 -- ponytail: Mono's noAccidentalHandling isn't ported (it needs every instance); no corpus file
 -- trips it.
-def polyRecursion : SymTab -> List Decl ->{Diverge, Panic} Option (List u8) =
+def polyRecursion : SymTab -> List Decl ->{Diverge, Panic} Option (Array u8) =
   \tab user. polyRecursionWith tab (recursiveGroups (defsOf user)) user
 
-def polyRecursionWith : SymTab -> map.Map u32 (List u32) -> List Decl ->{Diverge, Panic} Option (List u8) =
+def polyRecursionWith : SymTab -> map.Map u32 (List u32) -> List Decl ->{Diverge, Panic} Option (Array u8) =
   \tab groups user.
     let nvars = fromPairs (concatMap (\d. case d of { DDef(f, t, e) -> (case t of { TForall(vs, es, b) -> Cons((f, length vs), box Nil) | _ -> Nil }) | _ -> Nil }) user) in
     firstErr (\m. m) (parMapList (\d. case d of
@@ -3437,7 +3439,7 @@ def polyRecursionWith : SymTab -> map.Map u32 (List u32) -> List Decl ->{Diverge
               firstErr (\gt. let (g, tys) = gt in
                   let n = case get g nvars of { Some(k) -> k | None -> 0 } in
                   if elem g (lookupNames f groups) && not (all (\ty. case ty of { TVar(v) -> elem v own | _ -> false }) (takeL n tys))
-                  then Some(errLine "PolyRecursion" (append (symStr tab f) (append " calls " (append (symStr tab g) " at other types: recursion must keep the same type variables"))))
+                  then Some(errLine "PolyRecursion" (string.concat (symStr tab f) (string.concat " calls " (string.concat (symStr tab g) " at other types: recursion must keep the same type variables"))))
                   else None) (tyApps e)
           | _ -> None })
       | _ -> None }) user)
@@ -3446,7 +3448,7 @@ def tyApps : Term ->{Diverge} List (u32, List Ty) =
   \tm. append (case tm of { ETyApp(f, tys) -> Cons((f, unbox tys), box Nil) | _ -> Nil }) (concatMap (\c. tyApps c) (children tm))
 
 -- Errors about a definition as a whole point at its body (Keel.Check.atPos').
-def atBody : SymTab -> Term -> Option (List u8) ->{Diverge, Panic} Option (List u8) =
+def atBody : SymTab -> Term -> Option (Array u8) ->{Diverge, Panic} Option (Array u8) =
   \tab e er. case e of { EAt(f, l, c, b) -> placeErr tab f l c er | _ -> er }
 
 -- Places and elaboration (Keel.Elab) --------------------------------------------------------
@@ -3457,10 +3459,10 @@ data Acc = AMut | ARead | AFrozen | ACaptured
 
 def isCaptured : Acc -> Bool = \a. case a of { ACaptured -> true | _ -> false }
 
-def refErr : List u8 -> List u8 ->{Diverge} Option (List u8) = \kind msg. Some(errLine kind msg)
+def refErr : Array u8 -> Array u8 ->{Diverge, Panic} Option (Array u8) = \kind msg. Some(errLine kind msg)
 
 -- References may appear only as the parameter type of an arrow.
-def tyOk : Ty ->{Diverge} Option (List u8) =
+def tyOk : Ty ->{Diverge, Panic} Option (Array u8) =
   \t. case t of
     { TRef(a) -> refErr "RefEscape" "reference type outside a parameter"
     | TMut(a) -> refErr "RefEscape" "reference type outside a parameter"
@@ -3472,7 +3474,7 @@ def tyOk : Ty ->{Diverge} Option (List u8) =
     | TForall(vs, es, b) -> tyOk (unbox b)
     | _ -> None }
 
-def paramOk : Ty ->{Diverge} Option (List u8) =
+def paramOk : Ty ->{Diverge, Panic} Option (Array u8) =
   \t. case t of
     { TRef(a) -> tyOk (unbox a)
     | TMut(a) -> tyOk (unbox a)
@@ -3480,26 +3482,26 @@ def paramOk : Ty ->{Diverge} Option (List u8) =
 
 def isRefTy : Ty -> Bool = \t. case t of { TRef(a) -> true | TMut(a) -> true | _ -> false }
 
-def readable : SymTab -> map.Map u32 Acc -> u32 ->{Diverge, Panic} Option (List u8) =
+def readable : SymTab -> map.Map u32 Acc -> u32 ->{Diverge, Panic} Option (Array u8) =
   \tab env x. case get x env of
-    { Some(a) -> if isCaptured a then refErr "PlaceCapture" (append (symStr tab x) " is a place from outside this closure") else None
+    { Some(a) -> if isCaptured a then refErr "PlaceCapture" (string.concat (symStr tab x) " is a place from outside this closure") else None
     | None -> None }
 
-def writable : SymTab -> map.Map u32 Acc -> u32 ->{Diverge, Panic} Option (List u8) =
+def writable : SymTab -> map.Map u32 Acc -> u32 ->{Diverge, Panic} Option (Array u8) =
   \tab env x. case get x env of
-    { None -> refErr "NotAPlace" (append (symStr tab x) " is not a &mut parameter or var")
+    { None -> refErr "NotAPlace" (string.concat (symStr tab x) " is not a &mut parameter or var")
     | Some(a) -> case a of
-        { ACaptured -> refErr "PlaceCapture" (append (symStr tab x) " is a place from outside this closure")
-        | AFrozen -> refErr "PlaceCapture" (append (symStr tab x) " can't be changed inside a handled expression")
-        | ARead -> refErr "NotMutable" (append (symStr tab x) " is a read-only (&) parameter")
+        { ACaptured -> refErr "PlaceCapture" (string.concat (symStr tab x) " is a place from outside this closure")
+        | AFrozen -> refErr "PlaceCapture" (string.concat (symStr tab x) " can't be changed inside a handled expression")
+        | ARead -> refErr "NotMutable" (string.concat (symStr tab x) " is a read-only (&) parameter")
         | AMut -> None } }
 
 -- &x passes x and gets it back, so x must be a place this code may rebind.
-def rebindable : SymTab -> map.Map u32 Acc -> u32 ->{Diverge, Panic} Option (List u8) =
+def rebindable : SymTab -> map.Map u32 Acc -> u32 ->{Diverge, Panic} Option (Array u8) =
   \tab env x. case get x env of
-    { None -> refErr "NotAPlace" (append (symStr tab x) " is not a parameter or var")
+    { None -> refErr "NotAPlace" (string.concat (symStr tab x) " is not a parameter or var")
     | Some(a) -> case a of
-        { AFrozen -> refErr "PlaceCapture" (append (symStr tab x) " can't be borrowed inside a handled expression")
+        { AFrozen -> refErr "PlaceCapture" (string.concat (symStr tab x) " can't be borrowed inside a handled expression")
         | _ -> None } }
 
 def mapAcc : (Acc -> Acc) -> map.Map u32 Acc ->{Diverge} map.Map u32 Acc =
@@ -3527,7 +3529,7 @@ private def peelLams : Term ->{Diverge} (List (u32, Ty), Term) =
         (Cons((x, t), box ps), body)
     | _ -> (Nil, tm) }
 
-private def withAtErr : SymTab -> Term -> Option (List u8) ->{Diverge, Panic} Option (List u8) =
+private def withAtErr : SymTab -> Term -> Option (Array u8) ->{Diverge, Panic} Option (Array u8) =
   \tab tm e. case tm of
     { EAt(f, l, c, _) -> placeErr tab f l c e
     | _ -> e }
@@ -3563,30 +3565,30 @@ private def borrowMutOf : Term -> Option u32 =
 private def anyBorrowOf : Term -> Option u32 =
   \tm. case unAt tm of { EBorrow(x) -> Some(x) | EBorrowMut(x) -> Some(x) | _ -> None }
 
-private def checkAliasAgainst : SymTab -> u32 -> i64 -> i64 -> List Term ->{Diverge, Panic} Option (List u8) =
+private def checkAliasAgainst : SymTab -> u32 -> i64 -> i64 -> List Term ->{Diverge, Panic} Option (Array u8) =
   \tab x i j args. case args of
     { Nil -> None
     | Cons(b, rest) ->
         let err1 =
           if j == i then None
           else case unAt b of
-            { EBorrowMut(y) -> if eq y x then withAtErr tab b (refErr "AliasConflict" (append (symStr tab x) " cannot be borrowed mutably twice in the same call")) else None
-            | EBorrow(y) -> if eq y x then withAtErr tab b (refErr "AliasConflict" (append (symStr tab x) " cannot be borrowed both mutably and immutably in the same call")) else None
-            | _ -> if elem x (freeVars b) then withAtErr tab b (refErr "AliasConflict" (append (symStr tab x) " cannot be read while mutably borrowed in the same call")) else None } in
+            { EBorrowMut(y) -> if eq y x then withAtErr tab b (refErr "AliasConflict" (string.concat (symStr tab x) " cannot be borrowed mutably twice in the same call")) else None
+            | EBorrow(y) -> if eq y x then withAtErr tab b (refErr "AliasConflict" (string.concat (symStr tab x) " cannot be borrowed both mutably and immutably in the same call")) else None
+            | _ -> if elem x (freeVars b) then withAtErr tab b (refErr "AliasConflict" (string.concat (symStr tab x) " cannot be read while mutably borrowed in the same call")) else None } in
         orErr err1 (checkAliasAgainst tab x i (j +% 1) (unbox rest)) }
 
-private def checkAliases : SymTab -> List u32 -> List Term -> i64 -> List Term ->{Diverge, Panic} Option (List u8) =
+private def checkAliases : SymTab -> List u32 -> List Term -> i64 -> List Term ->{Diverge, Panic} Option (Array u8) =
   \tab hFree allArgs i cur. case cur of
     { Nil -> None
     | Cons(a, rest) ->
         let err1 = case borrowMutOf a of
           { None -> None
           | Some(x) ->
-              let eH = if elem x hFree then withAtErr tab a (refErr "AliasConflict" (append (symStr tab x) " cannot be read while mutably borrowed in the same call")) else None in
+              let eH = if elem x hFree then withAtErr tab a (refErr "AliasConflict" (string.concat (symStr tab x) " cannot be read while mutably borrowed in the same call")) else None in
               orErr eH (checkAliasAgainst tab x i 0 allArgs) } in
         orErr err1 (checkAliases tab hFree allArgs (i +% 1) (unbox rest)) }
 
-private def checkAppArgs : SymTab -> map.Map u32 i64 -> map.Map u32 Acc -> List Term ->{Diverge, Panic} Option (List u8) =
+private def checkAppArgs : SymTab -> map.Map u32 i64 -> map.Map u32 Acc -> List Term ->{Diverge, Panic} Option (Array u8) =
   \tab refDefs env args. case args of
     { Nil -> None
     | Cons(a, rest) ->
@@ -3604,7 +3606,7 @@ private def enterParams : map.Map u32 Acc -> List (u32, Ty) ->{Diverge} map.Map 
       | TRef(_) -> put x ARead m
       | _ -> map.delete symCmp x m }) (mapAcc (\a. ACaptured) env) ps
 
-def places : SymTab -> map.Map u32 i64 -> map.Map u32 Acc -> Term ->{Diverge, Panic} Option (List u8) =
+def places : SymTab -> map.Map u32 i64 -> map.Map u32 Acc -> Term ->{Diverge, Panic} Option (Array u8) =
   \tab refDefs env tm. case tm of
     { EAt(f, l, c, e) -> placeErr tab f l c (places tab refDefs env (unbox e))
     | EVar(x) -> readable tab env x
@@ -3614,17 +3616,17 @@ def places : SymTab -> map.Map u32 i64 -> map.Map u32 Acc -> Term ->{Diverge, Pa
         let eH = places tab refDefs env h in
         let ePart = case unAt h of
           { EVar(f) -> (case get f refDefs of
-              { Some(n) -> if length args < n then refErr "RefEscape" (append "partial application of " (append (symStr tab f) ", which takes reference parameters")) else None
+              { Some(n) -> if length args < n then refErr "RefEscape" (string.concat "partial application of " (string.concat (symStr tab f) ", which takes reference parameters")) else None
               | None -> None })
           | ETyApp(f, _) -> (case get f refDefs of
-              { Some(n) -> if length args < n then refErr "RefEscape" (append "partial application of " (append (symStr tab f) ", which takes reference parameters")) else None
+              { Some(n) -> if length args < n then refErr "RefEscape" (string.concat "partial application of " (string.concat (symStr tab f) ", which takes reference parameters")) else None
               | None -> None })
           | _ -> None } in
         let eArgs = checkAppArgs tab refDefs env args in
         let eAlias = checkAliases tab (freeVars h) args 0 args in
         orErr eH (orErr ePart (orErr eArgs eAlias))
-    | EBorrow(x) -> refErr "RefEscape" (append "&" (append (symStr tab x) " is only allowed as a function argument"))
-    | EBorrowMut(x) -> refErr "RefEscape" (append "&mut " (append (symStr tab x) " is only allowed as a function argument"))
+    | EBorrow(x) -> refErr "RefEscape" (string.concat "&" (string.concat (symStr tab x) " is only allowed as a function argument"))
+    | EBorrowMut(x) -> refErr "RefEscape" (string.concat "&mut " (string.concat (symStr tab x) " is only allowed as a function argument"))
     | ELam(_, _, _) ->
         let (ps, body) = peelLams tm in
         let ePs = firstErr (\xt. let (_, t) = xt in paramOk t) ps in
@@ -3635,12 +3637,12 @@ def places : SymTab -> map.Map u32 i64 -> map.Map u32 Acc -> Term ->{Diverge, Pa
     | ECocase(d, tys, bs) -> placesAll tab refDefs (mapAcc (\a. ACaptured) env) (map altBody (unbox bs))
     | _ -> placesAll tab refDefs env (children tm) }
 
-def placesAll : SymTab -> map.Map u32 i64 -> map.Map u32 Acc -> List Term ->{Diverge, Panic} Option (List u8) =
+def placesAll : SymTab -> map.Map u32 i64 -> map.Map u32 Acc -> List Term ->{Diverge, Panic} Option (Array u8) =
   \tab refDefs env ts. case ts of
     { Nil -> None
     | Cons(t, rest) -> orErr (places tab refDefs env t) (placesAll tab refDefs env (unbox rest)) }
 
-def declRefs : SymTab -> map.Map u32 i64 -> Decl ->{Diverge, Panic} Option (List u8) =
+def declRefs : SymTab -> map.Map u32 i64 -> Decl ->{Diverge, Panic} Option (Array u8) =
   \tab refDefs d. case d of
     { DData(lin, nm, ps, cs) -> firstErr (\c. firstErr tyOk (ctorFields c)) cs
     | DCodata(nm, ps, os) -> firstErr (\c. firstErr tyOk (ctorFields c)) os
@@ -3649,7 +3651,7 @@ def declRefs : SymTab -> map.Map u32 i64 -> Decl ->{Diverge, Panic} Option (List
     | _ -> None }
 
 -- Keel.Elab.checkRefs: the place rules (§3.2) on the declarations, then main.
-def checkRefs : SymTab -> List Decl -> Term ->{Diverge, Panic} Option (List u8) =
+def checkRefs : SymTab -> List Decl -> Term ->{Diverge, Panic} Option (Array u8) =
   \tab ds prog.
     let refDefs = defRefArityMap ds in
     orErr (firstErr (\m. m) (parMapList (\d. declRefs tab refDefs d) ds)) (places tab refDefs map.Tip prog)
@@ -4040,9 +4042,9 @@ def program : SymTab -> List Decl -> List (Bool, Decl) -> Term ->{Diverge, Panic
           | None -> checkCore tab (parMapList elabDecl core) (elabMain main2) } }
 
 -- The verdict line: `ok: main : T ! {E…}`, or the error.
-def verdict : SymTab -> List Decl -> List (Bool, Decl) -> Option Term ->{Diverge, Panic} List u8 =
+def verdict : SymTab -> List Decl -> List (Bool, Decl) -> Option Term ->{Diverge, Panic} Array u8 =
   \tab prelude decls entry. case entry of
     { None -> "unsupported: no main"
     | Some(prog) -> case program tab prelude decls prog of
         { Rejected(m) -> m
-        | Core(ds, m, t, eff) -> append "ok: main : " (append (showTy tab t) (if isNil eff then "" else append " ! " (showSet tab eff))) } }
+        | Core(ds, m, t, eff) -> string.concat "ok: main : " (string.concat (showTy tab t) (if isNil eff then "" else string.concat " ! " (showSet tab eff))) } }

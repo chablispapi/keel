@@ -15,17 +15,17 @@ def showTok : Tok ->{IO, Diverge, Panic} Unit =
     | Num(v, w) -> print "num "; printU64 v; printB w
     | Flt(v, e) -> print "float "; printU64 v; putc('e'); printInt e
     | Char(c) -> print "char "; printU64 (c as u64)
-    | Str(s) -> print "str \""; quoted s; putc('"')
+    | Str(s) -> print "str \""; quoted s 0; putc('"')
     | Sym(w) -> print "sym "; printB w
     | Error(msg) -> print "error "; print msg
     | End -> print "end" }
 
-def quoted : List u8 ->{IO, Diverge} Unit =
-  \s. case s of
-    { Nil -> ()
-    | Cons(c, rest) ->
-        (case c of { '\n' -> print "\\n" | '"' -> print "\\\"" | '\\' -> print "\\\\" | _ -> putc(c) });
-        quoted (unbox rest) }
+def quoted : Array u8 -> i64 ->{IO, Diverge, Panic} Unit =
+  \s i. if i >= arrayLength s then ()
+    else
+      (let c = arrayGet s i in
+       (case c of { '\n' -> print "\\n" | '"' -> print "\\\"" | '\\' -> print "\\\\" | _ -> putc(c) });
+       quoted s (i + 1))
 
 def showAll : List Token -> i64 ->{IO, Diverge, Panic} i64 =
   \ts n. case ts of

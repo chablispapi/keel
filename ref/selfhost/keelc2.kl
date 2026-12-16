@@ -18,13 +18,11 @@ import lower
 import runtime
 import codegen
 import macho
+import name
 
-private def secondLine : List u8 -> List u8 =
-  \s. case s of
-    { Nil -> Nil
-    | Cons(c, r) -> if c == '\n' then firstLine (unbox r) else secondLine (unbox r) }
+private def secondLine : Array u8 ->{Diverge, Panic} Array u8 = \s. firstLine (nDropTo '\n' s)
 
-private def writeObjFile : List u8 -> Array u8 ->{Diverge, Panic, Files} Bool =
+private def writeObjFile : Array u8 -> Array u8 ->{Diverge, Panic, Files} Bool =
   \path bs.
     let h = file.create path in
     if h < 0 then false
@@ -33,7 +31,7 @@ private def writeObjFile : List u8 -> Array u8 ->{Diverge, Panic, Files} Bool =
       file.close h;
       n == arrayLength bs
 
-def compileFile : List u8 -> List u8 ->{Diverge, Panic, IO, Files} i64 =
+def compileFile : Array u8 -> Array u8 ->{Diverge, Panic, IO, Files} i64 =
   \inPath outPath. case load.programOf inPath of
     { Err(e) -> println e; -1
     | Ok(p) ->
@@ -59,5 +57,5 @@ main =
   let inp = readAll () in
   let inPath = firstLine inp in
   let out0 = secondLine inp in
-  let outPath = case out0 of { Nil -> append inPath ".o" | _ -> out0 } in
+  let outPath = if nIsEmpty out0 then string.concat inPath ".o" else out0 in
   compileFile inPath outPath

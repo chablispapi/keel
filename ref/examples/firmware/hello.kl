@@ -1,6 +1,6 @@
 -- Freestanding firmware for QEMU's RISC-V virt board: the driver from ../uart.kl, this time
 -- with no mock. MMIO is not handled, so it reaches the machine: real (emulated) device memory.
--- List and the string literal come from the prelude; this putc shadows the IO operation.
+-- The string literal is a static Array u8; this putc shadows the IO operation.
 --
 --   keelc qemu examples/firmware/hello.kl
 
@@ -10,9 +10,7 @@ def putc : u8 ->{MMIO, Diverge} Unit =
   \c. if LineStatus(read8(0x1000_0005)).thr_empty == 1 then write8(0x1000_0000, c)
       else putc c
 
-def send : List u8 ->{MMIO, Diverge} Unit =
-  \xs. case xs of
-    { Nil -> ()
-    | Cons(c, rest) -> putc c; send (unbox rest) }
+def send : Array u8 -> i64 ->{MMIO, Diverge, Panic} Unit =
+  \s i. if i == arrayLength s then () else (putc (arrayGet s i); send s (i + 1))
 
-main = send "Hi!\n"
+main = send "Hi!\n" 0

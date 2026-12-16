@@ -143,13 +143,13 @@ integer before Keel Core (`test/assurance/ranges.kl`).
 | `case c of { '(' -> 1 \| 42 -> 2 \| -1 -> 3 \| _ -> 0 }` | literal patterns: an `if` chain on `==`, which needs a last `_ -> e` or `y -> e` |
 | `cocase Ord { lt -> \p q. p < q }`, `e.lt` | codata value, observation |
 | `handle e with MMIO { read a -> e \| write w -> e }` | handler |
-| `read8(4)`, `out(x)`, `putc(c)` | performing an operation (`out` prints a number and a newline, `putc` one byte) |
+| `read8(4)`, `out(x)`, `putc(c)` | performing an operation (`out` prints a number and a newline, `putc` one byte, `putBytes(s)` an `Array u8`) |
 | `getc ()` | read one byte of input (effect `Input`): `0`–`255`, or `-1` at the end |
 | `Cons(1, box Nil)`, `box e`, `unbox e`, `(a, b)` | constructors, boxes, pairs; `(a, b, c)` is `(a, (b, c))`, in types and `case` patterns too |
 | `g None (Some(4))`, `Nil[i64]` | a constructor's fields `(…)` and type arguments `[…]` follow its name (or the `]`) with no space. With a space, a parenthesis is the next argument, as after any name: `g None (Some(4))` passes `g` two arguments, and `Some (4)` is an error. In a pattern, `Some (x)` is a parse error |
 | `42`, `250u8`, `0x1000_0000`, `-5`, `true`, `()` | literals (width inferred unless suffixed; `_` separates digits) |
 | `1.5`, `2.0`, `1e-30`, `-6.5e3` | `f64` literals: a point or an exponent (an integer literal is never an `f64`) |
-| `"Hi!\n"` | a `List u8` of the string's UTF-8 bytes (Haskell-style escapes) |
+| `"Hi!\n"` | an `Array u8` of the string's UTF-8 bytes (Haskell-style escapes), a byte per element: a static block, built once at compile time and never freed. `bytes.toList` gives a `List u8` to take apart with `case` |
 | `'a'`, `'\n'` | an ASCII character as a `u8` (in expressions only; in types `'a` is an effect variable) |
 | `/`, `%` | division truncating toward zero, remainder; panic on division by zero and `min / -1` |
 | `x land y`, `lor`, `lxor`, `lsl`, `lsr` | bitwise and, or, xor, shifts (logical for unsigned types, arithmetic for signed) |
@@ -231,19 +231,19 @@ Every program starts with the declarations in `ref/src/Keel/Prelude.hs`, written
 
 | Name | What it is |
 |---|---|
-| `List a` | `Nil \| Cons(a, Box (List a))`; string literals are `List u8` |
+| `List a` | `Nil \| Cons(a, Box (List a))` |
 | `map`, `foldl` | the usual, effect-polymorphic in the function argument |
 | `length`, `append`, `reverse` | list utilities |
-| `print`, `println` | print a `List u8` (`println` adds a newline) |
+| `print`, `println` | print an `Array u8`, such as a string literal (`println` adds a newline) |
 | `printInt`, `printU64` | print a number in decimal, without a newline |
-| `readAll` | every byte of input, as a `List u8` (effect `Input`) |
+| `readAll` | every byte of input, as an `Array u8` (effects `Input`, `Diverge`) |
 | `Ordering`, `compareInt` | `Less \| Equal \| Greater`, and comparing `i64`s |
 | `not` | Boolean negation |
 
 A program may declare any of these names itself. The prelude's version is then left out, along
 with every prelude definition that mentions a left-out or redeclared name. A program that defines
-its own `List`, or its own `putc` UART driver, gets none of the prelude's list or printing
-functions instead of ones silently built on its definitions. Unused prelude definitions cost
+its own `List`, or its own `putc` or `putBytes` UART driver, gets none of the prelude's list or
+printing functions built on them instead of ones silently built on its definitions. Unused prelude definitions cost
 nothing: the optimizer removes them.
 
 ## The standard library
@@ -255,10 +255,10 @@ other: `import std.map`, then `map.insert`.
 |---|---|
 | `std.map` | `Map k v`: ordered maps (AVL trees). `Tip` is the empty map; `insert`, `lookup`, `member`, `delete` take a comparison (`compareInt`, `string.compare`); `size`, `height`, `toList` (in key order) |
 | `std.array` | `Array a`: growable arrays with constant-time indexing. `empty`, `make n x`, `length`, `get`, `set`, `push`, `pop`, `fromList`, `toList`, `foldl` |
-| `std.bytes` | for `Array u8` (a byte per element): `fromList`, `toList`, `length`, `compare` and `equal` (a word at a time natively), `append`, `slice`, `hash` (FNV-1a) |
-| `std.file` | `read path`: `Option (List u8)`; `readBytes path`: bulk `Option (Array u8)` (`None` if it can't be opened); `write path bytes` and `appendTo path bytes` (`false` if it can't be written); `open`, `getByte`, `getBytes`, `create`, `openAppend`, `put`, `close` to stream (effect `Files`) |
+| `std.bytes` | for `Array u8`, the type of strings: `fromList`, `toList`, `length`, `compare` and `equal` (a word at a time natively), `append`, `slice`, `hash` (FNV-1a) |
+| `std.file` | paths and contents are `Array u8`. `read path`: `Option (Array u8)`, in one bulk read (`None` if it can't be opened); `write path bytes` and `appendTo path bytes` (`false` if it can't be written); `open`, `getByte`, `getBytes`, `create`, `openAppend`, `put`, `close` to stream (effect `Files`) |
 | `std.loop` | an event loop: `run init step` drives a pure `step : s -> Event -> (s, List Command)`. Events: `Start`, `Listening`, `Accepted`, `Connected`, `Failed`, `Received`, `Closed`, `Timer`; commands: `Listen`, `Connect`, `Send`, `Close`, `After`, `Stop`; `ipv4 127 0 0 1` (effect `Net`; `examples/echo.kl`, `examples/timers.kl`) |
-| `std.string` | for `List u8`: `compare`, `equal`, `fromInt`, `fromFloat`, `parseInt` (`Option i64`), `split`, `lines`, `join`, `isDigit`, `isSpace`, `isAlpha` |
+| `std.string` | for `Array u8`: `compare`, `equal`, `concat`, `fromInt`, `fromFloat`, `parseInt` (`Option i64`), `split`, `lines`, `join`, `isDigit`, `isSpace`, `isAlpha`. The ones that walk the bytes have `Diverge` and `Panic` |
 | `std.float` | `f64`: `sqrt`, `abs`, `min`, `max`, `isNaN`, `infinity`, `nan`, `toBits`, `fromBits`; `exp`, `log`, `pow`, `sin`, `cos`, `floor` (hosted targets) |
 | `std.par` | pure structured parallelism: `both` (fork-join pair), `map` (parallel `Array` map), `reduce` (parallel associative fold over an `Array`) |
 | `std.thread` | OS threads and linear channels (effect `Thread`, hosted targets): `spawn`, `join`, `channel`, `send`, `close`, `recv` |
@@ -267,7 +267,7 @@ other: `import std.map`, then `map.insert`.
 import std.map
 import std.string
 
-def count : List (List u8) -> map.Map (List u8) i64 ->{Diverge, Panic} map.Map (List u8) i64 =
+def count : List (Array u8) -> map.Map (Array u8) i64 ->{Diverge, Panic} map.Map (Array u8) i64 =
   \ws m. case ws of
     { Nil -> m
     | Cons(w, rest) ->

@@ -52,51 +52,49 @@ private def declaredP : ps.Decl -> List (Array u8) =
     | ps.DRecord(lin, n, ps0, fs) -> Cons(n, box Nil) }
 
 -- The path before the first newline.
-def firstLine : List u8 -> List u8 =
-  \s. case s of { Nil -> Nil | Cons(c, rest) -> if c == '\n' then Nil else Cons(c, box (firstLine (unbox rest))) }
+def firstLine : Array u8 ->{Diverge, Panic} Array u8 = \s. nTakeTo '\n' s
 
 -- Everything up to and including the last '/', or "" (the directory imports resolve against).
-def dirOf : List u8 -> List u8 =
-  \p. reverse (dropToSlash (reverse p))
+def dirOf : Array u8 ->{Diverge, Panic} Array u8 = \p. nSlice p 0 (afterSlash p (nLen p))
 
-def dropToSlash : List u8 -> List u8 =
-  \s. case s of { Nil -> Nil | Cons(c, rest) -> if c == '/' then Cons(c, rest) else dropToSlash (unbox rest) }
+-- Where the last '/' in p's first i bytes ends, or 0.
+private def afterSlash : Array u8 -> i64 ->{Diverge, Panic} i64 =
+  \p i. if i == 0 then 0 else if nAt p (i - 1) == '/' then i else afterSlash p (i - 1)
 
 -- The file of an import, as Keel.Modules.importPath: `a.b` is ROOT/a/b.kl, `std.m` is
 -- std/m.kl (relative to ref/, where keelc's std lives).
-def importPath : List u8 -> Array u8 ->{Diverge, Panic} List u8 =
-  \root impA.
-    let imp = nToList impA in
-    case imp of
-      { Cons(s, Cons(t, Cons(d, Cons(dot, m)))) ->
-          if s == 's' && t == 't' && d == 'd' && dot == '.' then append "std/" (file (unbox m)) else append root (file imp)
-      | _ -> append root (file imp) }
+def importPath : Array u8 -> Array u8 ->{Diverge, Panic} Array u8 =
+  \root imp.
+    if nLen imp > 4 && nEq (nSlice imp 0 4) "std." then string.concat "std/" (file (nSlice imp 4 (nLen imp)))
+    else string.concat root (file imp)
 
-def file : List u8 ->{Diverge} List u8 =
-  \m. append (map (\c. if c == '.' then '/' else c) m) ".kl"
+def file : Array u8 ->{Diverge, Panic} Array u8 = \m. string.concat (slashes m 0) ".kl"
+
+private def slashes : Array u8 -> i64 ->{Diverge, Panic} Array u8 =
+  \m i. if i >= nLen m then m else slashes (if nAt m i == '.' then arraySet m i '/' else m) (i + 1)
 
 -- Parse a file: its module, or an error line.
-def load : List u8 ->{Files, Diverge, Panic} Result ps.Module (List u8) =
-  \path. case file.readBytes path of
-    { None -> Err(append "missing " path)
+def load : Array u8 ->{Files, Diverge, Panic} Result ps.Module (Array u8) =
+  \path. case file.read path of
+    { None -> Err(string.concat "missing " path)
     | Some(buf) ->
         let (m, ts) = ps.parse (lexer.lexBytes buf 1 1) in
-        case ps.tok ts of { Error(msg) -> Err(append path (append ": " msg)) | _ -> Ok(m) } }
+        case ps.tok ts of { Error(msg) -> Err(string.concat path (string.concat ": " msg)) | _ -> Ok(m) } }
 
 -- Every module the entry imports, transitively, then the entry, each loaded once and after
 -- the modules it imports (Keel.Modules.visit): (module name, (path, module)).
-def visit : List u8 -> List (Array u8) -> Array u8 -> List u8 -> List (Array u8, (Array u8, ps.Module)) ->{Files, Diverge, Panic} Result (List (Array u8, (Array u8, ps.Module))) (List u8) =
+def visit : Array u8 -> List (Array u8) -> Array u8 -> Array u8 -> List (Array u8, (Array u8, ps.Module)) ->{Files, Diverge, Panic} Result (List (Array u8, (Array u8, ps.Module))) (Array u8) =
   \root stack name path done.
-    if elemName name stack then Err(append "import cycle at " (nToList name))
+    if elemName name stack then Err(string.concat "import cycle at " name)
     else if any (\d. let (n, pm) = d in nEq n name) done then Ok(done)
     else case load path of
       { Err(e) -> Err(e)
       | Ok(m) -> case m of
           { ps.Module(imps, ds, entry) -> case visitAll root (Cons(name, box stack)) imps done of
               { Err(e) -> Err(e)
-              | Ok(done) -> Ok(append done (Cons((name, (nb path, ps.Module(imps, ds, entry))), box Nil))) } } }
+              | Ok(done) -> Ok(append done (Cons((name, (path, ps.Module(imps, ds, entry))), box Nil))) } } }
 
-def visitAll : List u8 -> List (Array u8) -> List (Array u8, Array u8) -> List (Array u8, (Array u8, ps.Module)) ->{Files, Diverge, Panic} Result (List (Array u8, (Array u8, ps.Module))) (List u8) =
+def visitAll : Array u8 -> List (Array u8) -> List (Array u8, Array u8) -> List (Array u8, (Array u8, ps.Module)) ->{Files, Diverge, Panic} Result (List (Array u8, (Array u8, ps.Module))) (Array u8) =
   \root stack imps done. case imps of
     { Nil -> Ok(done)
     | Cons(iq, rest) -> let (imp, q) = iq in
@@ -151,9 +149,6 @@ private def nameSym : SymTab -> Res -> Array u8 ->{Diverge, Panic} (u32, SymTab)
           case mapGet q quals of
             { Some(m) -> intern tab (internal sc m false f)
             | None -> if nEqL q "prelude" then intern tab f else plainSym tab r n } }
-
-def takeTo : u8 -> List u8 -> List u8 =
-  \c s. case s of { Nil -> Nil | Cons(x, rest) -> if x == c then Nil else Cons(x, box (takeTo c (unbox rest))) }
 
 private def mapTab : forall (a : Free) (b : Free) 'e. (SymTab -> a ->{'e} (b, SymTab)) -> SymTab -> List a ->{'e} (List b, SymTab) =
   \f tab xs. case xs of
@@ -240,6 +235,7 @@ private def term : SymTab -> Res -> map.Map (Array u8) u32 -> ps.Term ->{Diverge
             let (e3, tab1) = term tab r bound e2 in
             let (oid, tab2) = intern tab1 o in
             (ir.EProj(box e3, oid), tab2) })
+    | ps.EStr(bs) -> (ir.EStr(bs), tab)
     | ps.EAt(f, l, c, b) -> (case r of
         { Res(sc, plainMap, quals, file) ->
             let (b2, tab1) = term tab r bound (unbox b) in
@@ -406,7 +402,7 @@ private def decl : SymTab -> Res -> ps.Decl ->{Diverge, Panic} (ir.Decl, SymTab)
         let (itid, tab2) = intern tab1 it in
         (ir.DRange(nid, itid, loNeg, lo, hiNeg, hi), tab2) }
 
-def isPrimConv : Array u8 ->{Diverge} Bool =
+def isPrimConv : Array u8 ->{Diverge, Panic} Bool =
   \t. elemName t (nSplit "i8 i16 i32 i64 u8 u16 u32 u64 usize f64")
 
 private def addPlainNames : SymTab -> Scope -> Array u8 -> Bool -> List (Array u8) -> map.Map (Array u8) u32 ->{Diverge, Panic} (map.Map (Array u8) u32, SymTab) =
@@ -460,25 +456,22 @@ def namesBy : Bool -> List (Array u8, (Array u8, ps.Module)) ->{Diverge} List (A
     { ps.Module(imps, ds, entry) -> (n, dedupNames (concatMapL (\pd. let (p, d) = pd in if p == priv then declaredP d else Nil) ds)) }) ms
 
 -- The file name without directory and .kl: the entry module's name.
-def baseName : List u8 ->{Diverge} List u8 =
-  \p. reverse (dropN 3 (takeTo '/' (reverse p)))
-
-def dropN : forall (a : Free). i64 -> List a ->{Diverge} List a =
-  \n xs. if n <= 0 then xs else (case xs of { Nil -> Nil | Cons(x, rest) -> dropN (n -% 1) (unbox rest) })
+def baseName : Array u8 ->{Diverge, Panic} Array u8 =
+  \p. nSlice p (afterSlash p (nLen p)) (nLen p - 3)
 
 -- A program from its entry file: (symtab, (prelude decls, (module decls, entry main))).
-def programOf : List u8 ->{Files, Diverge, Panic} Result (SymTab, (List ir.Decl, (List (Bool, ir.Decl), Option ir.Term))) (List u8) =
+def programOf : Array u8 ->{Files, Diverge, Panic} Result (SymTab, (List ir.Decl, (List (Bool, ir.Decl), Option ir.Term))) (Array u8) =
   \path. programWith path Nil None
 
 -- The same with declarations added to the entry module and, when given, another main (the
 -- REPL's input). With no path the entry is an empty module, repl.
-def programWith : List u8 -> List (Bool, ps.Decl) -> Option ps.Term ->{Files, Diverge, Panic} Result (SymTab, (List ir.Decl, (List (Bool, ir.Decl), Option ir.Term))) (List u8) =
+def programWith : Array u8 -> List (Bool, ps.Decl) -> Option ps.Term ->{Files, Diverge, Panic} Result (SymTab, (List ir.Decl, (List (Bool, ir.Decl), Option ir.Term))) (Array u8) =
   \path extra main2. case load "selfhost/prelude.kl" of
     { Err(e) -> Err(e)
     | Ok(pre) -> case pre of
         { ps.Module(pimps, pds, pentry) ->
-            let entry = nb (if isNilL path then "repl" else baseName path) in
-            let found = if isNilL path then Ok(Cons((nb "repl", (nb "repl.kl", ps.Module(Nil, Nil, None))), box Nil)) else visit (dirOf path) Nil entry path Nil in
+            let entry = if nIsEmpty path then "repl" else baseName path in
+            let found = if nIsEmpty path then Ok(Cons(("repl", ("repl.kl", ps.Module(Nil, Nil, None))), box Nil)) else visit (dirOf path) Nil entry path Nil in
             case found of
             { Err(e) -> Err(e)
             | Ok(ms0) ->
@@ -491,7 +484,7 @@ def programWith : List u8 -> List (Bool, ps.Decl) -> Option ps.Term ->{Files, Di
                 let preMap = foldl (\acc n. mapPut n true acc) map.Tip (concatMapL declaredP libP) in
                 let sc = Scope(pubsMap, dupPubsOf pubList, preMap, entry) in
                 let tab0 = emptySymTab () in
-                let (preFile, tab1) = intern tab0 (nb "selfhost/prelude.kl") in
+                let (preFile, tab1) = intern tab0 ("selfhost/prelude.kl") in
                 let preRes = Res(sc, map.Tip, map.Tip, preFile) in
                 let (lib, tab2) = mapTab (\tb d. decl tb preRes d) tab1 libP in
                 let (resolved, tab3) = mapTab (\tb nm. resolve tb sc nm) tab2 ms in
@@ -500,10 +493,10 @@ def programWith : List u8 -> List (Bool, ps.Decl) -> Option ps.Term ->{Files, Di
                 Ok((freezeSymTab tab3, (lib, (decls, case mains of { Cons(e, rest) -> Some(e) | Nil -> None })))) } } }
 
 -- Source text typed at a prompt, parsed as a module, or the parse error.
-def parseText : List u8 ->{Diverge, Panic} Result ps.Module (List u8) = \text. parseTextAt text 1
+def parseText : Array u8 ->{Diverge, Panic} Result ps.Module (Array u8) = \text. parseTextAt text 1
 
 -- The same, with the first character at this column (a prefix the user didn't type can
 -- start left of column 1).
-def parseTextAt : List u8 -> i64 ->{Diverge, Panic} Result ps.Module (List u8) =
+def parseTextAt : Array u8 -> i64 ->{Diverge, Panic} Result ps.Module (Array u8) =
   \text col. let (m, ts) = ps.parse (lexer.lex text 1 col) in
     case ps.tok ts of { Error(msg) -> Err(msg) | _ -> Ok(m) }

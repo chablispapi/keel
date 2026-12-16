@@ -7,7 +7,7 @@ import std.bytes
 
 data Tok =
     Ident(Array u8) | Upper(Array u8) | Keyword(Array u8) | EffVar(Array u8)
-  | Num(u64, Array u8) | Flt(u64, i64) | Char(u8) | Str(List u8) | Sym(Array u8) | Error(List u8) | End
+  | Num(u64, Array u8) | Flt(u64, i64) | Char(u8) | Str(Array u8) | Sym(Array u8) | Error(Array u8) | End
 
 -- A token and where it starts: line and column, both from 1, columns in bytes.
 data Token = At(i64, i64, Tok)
@@ -15,14 +15,11 @@ data Token = At(i64, i64, Tok)
 -- An escape after a backslash: the byte, the next buffer index, and how many bytes it took.
 private data Escape = Esc(u8, i64, i64) | BadEscape
 
--- Print a byte array directly without allocating a List u8.
-def printB : Array u8 ->{IO, Diverge, Panic} Unit = \bs. printBFrom bs 0 (arrayLength bs)
+-- Print a byte array.
+def printB : Array u8 ->{IO, Diverge, Panic} Unit = \bs. print bs
 
-private def printBFrom : Array u8 -> i64 -> i64 ->{IO, Diverge, Panic} Unit =
-  \bs i n. if i >= n then () else (putc(arrayGet bs i); printBFrom bs (i + 1) n)
-
-def lex : List u8 -> i64 -> i64 ->{Diverge, Panic} List Token =
-  \s line col. lexBytes (bytes.fromList s) line col
+def lex : Array u8 -> i64 -> i64 ->{Diverge, Panic} List Token =
+  \s line col. lexBytes s line col
 
 def lexBytes : Array u8 -> i64 -> i64 ->{Diverge, Panic} List Token =
   \buf line col. lexAt buf (arrayLength buf) 0 line col
@@ -49,14 +46,14 @@ private def lexAt : Array u8 -> i64 -> i64 -> i64 -> i64 ->{Diverge, Panic} List
       else if isOpChar c then
         (let end = scanOp buf n next in
          emitB buf n line col (Sym(bytes.slice buf i end)) end (end - i))
-      else if c == '.' && byteIs buf n next '.' then emitB buf n line col (Sym(bytes.fromList "..")) (i + 2) 2
+      else if c == '.' && byteIs buf n next '.' then emitB buf n line col (Sym("..")) (i + 2) 2
       else if isPunct c then emitB buf n line col (Sym(arrayNew 1 c)) next 1
       else stop line col "unexpected character"
 
 private def emitB : Array u8 -> i64 -> i64 -> i64 -> Tok -> i64 -> i64 ->{Diverge, Panic} List Token =
   \buf n line col t next width. Cons(At(line, col, t), box (lexAt buf n next line (col + width)))
 
-private def stop : i64 -> i64 -> List u8 -> List Token =
+private def stop : i64 -> i64 -> Array u8 -> List Token =
   \line col msg. Cons(At(line, col, Error(msg)), box Nil)
 
 -- {- … -}, nested; (sl, sc) is where it started.
@@ -96,7 +93,7 @@ private def suffixB : Array u8 -> i64 -> u64 -> i64 -> i64 -> i64 -> i64 -> i64 
       if end == i then emitB buf n line col (Num(v, arrayEmpty)) i width
       else
         let w = bytes.slice buf i end in
-        if memberB w (map bytes.fromList (string.split ' ' "i8 i16 i32 i64 u8 u16 u32 u64 usize"))
+        if memberB w (string.split ' ' "i8 i16 i32 i64 u8 u16 u32 u64 usize")
         then emitB buf n line col (Num(v, w)) end (width + (end - i))
         else stop line (col + width) "unexpected letter after a number"
 
@@ -166,7 +163,7 @@ private def strB : Array u8 -> i64 -> i64 -> List u8 -> i64 -> i64 -> i64 -> i64
       let c = arrayGet buf i in
       let next = i + 1 in
       case c of
-        { '"' -> Cons(At(sl, sc, Str(reverse acc)), box (lexAt buf n next line (col + 1)))
+        { '"' -> Cons(At(sl, sc, Str(bytes.fromList (reverse acc))), box (lexAt buf n next line (col + 1)))
         | '\n' -> stop sl sc "unterminated string"
         | '\\' ->
             (case escapeB buf n next of
@@ -235,8 +232,8 @@ private def scanOp : Array u8 -> i64 -> i64 ->{Diverge, Panic} i64 =
 private def memberB : Array u8 -> List (Array u8) ->{Diverge} Bool =
   \w ws. case ws of { Nil -> false | Cons(k, rest) -> bytes.equal w k || memberB w (unbox rest) }
 
-private def isKeyword : Array u8 ->{Diverge} Bool =
-  \w. memberB w (map bytes.fromList (string.split ' ' "data linear codata effect def main forall let in var if then else case of cocase handle with box unbox true false mut Box Unit Bool Free Lin bitdata land lor lxor lsl lsr as import private cell"))
+private def isKeyword : Array u8 ->{Diverge, Panic} Bool =
+  \w. memberB w (string.split ' ' "data linear codata effect def main forall let in var if then else case of cocase handle with box unbox true false mut Box Unit Bool Free Lin bitdata land lor lxor lsl lsr as import private cell")
 
 private def isUpper : u8 -> Bool = \c. c >= 'A' && c <= 'Z'
 

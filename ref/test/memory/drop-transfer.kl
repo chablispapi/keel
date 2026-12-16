@@ -70,7 +70,7 @@ def work : i64 ->{IO, Panic, Diverge} i64 =
     let h3 = headOwned nestedShared in
     let partialRes = sumList h1 0 + sumList h2 0 + sumList h3 0 in
     -- Immortal static block transfer
-    let immRes = sumBytes (tailOwned "keel") 0 in
+    let immRes = sumBytes (tailOwned (Cons(107, box Cons(101, box Cons(101, box Cons(108, box Nil)))))) 0 in
     let total = pairRes + tokRes + treeRes + partialRes + immRes in
     out(total);
     total

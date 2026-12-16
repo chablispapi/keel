@@ -18,11 +18,11 @@ def nCmp : Array u8 -> Array u8 -> Ordering = \a b. bytes.compare a b
 
 def nEq : Array u8 -> Array u8 -> Bool = \a b. bytes.equal a b
 
-def nEqL : Array u8 -> List u8 -> Bool = \a s. bytes.equal a (bytes.fromList s)
+def nEqL : Array u8 -> Array u8 -> Bool = \a s. bytes.equal a s
 
 def nApp : Array u8 -> Array u8 ->{Diverge, Panic} Array u8 = \a b. bytes.append a b
 
-def nAppL : Array u8 -> List u8 ->{Diverge, Panic} Array u8 = \a s. bytes.append a (bytes.fromList s)
+def nAppL : Array u8 -> Array u8 ->{Diverge, Panic} Array u8 = \a s. bytes.append a s
 
 def nPush : Array u8 -> u8 -> Array u8 = \a c. arrayPush a c
 
@@ -40,7 +40,7 @@ def nFirst : Array u8 ->{Diverge, Panic} Array u8 =
 
 def nTail : Array u8 ->{Diverge, Panic} Array u8 = \a. bytes.slice a 1 (arrayLength a)
 
-def nSplit : List u8 ->{Diverge} List (Array u8) = \s. map bytes.fromList (string.split ' ' s)
+def nSplit : Array u8 ->{Diverge, Panic} List (Array u8) = \s. string.split ' ' s
 
 def nHash : Array u8 ->{Diverge, Panic} i64 = \a. bytes.hash a
 

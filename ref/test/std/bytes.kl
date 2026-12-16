@@ -1,21 +1,21 @@
 -- std.bytes: compare and equal in byte order, append in place, slice, hash, and the round trip
--- through List u8.
+-- through List u8. A string literal is an Array u8.
 import std.bytes
 
 def ord : Ordering -> i64 = \o. case o of { Less -> -1 | Equal -> 0 | Greater -> 1 }
 
 main =
-  let abc = bytes.fromList "abc" in
-  let abd = bytes.fromList "abd" in
-  let ab = bytes.fromList "ab" in
+  let abc = "abc" in
+  let abd = "abd" in
+  let ab = "ab" in
   out(ord (bytes.compare abc abd) * 100 + ord (bytes.compare abd abc) * 10 + ord (bytes.compare ab abc));
-  out(ord (bytes.compare abc (bytes.fromList "abc")) + ord (bytes.compare (bytes.fromList "") ab));
-  out(if bytes.equal abc (bytes.fromList "abc") then 1 else 0);
+  out(ord (bytes.compare abc "abc") + ord (bytes.compare "" ab));
+  out(if bytes.equal abc "abc" then 1 else 0);
   out(if bytes.equal abc ab then 1 else 0);
   out(if bytes.equal abc abd then 1 else 0);
-  let both = bytes.append (bytes.fromList "hello, ") (bytes.fromList "world") in
+  let both = bytes.append "hello, " "world" in
   out(bytes.length both);
-  out(bytes.hash (bytes.fromList "") lxor bytes.hash (bytes.fromList "a"));
-  print (bytes.toList (bytes.slice both 7 12)); putc('\n');
-  print (bytes.toList both); putc('\n');
+  out(bytes.hash "" lxor bytes.hash "a");
+  print (bytes.slice both 7 12); putc('\n');
+  print (bytes.fromList (bytes.toList both)); putc('\n');
   (bytes.slice both 0 5, ord (bytes.compare (bytes.fromList (Cons(255, box Nil))) abc))

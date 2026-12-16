@@ -90,15 +90,18 @@ main = printInt (area (Rect(3, 4))); putc('\n'); 0
   - User effects: `effect E { op : A => B }`.
   `keelc check` prints the effects a definition actually has, so copy them from the error.
 - **Lists:** `Cons(x, box rest)` builds one, and `case xs of { Nil -> … | Cons(x, rest) -> … }`
-  takes it apart; `rest` is a `Box (List a)`. Strings are `List u8`, and `'a'` is a `u8`.
+  takes it apart; `rest` is a `Box (List a)`. `'a'` is a `u8`.
+- **Strings** are `Array u8`: a literal `"text"` is a static byte array. `string.concat a b`,
+  `string.equal`, `string.compare`, `string.split`; `bytes.length s` or `arrayGet s i` to read
+  one; `bytes.toList s` gives a `List u8` to take apart with `case` (`bytes.fromList` back).
 - **Your own recursive data needs no `Box`:** `data Tree = Leaf | Node(Tree, i64, Tree)` builds
   with `Node(l, v, r)` and matches with `Node(l, v, r) -> sum l + v + sum r`; keelc adds the
   boxes. Only fields written with `Box` (like the prelude's `List`) need `box`/`unbox`.
 - **Records:** `record Point { x : i64 ; y : i64 }` (fields separated by `;`), built with
   `Point { x = 1, y = 2 }` (by `,`), read with `p.x`, copied with `p { x = 3 }`, and still
   matched by position: `case p of { Point(a, b) -> … }`. `linear record` for resources.
-- **Printing:** `println "text"`, `printInt n` (no newline), `putc('\n')`, `out(n)` (number plus
-  newline). Numbers become text with `string.fromInt n`.
+- **Printing:** `println "text"` and `print s` take an `Array u8`; `printInt n` (no newline),
+  `putc('\n')`, `out(n)` (number plus newline). Numbers become text with `string.fromInt n`.
 - **Integers:** widths are inferred from context, otherwise `i64`. Convert with `e as u8`, which
   wraps. Use `+%` to wrap, `+|` to saturate, `+?` to get an `Option`.
 - **Range types:** `type Altitude = u16 in 0 .. 50000` declares a bounded integer stored like
@@ -148,6 +151,8 @@ Each of these has tripped up someone who had the spec open:
 | `s.uses` on a `linear record` (or one with a linear field) | `Dropped: _ is linear but unused`: reading one field drops the others | take it apart: `case s of { Slot(t, n) -> … }`; `s { uses = 0 }` is fine when the replaced field isn't linear |
 | `Point { x = 1 ; y = 2 }` | `parse error: expecting }` | a record value separates fields with `,`: `Point { x = 1, y = 2 }` (the declaration uses `;`) |
 | `Point { x = 1 }` for a record with more fields | `Point { … } has no field y; write every field` | write every field; to change some, update an existing one: `p { x = 1 }` |
+| `case "abc" of { Cons(c, rest) -> … }`, `append "a" "b"` or `length "abc"` | `expected List[?53], got Array[u8]`: a string is an `Array u8`, not a list | `bytes.toList "abc"` to match it, `string.concat "a" "b"`, `bytes.length "abc"` |
+| your own `def putBytes` (or `putc`) | `Unbound: println`: the prelude's printing is built on those names, so it leaves its versions out | name yours something else |
 | `a + b` on range types that can overflow their base type, without `Panic` | `a + b can overflow u16: 0..50000 + 0..50000 reaches 100000; this makes the function Panic` | widen first (`(a as u32) + (b as u32)`), tighten the range, or add `Panic` |
 | `x as Altitude` from a wider integer, without `Panic` | `x as Altitude can fail: 0..65535 does not fit 0..50000; this makes the function Panic` | add `Panic` at the input boundary, or narrow `x`'s type or interval first |
 | `50001` where `Altitude` (`0 .. 50000`) is expected | `literal 50001 is out of range for Altitude (0..50000)` | use a literal inside the declared interval |
@@ -177,8 +182,8 @@ Each of these has tripped up someone who had the spec open:
 - **Devices and mocks** are effects. Code performs `sample(n)`, and
   `handle e with Sensor { sample i -> … }` decides what that means; the clause's value is the
   operation's result.
-- **Text building:** consing onto an accumulator and reversing at the end is cheaper than
-  `append` in a loop. `string.join`, `string.split` and `string.lines` handle the common cases.
+- **Text building:** `string.concat acc piece` (in place when `acc` is used only there) or
+  `arrayPush acc byte`; `string.join`, `string.split` and `string.lines` handle the common cases.
 
 ## When you're done
 

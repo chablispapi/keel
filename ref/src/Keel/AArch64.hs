@@ -2307,7 +2307,7 @@ emitRuntime used = do
   ins "ldp x29, x30, [sp], #32"
   ins "ret"
   line "L_perform_machine:"
-  forM_ [("putc", "putc"), ("getc", "getc"), ("openFile", "open"), ("createFile", "create"), ("appendFile", "append"), ("readByte", "read"), ("readAllBytes", "readAll"), ("closeFile", "close"), ("writeBytes", "write")] $ \(op, l) ->
+  forM_ [("putc", "putc"), ("putBytes", "putbytes"), ("getc", "getc"), ("openFile", "open"), ("createFile", "create"), ("appendFile", "append"), ("readByte", "read"), ("readAllBytes", "readAll"), ("closeFile", "close"), ("writeBytes", "write")] $ \(op, l) ->
     when (performs op) $ ins ("cmp x0, #" ++ show (opNumber op)) >> ins ("b.eq L_perform_" ++ l)
   when (any performs netOpNames) $ do
     ins ("cmp x0, #" ++ show (opNumber "tcpListen")) -- the Net operations, the last ones
@@ -2326,6 +2326,29 @@ emitRuntime used = do
     line "L_perform_putc:"
     ins "mov x0, x1"
     ins "bl _putchar_unlocked"
+    ins "mov x0, #0"
+    ins "ldp x29, x30, [sp], #32"
+    ins "ret"
+  when (performs "putBytes") $ do
+    -- putBytes: x1 = an Array u8 (owned). putchar each byte, then drop it. The array at
+    -- x29 + 16, the index at x29 + 24.
+    line "L_perform_putbytes:"
+    ins "str x1, [x29, #16]"
+    ins "str xzr, [x29, #24]"
+    line "L_putbytes_loop:"
+    ins "ldp x10, x11, [x29, #16]"
+    ins "ldr x12, [x10]"
+    ins "cmp x11, x12"
+    ins "b.hs L_putbytes_done"
+    ins "add x13, x10, x11"
+    ins "ldrb w0, [x13, #16]"
+    ins "add x11, x11, #1"
+    ins "str x11, [x29, #24]"
+    ins "bl _putchar_unlocked"
+    ins "b L_putbytes_loop"
+    line "L_putbytes_done:"
+    ins "mov x0, x10"
+    ins "bl _keel_drop"
     ins "mov x0, #0"
     ins "ldp x29, x30, [sp], #32"
     ins "ret"

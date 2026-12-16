@@ -1,6 +1,6 @@
 # Packed strings: proposal (draft, 2026-11-25)
 
-Status: option A, steps 1–4 done: `Array u8` is byte-packed, `std.bytes` has `compare` and
+Status: option A, steps 1–5 done; since step 5 (2026-12-16) `"…"` is an `Array u8`. Steps 1–4: `Array u8` is byte-packed, `std.bytes` has `compare` and
 `equal` through the `arrayCompare` built-in, a word at a time (2026-11-25, plus pointer-equality
 short-circuit in `_keel_bytes_compare`, 2026-12-14), build-time evaluation folds constant calls
 returning arrays (such as `bytes.fromList "…"` and `map bytes.fromList (string.split …)`) into
@@ -34,9 +34,9 @@ Where `compare`'s time goes in interp (Time Profiler on a `-g` build, 1 ms sampl
 Most comparisons stop within a few bytes. The cost is the number of comparisons times the
 pointer chasing, not long strings.
 
-## What can't change
+## What couldn't change (before step 5)
 
-`"abc"` is a `List u8` (`surface.md`), and programs take strings apart with
+`"abc"` was a `List u8` (`surface.md`), and programs take strings apart with
 `case s of { Cons(c, rest) -> … }`. Making `List u8` secretly packed would break that matching,
 or need a second representation behind every `Cons` cell, checked on every match. That's
 rejected: it slows down all list code to speed up strings.
@@ -89,8 +89,16 @@ per-entry test too, though its scan stays linear. If all of `compare` became 3�
 would gain about 14%; selfcheck and repl, where `compare` is 24% and 18%, about the same.
 B would gain more on these three programs, and nothing anywhere else.
 
-## Open questions
+## Step 5: literals are Array u8 (done 2026-12-16)
 
-- Is a packed byte array the string type Keel wants long-term (and then should `"…"` become
-  `Array u8` some day, a breaking change), or only a performance type next to `List u8`?
+The breaking change: `"…"` parses to an array literal of its bytes (`ArrayLit`), so it is a
+static block in every back end, allocated never and freed never. `print` and `println` take an
+`Array u8` through a new `IO` operation, `putBytes`, which writes a whole array (a byte loop in
+Keel would make every printing function `Diverge`); `readAll` gives an `Array u8`. `std.string`
+works on `Array u8` (with `concat` added) and `std.file` takes and gives `Array u8` (its list
+`read` and separate `readBytes` became one bulk `read`). The self-hosted front end, evaluator and
+keelc2 moved with it: messages and names are `Array u8` throughout, and a literal is `EStr`.
+Code that took a literal apart with `Cons` calls `bytes.toList` first.
+
+## Open questions
 - `Array i8` packed as well, for symmetry, or only `u8`?

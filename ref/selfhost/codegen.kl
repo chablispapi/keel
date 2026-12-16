@@ -1209,16 +1209,17 @@ private def emitFun : EmitSt -> SymMap -> i64 -> LFun ->{Diverge, Panic} EmitSt 
 
 -- Result printers & _main entry ---------------------------------------------------------------
 
-private def ePrintStr : EmitSt -> List u8 ->{Diverge} EmitSt =
+private def ePrintStr : EmitSt -> Array u8 ->{Diverge, Panic} EmitSt =
   \es s.
     let esc = escapePct s in
     let (l, es1) = internLit es esc in
     ei (eAddr es1 0u32 l) (ABl(symPrintf ()))
 
-private def escapePct : List u8 -> List u8 =
-  \s. case s of
-    { Nil -> Nil
-    | Cons(c, r) -> if c == '%' then Cons('%', box Cons('%', box (escapePct (unbox r)))) else Cons(c, box (escapePct (unbox r))) }
+private def escapePct : Array u8 ->{Diverge, Panic} Array u8 = \s. escapeFrom s 0 arrayEmpty
+
+private def escapeFrom : Array u8 -> i64 -> Array u8 ->{Diverge, Panic} Array u8 =
+  \s i acc. if i >= arrayLength s then acc
+    else (let c = arrayGet s i in escapeFrom s (i + 1) (if c == '%' then arrayPush (arrayPush acc c) c else arrayPush acc c))
 
 private def dataOf : List Decl -> u32 -> Option (List u32, List Ctor) =
   \ds d. case ds of
@@ -1262,7 +1263,7 @@ private def zipMapTyP : List u32 -> List Ty -> map.Map u32 Ty -> map.Map u32 Ty 
         { Nil -> acc
         | Cons(v, vr) -> zipMapTyP (unbox kr) (unbox vr) (map.insert symCmp k v acc) } }
 
-private def ePrintField : EmitSt -> map.Map Ty (Ty, i64) -> i64 -> Ty ->{Diverge} EmitSt =
+private def ePrintField : EmitSt -> map.Map Ty (Ty, i64) -> i64 -> Ty ->{Diverge, Panic} EmitSt =
   \es printers idx ft.
     let es1 = ei es (ALdrImm(0u32, 0u32, 31u32, 16)) in
     let es2 = if idx >= 0 then ei es1 (ALdrImm(0u32, 0u32, 0u32, 8 *% idx)) else es1 in
@@ -1374,7 +1375,7 @@ private def emitDataPrDisp : EmitSt -> List (u32, (List Ty, i64)) -> List i64 ->
             let es1 = ei (ei (eMovImm es 10u32 lid) (ACmpReg(true, 9u32, 10u32, 0u32, 0u32))) (ABCond(cEQ (), l)) in
             emitDataPrDisp es1 (unbox br) (unbox lr) } }
 
-private def emitDataPrFields : EmitSt -> map.Map Ty (Ty, i64) -> i64 -> List Ty ->{Diverge} EmitSt =
+private def emitDataPrFields : EmitSt -> map.Map Ty (Ty, i64) -> i64 -> List Ty ->{Diverge, Panic} EmitSt =
   \es printers i fts. case fts of
     { Nil -> es
     | Cons(ft, r) ->
@@ -1393,7 +1394,7 @@ private def emitDataPrBodies : EmitSt -> SymTab -> map.Map Ty (Ty, i64) -> List 
             let es2 = if isNil fts then es1 else ePrintStr (emitDataPrFields (ePrintStr es1 "(") printers 0 fts) ")" in
             emitDataPrBodies (ei es2 (AB(lDone))) tab printers (unbox br) (unbox lr) lDone } }
 
-private def emitEntry : EmitSt -> map.Map u32 Unit -> map.Map Ty (Ty, i64) -> Ty ->{Diverge} EmitSt =
+private def emitEntry : EmitSt -> map.Map u32 Unit -> map.Map Ty (Ty, i64) -> Ty ->{Diverge, Panic} EmitSt =
   \es0 enums printers mainTy.
     let (lNoStats, es1) = newLbl es0 in
     let (sEnv, es2) = internLit es1 "KEEL_STATS" in
@@ -1444,7 +1445,10 @@ private def emitConsts : EmitSt -> SymMap -> Array (i64, List Atom) -> i64 -> i6
     if i >= n then es
     else
       let (lid, ws) = arrayGet consts i in
-      let hdr = 0x80000000u64 lor 4096u64 lor layoutTemplate sm lid in
+      -- An array block's header also holds its payload words, capped at 255.
+      let nw = prelude.length ws in
+      let hi = if lid >= 4092 then ((if nw < 255 then nw else 255) as u64) lsl 32u64 else 0u64 in
+      let hdr = 0x80000000u64 lor 4096u64 lor layoutTemplate sm lid lor hi in
       let es1 = el (emitIt es (IQuad(hdr))) (constSym sm i) in
       let es2 = foldl (\e a. case a of
         { AStatic(j) -> emitIt e (IQuadSym(constSym sm j, 0))

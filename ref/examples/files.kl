@@ -4,7 +4,7 @@
 import std.file
 import std.string
 
-def show : List u8 ->{IO, Files, Diverge, Panic} Unit =
+def show : Array u8 ->{IO, Files, Diverge, Panic} Unit =
   \path. print path; print ": ";
     case file.read path of
       { None -> println "can't open"

@@ -1,13 +1,19 @@
--- Bulk file reading with std.file.readBytes (readAllBytes built-in).
+-- Bulk file reading with std.file.read (the readAllBytes built-in) agrees with reading a byte at
+-- a time; a file that isn't there gives None.
 import std.file
 import std.bytes
-import std.string
+
+def readOnto : i64 -> Array u8 ->{Files, Diverge} Array u8 =
+  \h acc. let c = file.getByte h in if c < 0 then acc else readOnto h (arrayPush acc (c as u8))
 
 main =
-  let same = case (file.read "examples/fact.kl", file.readBytes "examples/fact.kl") of
-    { (Some(ls), Some(bs)) -> string.equal ls (bytes.toList bs) && bytes.length bs == prelude.length ls
-    | _ -> false } in
-  let missing = case file.readBytes "examples/no-such-file.kl" of
+  let h = file.open "examples/fact.kl" in
+  let slow = readOnto h arrayEmpty in
+  file.close h;
+  let same = case file.read "examples/fact.kl" of
+    { Some(bs) -> bytes.equal bs slow && bytes.length bs > 0
+    | None -> false } in
+  let missing = case file.read "examples/no-such-file.kl" of
     { None -> true
     | Some(_) -> false } in
   if same && missing then 1 else 0

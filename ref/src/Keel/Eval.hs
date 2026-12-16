@@ -327,6 +327,7 @@ perform hs op v = case break handles hs of
 machine :: String -> Value -> Run Value
 machine "out" (VInt _ n) = write (show n ++ "\n")
 machine "putc" (VInt _ b) = write [toEnum (fromInteger b)]
+machine "putBytes" (VArray bs) = write [toEnum (fromInteger b) | VInt _ b <- toList bs]
 machine "getc" _ = do
   w <- lift get
   case wInput w of

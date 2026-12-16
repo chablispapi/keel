@@ -1,6 +1,10 @@
--- Constructors of constants are static blocks (immortal, in the data section): a string
--- literal printed twice, rebuilt by a function that would reuse a unique cell in place (it
+-- Constructors of constants are static blocks (immortal, in the data section): a constant list
+-- of bytes (bytes.toList of a literal, folded at build time) printed twice, rebuilt by a function that would reuse a unique cell in place (it
 -- must copy a static one), the same inside an arena, and a narrow field in the header.
+
+import std.bytes
+
+def show : List u8 ->{IO, Diverge, Panic} Unit = \s. println (bytes.fromList s)
 
 def up : List u8 ->{Panic, Diverge} List u8 =
   \s. case s of {
@@ -9,10 +13,10 @@ def up : List u8 ->{Panic, Diverge} List u8 =
   }
 
 main =
-  let s = "keel" in
-  println s;
-  println (up s);
-  println s;
-  printInt (arena (\u. length (up "inside"))); putc('\n');
-  println (up (up "twice"));
-  up "end"
+  let s = bytes.toList "keel" in
+  show s;
+  show (up s);
+  show s;
+  printInt (arena (\u. prelude.length (up (bytes.toList "inside")))); putc('\n');
+  show (up (up (bytes.toList "twice")));
+  up (bytes.toList "end")

@@ -18,7 +18,7 @@ data Term =
   | EHandle(u32, Box Term, Box (List Alt)) | ECocase(u32, Box (List Ty), Box (List Alt))
   | ETyApp(u32, Box (List Ty)) | EProj(Box Term, u32)
   | EBorrow(u32) | EBorrowMut(u32) | EBits(u32, Box (List Alt))
-  | EAt(u32, i64, i64, Box Term)
+  | EAt(u32, i64, i64, Box Term) | EStr(Array u8)
 
 data Alt = Alt(u32, List u32, Term)
 

@@ -1,7 +1,7 @@
 keel> 3
 keel> true
 keel> Some(4)
-keel> Cons(104, box Cons(105, box Nil))
+keel> [104, 105]
 keel> 7
 ()
 keel> 250

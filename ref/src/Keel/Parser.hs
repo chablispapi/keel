@@ -1393,8 +1393,7 @@ atom :: P Term
 atom = do
   t <- peek
   case tokKind t of
-    TStr bs ->
-      foldr (\b rest -> Con "Cons" [] [IntLit u8 (fromIntegral b), Box rest]) (Con "Nil" [] []) bs <$ advance
+    TStr bs -> ArrayLit (TInt u8) [IntLit u8 (fromIntegral b) | b <- bs] <$ advance
     TChar c -> IntLit u8 (fromIntegral c) <$ advance
     TIntLit v suf -> maybe (NumLit Nothing v) (`IntLit` v) suf <$ advance
     TFloatLit m e -> FloatLit m e <$ advance

@@ -62,7 +62,8 @@ private def termToP : SymTab -> ir.Term ->{Diverge, Panic} ps.Term =
     | ir.EBorrow(x) -> ps.EBorrow(symBytes tab x)
     | ir.EBorrowMut(x) -> ps.EBorrowMut(symBytes tab x)
     | ir.EBits(b, fs) -> ps.EBits(symBytes tab b, box (map (\a. altToP tab a) (unbox fs)))
-    | ir.EAt(f, l, c, b) -> ps.EAt(symBytes tab f, l, c, box (termToP tab (unbox b))) }
+    | ir.EAt(f, l, c, b) -> ps.EAt(symBytes tab f, l, c, box (termToP tab (unbox b)))
+    | ir.EStr(bs) -> ps.EStr(bs) }
 
 private def ctorToP : SymTab -> ir.Ctor ->{Diverge, Panic} ps.Ctor =
   \tab c. case c of { ir.Ctor(n, ts) -> ps.Ctor(symBytes tab n, map (\t. tyToP tab t) ts) }

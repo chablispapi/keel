@@ -613,7 +613,7 @@ implicitAlloc (Program decls main) = Program (map decl decls) (term main)
 
 -- | Built-in effects and their operations, in operation-number order (the native runtime
 -- numbers operations this way, then user operations in declaration order). Unhandled, @out@
--- prints a number and a newline, @putc@ one byte, @getc@ reads one byte of input (-1 at its
+-- prints a number and a newline, @putc@ one byte, @putBytes@ an @Array u8@'s bytes, @getc@ reads one byte of input (-1 at its
 -- end), the MMIO operations access device memory and the Hart operations the processor's
 -- control registers (freestanding targets only: @csrRead@ and @csrSet@ take mstatus, mie, mip
 -- or mcause; @csrSet@ sets the bits given; @wfi@ sleeps until an enabled interrupt is
@@ -625,7 +625,7 @@ implicitAlloc (Program decls main) = Program (map decl decls) (term main)
 -- targets only; elsewhere they fail): "std.loop" builds its event loop on them.
 builtinEffects :: [(String, [(String, Ty, Ty)])]
 builtinEffects =
-  [ (ioE, [("out", TInt i64, TUnit), ("putc", TInt u8, TUnit)])
+  [ (ioE, [("out", TInt i64, TUnit), ("putc", TInt u8, TUnit), ("putBytes", TData "Array" [TInt u8], TUnit)])
   , (inputE, [("getc", TUnit, TInt i64)])
   , ( mmioE
     , [ ("read8", TInt usize, TInt u8)

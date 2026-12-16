@@ -1,10 +1,9 @@
--- Byte strings: Array u8, a byte per element, for text that is compared, hashed or kept around
--- (names, keys, file contents). Cheaper than List u8, which takes a heap cell per byte.
+-- Byte strings: Array u8, a byte per element, the type of string literals (std.string works
+-- on it too).
 --
 --   import std.bytes
---   map.insert bytes.compare (bytes.fromList "key") 1 m
+--   map.insert bytes.compare "key" 1 m
 --
--- fromList on a literal folds at build time into an immortal static array block.
 -- append updates its first argument in place when nothing else references it.
 
 def fromList : List u8 -> Array u8 = \l. pushAll arrayEmpty l

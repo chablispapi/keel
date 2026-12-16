@@ -23,35 +23,36 @@ import name
 
 -- The file loaded ("" for none), the declarations entered at the prompt, and the world (cells
 -- and the mocked devices), all kept between commands.
-data Session = Session(List u8, List (Bool, ps.Decl), World)
+data Session = Session(Array u8, List (Bool, ps.Decl), World)
 
-data CheckRes = CheckOk(SymTab, List ir.Decl, ir.Term, ir.Ty, List u32) | CheckErr(List u8)
+data CheckRes = CheckOk(SymTab, List ir.Decl, ir.Term, ir.Ty, List u32) | CheckErr(Array u8)
 
 -- A line of stdin, or None at the end of input.
-def readLineOpt : List u8 ->{Input, Diverge} Option (List u8) =
+def readLineOpt : Array u8 ->{Input, Diverge} Option (Array u8) =
   \acc. let c = getc () in
-    if c < 0 then (case acc of { Nil -> None | _ -> Some(reverse acc) })
-    else if c == 10 then Some(reverse acc)
-    else readLineOpt (Cons(c as u8, box acc))
+    if c < 0 then (if nIsEmpty acc then None else Some(acc))
+    else if c == 10 then Some(acc)
+    else readLineOpt (nPush acc (c as u8))
 
-def trim : List u8 -> List u8 = \s. reverse (dropSpace (reverse (dropSpace s)))
+def trim : Array u8 ->{Diverge, Panic} Array u8 = \s. nSlice s (skipFwd s 0) (skipBack s (nLen s))
 
-def dropSpace : List u8 -> List u8 =
-  \s. case s of { Nil -> Nil | Cons(c, rest) -> if c == ' ' || c == '\t' || c == '\r' then dropSpace (unbox rest) else s }
+def isBlank : u8 -> Bool = \c. c == ' ' || c == '\t' || c == '\r'
 
-def startsWith : List u8 -> List u8 -> Bool = \p s. checker.startsWith p s
+def skipFwd : Array u8 -> i64 ->{Diverge, Panic} i64 = \s i. if i < nLen s && isBlank (nAt s i) then skipFwd s (i + 1) else i
+
+def skipBack : Array u8 -> i64 ->{Diverge, Panic} i64 = \s i. if i > 0 && isBlank (nAt s (i - 1)) then skipBack s (i - 1) else i
+
+def startsWith : Array u8 -> Array u8 ->{Diverge, Panic} Bool = \p s. checker.startsWith p s
 
 -- The text after the first word.
-def afterWord : List u8 -> List u8 =
-  \s. case s of { Nil -> Nil | Cons(c, rest) -> if c == ' ' then trim (unbox rest) else afterWord (unbox rest) }
+def afterWord : Array u8 ->{Diverge, Panic} Array u8 = \s. trim (nDropTo ' ' s)
 
-def firstWord : List u8 -> List u8 =
-  \s. case s of { Nil -> Nil | Cons(c, rest) -> if c == ' ' then Nil else Cons(c, box (firstWord (unbox rest))) }
+def firstWord : Array u8 ->{Diverge, Panic} Array u8 = \s. nTakeTo ' ' s
 
-def isDecl : List u8 ->{Diverge} Bool =
-  \line. let w = nb (firstWord line) in load.any (\k. nEq w k) (nSplit "def data linear codata effect cell queue bitdata private")
+def isDecl : Array u8 ->{Diverge, Panic} Bool =
+  \line. let w = firstWord line in load.any (\k. nEq w k) (nSplit "def data linear codata effect cell queue bitdata private")
 
-def help : Unit ->{Diverge} List u8 = \u. string.join "\n" (Cons(
+def help : Unit ->{Diverge, Panic} Array u8 = \u. string.join "\n" (Cons(
   "  EXPR          check and evaluate an expression", box Cons(
   "  let x = e     bind a value (effect-free; use def otherwise)", box Cons(
   "  def ..., data ...  declare, as in a file (also cell, queue, effect, codata, bitdata)", box Cons(
@@ -92,25 +93,22 @@ def checkWith : Session -> List (Bool, ps.Decl) -> ps.Term ->{Files, Diverge, Pa
               | None -> CheckErr("no main") } } }
 
 -- The text as an expression.
-def parseExpr : List u8 ->{Diverge, Panic} Result ps.Term (List u8) =
-  \text. case parseTextAt (append "main = " text) (0 - 6) of
+def parseExpr : Array u8 ->{Diverge, Panic} Result ps.Term (Array u8) =
+  \text. case parseTextAt (string.concat "main = " text) (0 - 6) of
     { Err(e) -> Err(e)
     | Ok(m) -> case m of { ps.Module(imps, ds, entry) -> case entry of { Some(e) -> Ok(e) | None -> Err("not an expression") } } }
 
 -- An error in what was typed at the prompt: positions are in the input, not the loaded file.
-def here : Session -> List u8 ->{Diverge, Panic} List u8 =
+def here : Session -> Array u8 ->{Diverge, Panic} Array u8 =
   \s msg. case s of
     { Session(path, decls, w) ->
-        let file = if checker.isNil path then "repl.kl" else path in
-        if startsWith (append file ":") msg then append "<interactive>" (dropN (prelude.length file) msg) else msg }
+        let file = if nIsEmpty path then "repl.kl" else path in
+        if startsWith (string.concat file ":") msg then string.concat "<interactive>" (nSlice msg (nLen file) (nLen msg)) else msg }
 
-def dropN : i64 -> List u8 ->{Diverge} List u8 =
-  \n xs. if n <= 0 then xs else (case xs of { Nil -> Nil | Cons(x, rest) -> dropN (n -% 1) (unbox rest) })
+def effText : SymTab -> List u32 ->{Diverge, Panic} Array u8 =
+  \tab eff. if checker.isNil eff then "" else string.concat " ! " (checker.showSet tab eff)
 
-def effText : SymTab -> List u32 ->{Diverge, Panic} List u8 =
-  \tab eff. if checker.isNil eff then "" else append " ! " (checker.showSet tab eff)
-
-def runExpr : Session -> List u8 ->{Files, IO, Input, Diverge, Panic} Session =
+def runExpr : Session -> Array u8 ->{Files, IO, Input, Diverge, Panic} Session =
   \s text. case parseExpr text of
     { Err(e) -> println e; s
     | Ok(e) -> case checkWith s Nil e of
@@ -120,7 +118,7 @@ def runExpr : Session -> List u8 ->{Files, IO, Input, Diverge, Panic} Session =
                 { Val(v, w2) -> println (show tab v); Session(path, decls, w2)
                 | Bad(msg, w2) -> print "panic: "; println msg; Session(path, decls, w2) } } } }
 
-def typeOf : Session -> List u8 ->{Files, IO, Diverge, Panic} Unit =
+def typeOf : Session -> Array u8 ->{Files, IO, Diverge, Panic} Unit =
   \s text. case parseExpr text of
     { Err(e) -> println e
     | Ok(e) -> case checkWith s Nil e of
@@ -131,12 +129,12 @@ def typeOf : Session -> List u8 ->{Files, IO, Diverge, Panic} Unit =
               { Some(dt) -> println (checker.showTy tab dt)
               | None -> print (checker.showTy tab t); println (effText tab eff) } } }
 
-def declaredType : SymTab -> List u8 -> List ir.Decl ->{Diverge, Panic} Option ir.Ty =
+def declaredType : SymTab -> Array u8 -> List ir.Decl ->{Diverge, Panic} Option ir.Ty =
   \tab x ds. case ds of
     { Nil -> None
     | Cons(d, rest) -> case d of { ir.DDef(f, t, e) -> if nEqL (symBytes tab f) x then Some(t) else declaredType tab x (unbox rest) | _ -> declaredType tab x (unbox rest) } }
 
-def declare : Session -> List u8 ->{Files, IO, Diverge, Panic} Session =
+def declare : Session -> Array u8 ->{Files, IO, Diverge, Panic} Session =
   \s text. case parseText text of
     { Err(e) -> println e; s
     | Ok(m) -> case m of
@@ -152,8 +150,8 @@ def commit : Session -> List (Bool, ps.Decl) ->{Files, IO, Diverge, Panic} Sessi
         { Session(path, decls, w) -> println "ok"; Session(path, append decls ds, growCells w core) } }
 
 -- let x = e: a def with e's type, when e is effect-free.
-def letBind : Session -> List u8 ->{Files, IO, Diverge, Panic} Session =
-  \s text. let x = trim (takeTo '=' text) in let rhs = dropTo '=' text in
+def letBind : Session -> Array u8 ->{Files, IO, Diverge, Panic} Session =
+  \s text. let x = trim (nTakeTo '=' text) in let rhs = nDropTo '=' text in
     case parseExpr rhs of
       { Err(e) -> println e; s
       | Ok(e) -> case checkWith s Nil e of
@@ -163,55 +161,49 @@ def letBind : Session -> List u8 ->{Files, IO, Diverge, Panic} Session =
               if not (checker.isNil effs) then (print "let needs an effect-free expression, and this one has "; print (checker.showSet tab effs); println "; use def"; s)
               else
                 let pt = tyToParser tab t in
-                case checkWith s (Cons((false, ps.DDef(nb x, pt, e)), box Nil)) ps.EUnit of
+                case checkWith s (Cons((false, ps.DDef(x, pt, e)), box Nil)) ps.EUnit of
                   { CheckErr(msg) -> println (here s msg); s
                   | CheckOk(tab2, core, m2, t2, eff2) -> case s of
                       { Session(path, decls, w) ->
                           print x; print " : "; println (checker.showTy tab t);
-                          Session(path, append decls (Cons((false, ps.DDef(nb x, pt, e)), box Nil)), growCells w core) } } } }
-
-def takeTo : u8 -> List u8 -> List u8 =
-  \c s. case s of { Nil -> Nil | Cons(x, rest) -> if x == c then Nil else Cons(x, box (takeTo c (unbox rest))) }
-
-def dropTo : u8 -> List u8 -> List u8 =
-  \c s. case s of { Nil -> Nil | Cons(x, rest) -> if x == c then unbox rest else dropTo c (unbox rest) }
+                          Session(path, append decls (Cons((false, ps.DDef(x, pt, e)), box Nil)), growCells w core) } } } }
 
 -- :load path: the file alone, cells as it declares them.
-def loadFile : Session -> List u8 ->{Files, IO, Diverge, Panic} Session =
+def loadFile : Session -> Array u8 ->{Files, IO, Diverge, Panic} Session =
   \s path. let fresh = Session(path, Nil, freshWorld ()) in
     case checkWith fresh Nil ps.EUnit of
       { CheckErr(msg) -> println msg; s
       | CheckOk(tab, core, m, t, eff) -> print "ok: loaded "; println path; Session(path, Nil, growCells (freshWorld ()) core) }
 
 -- Lines up to :} joined, for :{.
-def block : List u8 ->{IO, Input, Diverge} List u8 =
-  \acc. print "     | "; case readLineOpt Nil of
+def block : Array u8 ->{IO, Input, Diverge, Panic} Array u8 =
+  \acc. print "     | "; case readLineOpt arrayEmpty of
     { None -> acc
-    | Some(l) -> if string.equal (trim l) ":}" then acc else block (if checker.isNil acc then l else append acc (Cons('\n', box l))) }
+    | Some(l) -> if string.equal (trim l) ":}" then acc else block (if nIsEmpty acc then l else string.concat acc (nCons '\n' l)) }
 
-def input : Session -> List u8 ->{Files, IO, Input, Diverge, Panic} Session =
+def input : Session -> Array u8 ->{Files, IO, Input, Diverge, Panic} Session =
   \s line.
     if startsWith "let " line then letBind s (afterWord line)
     else if isDecl line then declare s line
     else runExpr s line
 
-def command : Session -> List u8 ->{Files, IO, Input, Diverge, Panic} Option Session =
+def command : Session -> Array u8 ->{Files, IO, Input, Diverge, Panic} Option Session =
   \s line. let cmd = firstWord line in let arg = afterWord line in
     if string.equal cmd ":q" || string.equal cmd ":quit" then None
     else if string.equal cmd ":help" || string.equal cmd ":h" || string.equal cmd ":?" then (println (help ()); Some(s))
     else if string.equal cmd ":t" || string.equal cmd ":type" then (typeOf s arg; Some(s))
     else if string.equal cmd ":l" || string.equal cmd ":load" then Some(loadFile s arg)
     else if string.equal cmd ":r" || string.equal cmd ":reload" || string.equal cmd ":clear" then
-      (case s of { Session(path, decls, w) -> if checker.isNil path then Some(Session(path, Nil, freshWorld ())) else Some(loadFile s path) })
-    else if string.equal cmd ":{" then Some(input s (trim (block Nil)))
+      (case s of { Session(path, decls, w) -> if nIsEmpty path then Some(Session(path, Nil, freshWorld ())) else Some(loadFile s path) })
+    else if string.equal cmd ":{" then Some(input s (trim (block arrayEmpty)))
     else (print "unknown command "; print cmd; println " (:help lists them)"; Some(s))
 
 def loop : Session ->{Files, IO, Input, Diverge, Panic} i64 =
-  \s. print "keel> "; case readLineOpt Nil of
+  \s. print "keel> "; case readLineOpt arrayEmpty of
     { None -> putc('\n'); 0
     | Some(raw) -> let line = trim raw in
-        if checker.isNil line then loop s
+        if nIsEmpty line then loop s
         else if startsWith ":" line then (case command s line of { Some(s2) -> loop s2 | None -> putc('\n'); 0 })
         else loop (input s line) }
 
-main = loop (Session(Nil, Nil, freshWorld ()))
+main = loop (Session(arrayEmpty, Nil, freshWorld ()))

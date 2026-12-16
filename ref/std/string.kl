@@ -1,19 +1,19 @@
--- Strings are List u8 (UTF-8 bytes, as string literals are): comparing, converting to and
--- from numbers, splitting, and classifying bytes.
+-- Strings are Array u8, a byte per element (UTF-8 bytes, as string literals are): comparing,
+-- joining, converting to and from numbers, splitting, and classifying bytes. std.bytes has
+-- length, slice, hash, and toList / fromList to take one apart with case.
 --
 --   import std.string
 --   map.insert string.compare "key" 1 m
 
--- Byte order, which is code point order for UTF-8.
-def compare : List u8 -> List u8 -> Ordering =
-  \a b. case a of
-    { Nil -> case b of { Nil -> Equal | Cons(y, ys) -> Less }
-    | Cons(x, xs) -> case b of
-        { Nil -> Greater
-        | Cons(y, ys) -> if x < y then Less else if y < x then Greater else compare (unbox xs) (unbox ys) } }
+import std.bytes
 
-def equal : List u8 -> List u8 -> Bool =
-  \a b. case compare a b of { Equal -> true | Less -> false | Greater -> false }
+-- Byte order, which is code point order for UTF-8. Natively a word at a time.
+def compare : Array u8 -> Array u8 -> Ordering = \a b. bytes.compare a b
+
+def equal : Array u8 -> Array u8 -> Bool = \a b. bytes.equal a b
+
+-- a's bytes, then b's (a is updated in place when nothing else references it).
+def concat : Array u8 -> Array u8 ->{Diverge, Panic} Array u8 = \a b. bytes.append a b
 
 def isDigit : u8 -> Bool = \c. if c < 48 then false else c < 58
 
@@ -22,14 +22,18 @@ def isSpace : u8 -> Bool = \c. if c == 32 then true else if c < 9 then false els
 def isAlpha : u8 -> Bool =
   \c. if c < 65 then false else if c < 91 then true else if c == 95 then true else if c < 97 then false else c < 123
 
--- Digits of n, most significant first, onto acc.
-private def digitsOnto : u64 -> List u8 ->{Diverge, Panic} List u8 =
-  \n acc. let d = Cons((n % 10 + 48) as u8, box acc) in if n < 10 then d else digitsOnto (n / 10) d
+-- n's decimal digits, most significant first, pushed onto acc.
+private def pushDigits : u64 -> Array u8 ->{Diverge, Panic} Array u8 =
+  \n acc. arrayPush (if n < 10 then acc else pushDigits (n / 10) acc) ((n % 10 + 48) as u8)
 
 -- Decimal; negative numbers go through -(n + 1), which can't overflow.
-def fromInt : i64 ->{Diverge, Panic} List u8 =
-  \n. if n < 0 then Cons(45, box (digitsOnto (((0 - (n + 1)) as u64) + 1) Nil))
-      else digitsOnto (n as u64) Nil
+def fromInt : i64 ->{Diverge, Panic} Array u8 =
+  \n. if n < 0 then pushDigits (((0 - (n + 1)) as u64) + 1) "-"
+      else pushDigits (n as u64) arrayEmpty
+
+-- Digits for fromFloat, as lists.
+private def digitsOnto : u64 -> List u8 ->{Diverge, Panic} List u8 =
+  \n acc. let d = Cons((n % 10 + 48) as u8, box acc) in if n < 10 then d else digitsOnto (n / 10) d
 
 -- Decimal, to 17 significant digits (enough to read the same f64 back) without trailing
 -- zeros: 1.5, -0.25, 100, 0.001, 1.2345e-7, 6.02214076e23, inf, nan. Plain notation from
@@ -37,14 +41,14 @@ def fromInt : i64 ->{Diverge, Panic} List u8 =
 -- ponytail: scales with one multiplication or division by an exact power of ten (a few for
 -- exponents beyond ±22), so the 17th digit can be one off from C's %.17g, the same on every
 -- target; port Ryu for exact shortest output.
-def fromFloat : f64 ->{Diverge, Panic} List u8 =
+def fromFloat : f64 ->{Diverge, Panic} Array u8 =
   \x. if x != x then "nan"
-      else if (floatToBits x) lsr 63 == 1 then Cons(45, box (magnitude (0.0 - x)))
-      else magnitude x
+      else if (floatToBits x) lsr 63 == 1 then bytes.append "-" (bytes.fromList (magnitude (0.0 - x)))
+      else bytes.fromList (magnitude x)
 
 private def magnitude : f64 ->{Diverge, Panic} List u8 =
-  \x. if x == 0.0 then "0"
-      else if x == floatFromBits 0x7ff0_0000_0000_0000 then "inf"
+  \x. if x == 0.0 then Cons(48, box Nil)
+      else if x == floatFromBits 0x7ff0_0000_0000_0000 then Cons(105, box Cons(110, box Cons(102, box Nil)))
       else
         let (m, e) = digitsAt x (estimate x 0) in
         layout (reverse (dropZeros (reverse (digitsOnto m Nil)))) e
@@ -80,8 +84,8 @@ private def layout : List u8 -> i64 ->{Diverge, Panic} List u8 =
         { Nil -> Nil
         | Cons(d, rest) ->
             let r = unbox rest in
-            let tail = Cons(101, box (fromInt e)) in
-            case r of { Nil -> Cons(d, box tail) | _ -> Cons(d, box Cons(46, box (append r tail))) } })
+            let tail = Cons(101, box (bytes.toList (fromInt e))) in
+            case r of { Nil -> Cons(d, box tail) | _ -> Cons(d, box Cons(46, box (prelude.append r tail))) } })
     else if e < 0 then Cons(48, box Cons(46, box (zerosOnto (0 - e - 1) ds)))
     else whole ds e
 
@@ -96,44 +100,43 @@ private def whole : List u8 -> i64 ->{Diverge, Panic} List u8 =
 private def zerosOnto : i64 -> List u8 ->{Diverge, Panic} List u8 =
   \n acc. if n < 1 then acc else zerosOnto (n - 1) (Cons(48, box acc))
 
-private def digitsValue : i64 -> List u8 ->{Panic} Option i64 =
-  \acc s. case s of
-    { Nil -> Some(acc)
-    | Cons(c, rest) -> if isDigit c then digitsValue (acc * 10 + (c as i64) - 48) (unbox rest) else None }
+private def digitsValue : i64 -> Array u8 -> i64 -> i64 ->{Diverge, Panic} Option i64 =
+  \acc s i n.
+    if i == n then Some(acc)
+    else
+      let c = arrayGet s i in
+      if isDigit c then digitsValue (acc * 10 + (c as i64) - 48) s (i + 1) n else None
 
 -- A decimal number with an optional leading -, or None. Panics on overflow.
 -- ponytail: -9223372036854775808 overflows (it is parsed as -(9223372036854775808)).
-def parseInt : List u8 ->{Panic} Option i64 =
-  \s. case s of
-    { Nil -> None
-    | Cons(c, rest) ->
-        if c == 45 then
-          (case unbox rest of
-            { Nil -> None
-            | Cons(d, more) -> case digitsValue 0 (Cons(d, more)) of { None -> None | Some(n) -> Some(0 - n) } })
-        else digitsValue 0 (Cons(c, rest)) }
+def parseInt : Array u8 ->{Diverge, Panic} Option i64 =
+  \s. let n = arrayLength s in
+    if n == 0 then None
+    else if arrayGet s 0 == 45 then
+      (if n == 1 then None else case digitsValue 0 s 1 n of { None -> None | Some(v) -> Some(0 - v) })
+    else digitsValue 0 s 0 n
 
 -- The pieces between separators: split 44 "a,,b" is ["a", "", "b"].
-def split : u8 -> List u8 -> List (List u8) =
-  \sep s. splitOnto sep s Nil
+def split : u8 -> Array u8 ->{Diverge, Panic} List (Array u8) = \sep s. splitFrom sep s 0 0
 
-private def splitOnto : u8 -> List u8 -> List u8 -> List (List u8) =
-  \sep s piece. case s of
-    { Nil -> Cons(reverse piece, box Nil)
-    | Cons(c, rest) ->
-        if c == sep then Cons(reverse piece, box (splitOnto sep (unbox rest) Nil))
-        else splitOnto sep (unbox rest) (Cons(c, box piece)) }
+private def splitFrom : u8 -> Array u8 -> i64 -> i64 ->{Diverge, Panic} List (Array u8) =
+  \sep s start i.
+    if i == arrayLength s then Cons(bytes.slice s start i, box Nil)
+    else if arrayGet s i == sep then Cons(bytes.slice s start i, box (splitFrom sep s (i + 1) (i + 1)))
+    else splitFrom sep s start (i + 1)
 
 -- Lines without their newlines; a final newline doesn't start an empty line.
-def lines : List u8 -> List (List u8) =
-  \s. case reverse s of
-    { Nil -> Nil
-    | Cons(c, rest) -> if c == 10 then split 10 (reverse (unbox rest)) else split 10 s }
+def lines : Array u8 ->{Diverge, Panic} List (Array u8) =
+  \s. let n = arrayLength s in
+    if n == 0 then Nil
+    else if arrayGet s (n - 1) == 10 then split 10 (bytes.slice s 0 (n - 1))
+    else split 10 s
 
 -- The pieces joined with a separator.
-def join : List u8 -> List (List u8) ->{Diverge} List u8 =
-  \sep parts. case parts of
-    { Nil -> Nil
-    | Cons(p, rest) -> case unbox rest of
-        { Nil -> p
-        | Cons(q, more) -> append p (append sep (join sep (Cons(q, more)))) } }
+def join : Array u8 -> List (Array u8) ->{Diverge, Panic} Array u8 =
+  \sep parts. case parts of { Nil -> arrayEmpty | Cons(p, rest) -> joinOnto sep p (unbox rest) }
+
+private def joinOnto : Array u8 -> Array u8 -> List (Array u8) ->{Diverge, Panic} Array u8 =
+  \sep acc parts. case parts of
+    { Nil -> acc
+    | Cons(p, rest) -> joinOnto sep (concat (concat acc sep) p) (unbox rest) }

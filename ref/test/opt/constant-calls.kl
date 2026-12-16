@@ -1,18 +1,12 @@
 -- Calls whose arguments are all constants are evaluated at build time when they return data
--- or arrays: both the List and Array u8 keyword tables are static blocks, never built or freed
+-- or arrays: the keyword table, a List of Array u8, is static blocks, never built or freed
 -- (Native.hs checks allocs=0).
-import std.bytes
 import std.string
 
-def member : List u8 -> List (List u8) -> Bool =
+def member : Array u8 -> List (Array u8) -> Bool =
   \w ws. case ws of { Nil -> false | Cons(x, rest) -> if string.equal w x then true else member w (unbox rest) }
 
-def keyword : List u8 -> Bool = \w. member w (string.split ' ' "data def let in case of")
-
-def memberB : Array u8 -> List (Array u8) -> Bool =
-  \w ws. case ws of { Nil -> false | Cons(x, rest) -> if bytes.equal w x then true else memberB w (unbox rest) }
-
-def keywordB : Array u8 -> Bool = \w. memberB w (map bytes.fromList (string.split ' ' "data def let in case of"))
+def keyword : Array u8 ->{Diverge, Panic} Bool = \w. member w (string.split ' ' "data def let in case of")
 
 -- Output stays at run time.
 def greet : Unit ->{IO} i64 = \u. println "hello"; 1
@@ -23,7 +17,7 @@ def count : i64 -> i64 ->{Panic, Diverge} i64 = \i acc. if i == 0 then acc else 
 main =
   out(if keyword "let" then 1 else 0);
   out(if keyword "lets" then 1 else 0);
-  out(if keywordB (bytes.fromList "case") then 1 else 0);
-  out(if keywordB (bytes.fromList "cases") then 1 else 0);
+  out(if keyword "case" then 1 else 0);
+  out(if keyword "cases" then 1 else 0);
   out(greet ());
   count 60000 0

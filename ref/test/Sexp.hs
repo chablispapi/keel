@@ -62,7 +62,7 @@ term tm = case tm of
   BoolLit b -> if b then "true" else "false"
   Prim p a b -> list [prim p, term a, term b]
   ArrayPrim {} -> error "the parser makes no array primitives"
-  ArrayLit {} -> error "the parser makes no array literals"
+  ArrayLit _ bs -> list ("string" : [show n | IntLit _ n <- bs])
   If c a b -> list ["if", term c, term a, term b]
   Lam x t b -> list ["\\", x, ty t, term b]
   LLam x t b -> list ["\\o", x, ty t, term b]

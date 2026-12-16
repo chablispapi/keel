@@ -5,7 +5,7 @@ import std.array
 import std.string
 
 -- Maps take the comparison at each call: compareInt, string.compare, or your own.
-def tally : List (List u8) -> map.Map (List u8) i64 ->{Diverge, Panic} map.Map (List u8) i64 =
+def tally : List (Array u8) -> map.Map (Array u8) i64 ->{Diverge, Panic} map.Map (Array u8) i64 =
   \ws m. case ws of
     { Nil -> m
     | Cons(w, rest) ->

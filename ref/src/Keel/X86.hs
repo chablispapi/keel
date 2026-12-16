@@ -1557,10 +1557,10 @@ emitRuntime used = do
   ins "call qword ptr [rax]"
   ins (if par then "mov qword ptr [r15 + 40], r12" else "mov qword ptr [rip + _keel_handlers], r12")
   ins "jmp .L_perform_ret"
-  -- The machine, through the C library: out (0) and putc (1) print, getc (2) reads stdin,
+  -- The machine, through the C library: out, putc and putBytes print, getc reads stdin,
   -- files; MMIO and Hart need a freestanding target.
   line ".L_perform_machine:"
-  forM_ [("putc", "putc"), ("getc", "getc"), ("openFile", "open"), ("createFile", "create"), ("appendFile", "append"), ("readByte", "read"), ("readAllBytes", "readAll"), ("closeFile", "close"), ("writeBytes", "write")] $ \(op, l) ->
+  forM_ [("putc", "putc"), ("putBytes", "putbytes"), ("getc", "getc"), ("openFile", "open"), ("createFile", "create"), ("appendFile", "append"), ("readByte", "read"), ("readAllBytes", "readAll"), ("closeFile", "close"), ("writeBytes", "write")] $ \(op, l) ->
     when (performs op) $ ins ("cmp rax, " ++ show (opNumber op)) >> ins ("je .L_perform_" ++ l)
   when (any performs netOpNames) $ do
     ins ("cmp rax, " ++ show (opNumber "tcpListen")) -- the Net operations, the last ones
@@ -1577,6 +1577,24 @@ emitRuntime used = do
   when (performs "putc") $ do
     line ".L_perform_putc:"
     ins "call putchar_unlocked"
+    ins "xor eax, eax"
+    ins "jmp .L_perform_ret"
+  when (performs "putBytes") $ do
+    -- putBytes: rdi = an Array u8 (owned). putchar each byte (rbx = the array, r12 = the
+    -- index: the handlers aren't needed on this path), then drop it.
+    line ".L_perform_putbytes:"
+    ins "mov rbx, rdi"
+    ins "xor r12d, r12d"
+    line ".L_putbytes_loop:"
+    ins "cmp r12, qword ptr [rbx]"
+    ins "jae .L_putbytes_done"
+    ins "movzx edi, byte ptr [rbx + r12 + 16]"
+    ins "inc r12"
+    ins "call putchar_unlocked"
+    ins "jmp .L_putbytes_loop"
+    line ".L_putbytes_done:"
+    ins "mov rax, rbx"
+    ins "call _keel_drop"
     ins "xor eax, eax"
     ins "jmp .L_perform_ret"
   when (performs "getc") $ do
