@@ -34,6 +34,7 @@ data ErrKind
   | NotAPlace     -- ^ assigning to or borrowing something that isn't a place
   | NotMutable    -- ^ assigning to or &mut-borrowing a read-only place
   | PlaceCapture  -- ^ a closure or handler reaching a place from outside
+  | AliasConflict -- ^ a place mutably borrowed and also used in the same call (§3.2)
   | KindMismatch  -- ^ a linear type given for a Free type variable (§4)
   | HigherRank    -- ^ ∀ anywhere but the top of a def's type
   | PolyRecursion -- ^ a recursive group calling itself at different types (§4.4)

@@ -1,0 +1,71 @@
+-- Phase 2: multi-argument linear params without -o, !Alloc on early arrows,
+-- multi-parameter &/&mut with exclusivity, and O(N) join points on sequential mutating ifs.
+
+linear data Counter = Counter(i64)
+
+-- Linear leading parameter without writing -o on the next arrow.
+def addCounter : Counter -> i64 ->{Panic} i64 =
+  \c n. case c of { Counter(v) -> v + n }
+
+-- !Alloc allowed on all leading arrows of a !Alloc multi-argument definition.
+def sum3 : i64 ->{!Alloc} i64 ->{!Alloc} i64 ->{Panic, !Alloc} i64 =
+  \a b c. a + b + c
+
+-- Multi-parameter &mut swap on i64.
+def swapI64 : &mut i64 -> &mut i64 -> Unit =
+  \&mut a &mut b.
+    let tmp = a in
+    a := b;
+    b := tmp
+
+-- Multi-parameter &mut swap on a linear type!
+def swapCounter : &mut Counter -> &mut Counter -> Unit =
+  \&mut a &mut b.
+    let tmp = a in
+    a := b;
+    b := tmp
+
+-- Mixed &mut, &, and value parameter in arbitrary order.
+def addScaled : &mut i64 -> &i64 -> i64 ->{Panic} Unit =
+  \&mut dst &src k.
+    dst := dst + src * k
+
+-- 16 sequential mutating ifs: O(N) with join points (would be 2^16 = 65536 copies without them).
+def bits16 : i64 ->{Panic, !Alloc} i64 =
+  \mask.
+    var acc = 0 in
+    (if (mask land 1) != 0 then acc := acc + 1 else ());
+    (if (mask land 2) != 0 then acc := acc + 2 else ());
+    (if (mask land 4) != 0 then acc := acc + 4 else ());
+    (if (mask land 8) != 0 then acc := acc + 8 else ());
+    (if (mask land 16) != 0 then acc := acc + 16 else ());
+    (if (mask land 32) != 0 then acc := acc + 32 else ());
+    (if (mask land 64) != 0 then acc := acc + 64 else ());
+    (if (mask land 128) != 0 then acc := acc + 128 else ());
+    (if (mask land 256) != 0 then acc := acc + 256 else ());
+    (if (mask land 512) != 0 then acc := acc + 512 else ());
+    (if (mask land 1024) != 0 then acc := acc + 1024 else ());
+    (if (mask land 2048) != 0 then acc := acc + 2048 else ());
+    (if (mask land 4096) != 0 then acc := acc + 4096 else ());
+    (if (mask land 8192) != 0 then acc := acc + 8192 else ());
+    (if (mask land 16384) != 0 then acc := acc + 16384 else ());
+    (if (mask land 32768) != 0 then acc := acc + 32768 else ());
+    acc
+
+main =
+  let a = addCounter (Counter(10)) 5 in
+  let b = sum3 1 2 3 in
+  let c =
+    var x = 10 in
+    var y = 20 in
+    swapI64 (&mut x) (&mut y);
+    addScaled (&mut x) (&y) 3;
+    x * 100 + y in
+  let d =
+    var c1 = Counter(7) in
+    var c2 = Counter(9) in
+    swapCounter (&mut c1) (&mut c2);
+    addCounter c1 0 * 10 + addCounter c2 0 in
+  let e = bits16 43690 in
+  out(a); out(b); out(c); out(d); out(e);
+  a + b + c + d + e

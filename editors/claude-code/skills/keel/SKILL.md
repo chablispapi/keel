@@ -126,7 +126,9 @@ Each of these has tripped up someone who had the spec open:
 | a fallthrough nested pattern on `linear data` | `a linear value can't be matched twice` | cover every constructor at each level |
 | `if c then a else b; e` meaning `else (b; e)` | `;` binds looser than `if`, so `e` runs after either branch; often `expected Unit, got …` on the `then` branch | parenthesize the branch: `else (b; e)` |
 | `bitdata R : u8 { a @ 0, b @ 5 }` | parse error at the `,` | separate fields with `;`: `{ a @ 0 ; b @ 5 }` |
-| `!Alloc` on every arrow, as in `i64 ->{!Alloc} i64 ->{!Alloc} i64` | `only its last parameter's arrow can be !Alloc` | only the last: `i64 -> i64 ->{!Alloc} i64` |
+| `!Alloc` on an early arrow but not the last, as in `i64 ->{!Alloc} i64 -> i64` | `only its last parameter's arrow can be !Alloc` | put it on the last arrow too: `i64 ->{!Alloc} i64 ->{!Alloc} i64`, or only the last |
+| `swap (&mut x) (&mut x)`, `f (&mut x) (&x)` or `f (&mut x) x` | `[AliasConflict] x cannot be borrowed mutably twice in the same call` (or `… read while mutably borrowed …`) | borrow distinct places, or copy first: `let v = x in f (&mut x) v` |
+| `let g = swap (&mut x) in …` (fewer arguments than a borrowing def takes) | `[RefEscape] partial application of swap, which takes reference parameters` | give every argument in one call |
 | `x + 1` or `x * 2` with `x : f64` | `expected f64, got an integer` | `x + 1.0`: an integer literal is never a float |
 | `x % 2.0`, `x +% y` or `x land y` on `f64` | `f64 has only + - * / and comparisons` | `x - float.floor (x / 2.0) * 2.0` for a remainder (hosted) |
 | `printInt x` or `out(x)` with `x : f64` | `expected i64, got f64` | `println (string.fromFloat x)`, or `out(x as i64)` |
@@ -145,7 +147,6 @@ Each of these has tripped up someone who had the spec open:
 | `par (\u. out(1)) (\u. 2)` (or `parMap` with `IO`/`Shared`/user effects) | `par: branch performs IO; only pure effects (Alloc, Panic, Diverge) are allowed` | keep `par`/`parMap` pure, or use `thread.spawn` + `thread.channel` (`Thread` effect) for effectful concurrency |
 | `arena (\u. par …)` | `arena: par/parMap cannot run inside an arena` | put `arena` inside a `par` branch instead of putting `par` inside `arena` |
 | forgetting `thread.join h` or `thread.close tx` | `Dropped: h is linear but unused` | always `thread.join` every `Task`, `thread.close` every `Sender`, and drain every `Receiver` to `None` |
-| `def sendAll : Sender i64 -> i64 ->{Thread, Diverge} Sender i64` | `free λ… captures ["tx"]` | use a linear arrow `-o` after any linear parameter: `Sender i64 -> i64 -o{Thread, Diverge} Sender i64` |
 | `thread.spawn (\u. userOp ())` (or reading a `cell` inside `thread.spawn`) | `threadSpawn: spawned thread performs …; user effects and Shared/MMIO/Hart are not allowed across threads` | handle user effects inside the spawned thunk, and communicate across threads via channels instead of `cell`s |
 
 ## Idioms

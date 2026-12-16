@@ -78,7 +78,27 @@ positionCases =
     )
   , ("position: recursion on the same argument", "data L = N | C(i64, Box L)\ndef f : L -> i64 = \\xs. f xs\nmain = 0\n", EffectMismatch, (2, 20))
   , ("position: a cell used as a value", "cell n : u32\nmain = n + 1\n", Mismatch, (2, 8))
-  , ("position: !Alloc on an early arrow", "def add : i64 ->{!Alloc} i64 ->{Panic, !Alloc} i64 = \\a b. a + b\nmain = add 1 2\n", EffectMismatch, (1, 54))
+  , ("position: !Alloc on an early arrow", "def add : i64 ->{!Alloc} i64 ->{Panic} i64 = \\a b. a + b\nmain = add 1 2\n", EffectMismatch, (1, 46))
+  , ( "position: alias conflict mut/mut"
+    , "def swap : &mut i64 -> &mut i64 -> Unit = \\&mut a &mut b. let t = a in a := b; b := t\nmain = var x = 1 in swap (&mut x) (&mut x); x\n"
+    , AliasConflict
+    , (2, 21)
+    )
+  , ( "position: alias conflict mut/read"
+    , "def addMut : &mut i64 -> &i64 ->{Panic} Unit = \\&mut a &b. a := a + b\nmain = var x = 1 in addMut (&mut x) (&x); x\n"
+    , AliasConflict
+    , (2, 21)
+    )
+  , ( "position: alias conflict mut/val"
+    , "def addVal : &mut i64 -> i64 ->{Panic} Unit = \\&mut a b. a := a + b\nmain = var x = 1 in addVal (&mut x) x; x\n"
+    , AliasConflict
+    , (2, 21)
+    )
+  , ( "position: partial application of ref def"
+    , "def swap : &mut i64 -> &mut i64 -> Unit = \\&mut a &mut b. let t = a in a := b; b := t\nmain = var x = 1 in let g = swap (&mut x) in x\n"
+    , RefEscape
+    , (2, 29)
+    )
   , ("position: % on f64", "def f : f64 -> f64 = \\x. x % 2.0\nmain = 0\n", Mismatch, (1, 26))
   , ("position: +% on f64", "def f : f64 -> f64 = \\x. x +% 1.0\nmain = 0\n", Mismatch, (1, 26))
   , ("position: a bit operation on f64", "def f : f64 -> f64 = \\x. x land 1.0\nmain = 0\n", Mismatch, (1, 26))

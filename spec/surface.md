@@ -59,7 +59,7 @@ type variables, operations and observations.
 | `i8` … `i64`, `u8` … `u64`, `usize`, `f64`, `Bool`, `Unit` | base types; `usize` is as wide as an address on the target (32 or 64 bits); `f64` is an IEEE 754 double (below) |
 | `a -> b`, `a ->{Panic, 'e} b` | function, with effects |
 | `a ->{MMIO, !Alloc} b` | a function that never allocates (below) |
-| `a -o b`, `a -o{IO} b` | linear (one-shot) function |
+| `a -o b`, `a -o{IO} b` | linear (one-shot) function. In a `def`'s leading parameters, every arrow after a linear parameter is `-o` already: `Sender a -> a ->{Thread} Sender a` |
 | `&a -> b`, `&mut a -> b` | reference parameters (only as a parameter) |
 | `List a`, `Box a`, `(a, b)` | data / codata types, boxes, pairs |
 | `Array a` | built-in growable array of `Free` elements (see the standard library) |
@@ -81,8 +81,10 @@ The body of a `!Alloc` function, and everything it calls, uses only integers, `B
 data whose constructors have no fields, bitdata and operations, and calls other `!Alloc`
 functions with all their parameters (a call with fewer builds a closure). `write8(a, v)`,
 `write32` and `csrSet` take their two arguments in registers, not as a pair; a `handle`
-allocates (`test/firmware/noalloc.kl`). Only the last arrow
-of a definition can say `!Alloc`: the earlier ones build the next closure. That's what an
+allocates (`test/firmware/noalloc.kl`). A definition says `!Alloc` on the arrow of its last
+λ parameter, and may also say it on the earlier ones (`i64 ->{!Alloc} i64 ->{!Alloc} i64`):
+a full call builds no closure, and a partial one is charged `Alloc` (`!Alloc` on an early
+arrow alone is an error). That's what an
 interrupt handler needs, since it may run in the middle of an allocation. `keelc` names the
 first thing in the body that allocates (`def f is !Alloc, but it builds a pair`).
 `test/memory/noalloc.kl` is an example. `Alloc` may also be written out, as `keelc check`
@@ -110,7 +112,7 @@ integer before Keel Core (`test/assurance/ranges.kl`).
 | Syntax | Core |
 |---|---|
 | `\x y. e`, `\(x : i64). e`, `\&mut x. e` | λ (parameter types are inferred when possible) |
-| `f x y`, `f(&mut x)`, `f &x` | application, borrows |
+| `f x y`, `f(&mut x)`, `f &x`, `swap (&mut a) (&mut b)` | application, borrows (several per call; a place borrowed `&mut` can't appear elsewhere in the same call) |
 | `let x = e in e`, `let (x, y) = e in e` | let, pair destructuring |
 | `var x = e in e`, `x := e`, `e; e` | mutable local, assignment, sequencing |
 | `if c then a else b` | conditional |

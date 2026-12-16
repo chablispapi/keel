@@ -2956,13 +2956,88 @@ def dropFix : List Decl -> List u32 -> List u32 ->{Diverge} List u32 =
     if sEqual out2 out then out else dropFix lib userNames out2
 
 -- Types with Alloc made explicit (Keel.Syntax.implicitAlloc).
+private def lamCount : Term ->{Diverge} i64 =
+  \tm. case tm of
+    { EAt(_, _, _, e) -> lamCount (unbox e)
+    | ELam(_, _, b) -> 1 +% lamCount (unbox b)
+    | _ -> 0 }
+
+private def nthArrowNoAlloc : i64 -> Ty ->{Diverge} Bool =
+  \k t. case t of
+    { TFun(_, e, r) -> if k == 1 then elem (sNoAlloc ()) e else nthArrowNoAlloc (k -% 1) (unbox r)
+    | TLFun(_, e, r) -> if k == 1 then elem (sNoAlloc ()) e else nthArrowNoAlloc (k -% 1) (unbox r)
+    | _ -> false }
+
+private def allocDefBody : i64 -> i64 -> Bool -> Ty ->{Diverge} Ty =
+  \n i allowEarly t. case t of
+    { TFun(a, e, r) ->
+        let se = sFrom e in
+        let e2 = if allowEarly && i < n && elem (sNoAlloc ()) se then sInsert (sAlloc ()) (sDelete (sNoAlloc ()) se) else rowAlloc se in
+        TFun(box (allocTy (unbox a)), e2, box (allocDefBody n (i +% 1) allowEarly (unbox r)))
+    | TLFun(a, e, r) ->
+        let se = sFrom e in
+        let e2 = if allowEarly && i < n && elem (sNoAlloc ()) se then sInsert (sAlloc ()) (sDelete (sNoAlloc ()) se) else rowAlloc se in
+        TLFun(box (allocTy (unbox a)), e2, box (allocDefBody n (i +% 1) allowEarly (unbox r)))
+    | _ -> allocTy t }
+
+private def allocDefTy : i64 -> Ty ->{Diverge} Ty =
+  \n t. case t of
+    { TForall(vs, es, b) ->
+        let body = unbox b in
+        let allowEarly = n > 1 && nthArrowNoAlloc n body in
+        TForall(vs, es, box (allocDefBody n 1 allowEarly body))
+    | _ ->
+        let allowEarly = n > 1 && nthArrowNoAlloc n t in
+        allocDefBody n 1 allowEarly t }
+
 def allocDecl : Decl ->{Diverge} Decl =
   \d. case d of
     { DData(lin, n, ps, cs) -> DData(lin, n, ps, map allocCtor cs)
     | DCodata(n, ps, os) -> DCodata(n, ps, map allocCtor os)
     | DEffect(l, ops) -> DEffect(l, map allocCtor ops)
-    | DDef(f, t, e) -> DDef(f, allocTy t, e)
+    | DDef(f, t, e) -> DDef(f, allocDefTy (lamCount e) t, e)
     | other -> other }
+
+-- Upgrade leading arrows after a linear parameter in a top-level multi-arg def from -> to -o.
+private def refContent : Ty -> Ty =
+  \t. case t of { TRef(a) -> unbox a | TMut(a) -> unbox a | _ -> t }
+
+private def linKindOf : map.Map u32 Bool -> map.Map u32 Bool -> Ty ->{Diverge} Bool =
+  \dataLin tv t. case t of
+    { TLFun(_, _, _) -> true
+    | TBox(a) -> linKindOf dataLin tv (unbox a)
+    | TPair(a, b) -> linKindOf dataLin tv (unbox a) || linKindOf dataLin tv (unbox b)
+    | TVar(a) -> (case get a tv of { Some(b) -> b | None -> true })
+    | TData(d, ts) ->
+        let dLin = case get d dataLin of { Some(b) -> b | None -> false } in
+        dLin || any (\x. linKindOf dataLin tv x) (unbox ts)
+    | _ -> false }
+
+private def linearizeArrows : map.Map u32 Bool -> map.Map u32 Bool -> Bool -> Ty -> Term ->{Diverge} Ty =
+  \dataLin tv seenLin t e. case unAt e of
+    { ELam(_, _, b) -> (case t of
+        { TFun(p, eff, r) ->
+            let seen2 = seenLin || linKindOf dataLin tv (refContent (unbox p)) in
+            let r2 = linearizeArrows dataLin tv seen2 (unbox r) (unbox b) in
+            if seenLin then TLFun(p, eff, box r2) else TFun(p, eff, box r2)
+        | TLFun(p, eff, r) ->
+            let seen2 = seenLin || linKindOf dataLin tv (refContent (unbox p)) in
+            TLFun(p, eff, box (linearizeArrows dataLin tv seen2 (unbox r) (unbox b)))
+        | _ -> t })
+    | _ -> t }
+
+private def linearizeDefTy : map.Map u32 Bool -> Ty -> Term ->{Diverge} Ty =
+  \dataLin t e. case t of
+    { TForall(vs, es, b) ->
+        let tv = fromPairs (map (\v. let (n, k) = v in (n, (k == sLin ()))) vs) in
+        TForall(vs, es, box (linearizeArrows dataLin tv false (unbox b) e))
+    | _ -> linearizeArrows dataLin map.Tip false t e }
+
+private def linearizeDecls : List Decl ->{Diverge} List Decl =
+  \ds.
+    let base = put (sTask ()) true (put (sSender ()) true (put (sReceiver ()) true map.Tip)) in
+    let dataLin = foldl (\m d. case d of { DData(lin, nm, _, _) -> put nm lin m | _ -> m }) base ds in
+    map (\d. case d of { DDef(f, t, e) -> DDef(f, linearizeDefTy dataLin t e, e) | other -> other }) ds
 
 def allocCtor : Ctor ->{Diverge} Ctor = \c. case c of { Ctor(n, fs) -> Ctor(n, map allocTy fs) }
 
@@ -3185,60 +3260,182 @@ def enter : map.Map u32 Acc -> u32 -> Ty ->{Diverge} map.Map u32 Acc =
       | TRef(a) -> put x ARead outer
       | _ -> outer }
 
-def places : SymTab -> map.Map u32 Acc -> Term ->{Diverge, Panic} Option (List u8) =
-  \tab env tm. case tm of
-    { EAt(f, l, c, e) -> placeErr tab f l c (places tab env (unbox e))
+private def peelLams : Term ->{Diverge} (List (u32, Ty), Term) =
+  \tm. case tm of
+    { EAt(_, _, _, e) ->
+        let res = peelLams (unbox e) in
+        let (ps, _) = res in
+        if isNil ps then (Nil, tm) else res
+    | ELam(x, t, b) ->
+        let (ps, body) = peelLams (unbox b) in
+        (Cons((x, t), box ps), body)
+    | _ -> (Nil, tm) }
+
+private def withAtErr : SymTab -> Term -> Option (List u8) ->{Diverge, Panic} Option (List u8) =
+  \tab tm e. case tm of
+    { EAt(f, l, c, _) -> placeErr tab f l c e
+    | _ -> e }
+
+private def refInnerTy : Ty -> Ty =
+  \t. case t of { TRef(a) -> unbox a | TMut(a) -> unbox a | _ -> t }
+
+private def peelRefArrows : Ty ->{Diverge} (List (Bool, (Ty, List u32)), Ty) =
+  \t. case t of
+    { TFun(a, e, b) ->
+        let (ars, r) = peelRefArrows (unbox b) in
+        (Cons((false, (unbox a, e)), box ars), r)
+    | TLFun(a, e, b) ->
+        let (ars, r) = peelRefArrows (unbox b) in
+        (Cons((true, (unbox a, e)), box ars), r)
+    | _ -> (Nil, t) }
+
+private def hasAnyRefArrow : List (Bool, (Ty, List u32)) ->{Diverge} Bool =
+  \ars. any (\item. let (_, pe) = item in let (p, _) = pe in isRefTy p) ars
+
+private def defRefArityMap : List Decl ->{Diverge, Panic} map.Map u32 i64 =
+  \ds. foldl (\m d. case d of
+    { DDef(f, t, _) ->
+        let (_, rest) = unForall t in
+        let (_, body) = rest in
+        let (ars, _) = peelRefArrows body in
+        if hasAnyRefArrow ars then put f (length ars) m else m
+    | _ -> m }) map.Tip ds
+
+private def borrowMutOf : Term -> Option u32 =
+  \tm. case unAt tm of { EBorrowMut(x) -> Some(x) | _ -> None }
+
+private def anyBorrowOf : Term -> Option u32 =
+  \tm. case unAt tm of { EBorrow(x) -> Some(x) | EBorrowMut(x) -> Some(x) | _ -> None }
+
+private def checkAliasAgainst : SymTab -> u32 -> i64 -> i64 -> List Term ->{Diverge, Panic} Option (List u8) =
+  \tab x i j args. case args of
+    { Nil -> None
+    | Cons(b, rest) ->
+        let err1 =
+          if j == i then None
+          else case unAt b of
+            { EBorrowMut(y) -> if eq y x then withAtErr tab b (refErr "AliasConflict" (append (symStr tab x) " cannot be borrowed mutably twice in the same call")) else None
+            | EBorrow(y) -> if eq y x then withAtErr tab b (refErr "AliasConflict" (append (symStr tab x) " cannot be borrowed both mutably and immutably in the same call")) else None
+            | _ -> if elem x (freeVars b) then withAtErr tab b (refErr "AliasConflict" (append (symStr tab x) " cannot be read while mutably borrowed in the same call")) else None } in
+        orErr err1 (checkAliasAgainst tab x i (j +% 1) (unbox rest)) }
+
+private def checkAliases : SymTab -> List u32 -> List Term -> i64 -> List Term ->{Diverge, Panic} Option (List u8) =
+  \tab hFree allArgs i cur. case cur of
+    { Nil -> None
+    | Cons(a, rest) ->
+        let err1 = case borrowMutOf a of
+          { None -> None
+          | Some(x) ->
+              let eH = if elem x hFree then withAtErr tab a (refErr "AliasConflict" (append (symStr tab x) " cannot be read while mutably borrowed in the same call")) else None in
+              orErr eH (checkAliasAgainst tab x i 0 allArgs) } in
+        orErr err1 (checkAliases tab hFree allArgs (i +% 1) (unbox rest)) }
+
+private def checkAppArgs : SymTab -> map.Map u32 i64 -> map.Map u32 Acc -> List Term ->{Diverge, Panic} Option (List u8) =
+  \tab refDefs env args. case args of
+    { Nil -> None
+    | Cons(a, rest) ->
+        let err1 = case unAt a of
+          { EBorrow(x) -> withAtErr tab a (orErr (readable tab env x) (rebindable tab env x))
+          | EBorrowMut(x) -> withAtErr tab a (writable tab env x)
+          | _ -> places tab refDefs env a } in
+        orErr err1 (checkAppArgs tab refDefs env (unbox rest)) }
+
+private def enterParams : map.Map u32 Acc -> List (u32, Ty) ->{Diverge} map.Map u32 Acc =
+  \env ps. foldl (\m xt.
+    let (x, t) = xt in
+    case t of
+      { TMut(_) -> put x AMut m
+      | TRef(_) -> put x ARead m
+      | _ -> map.delete symCmp x m }) (mapAcc (\a. ACaptured) env) ps
+
+def places : SymTab -> map.Map u32 i64 -> map.Map u32 Acc -> Term ->{Diverge, Panic} Option (List u8) =
+  \tab refDefs env tm. case tm of
+    { EAt(f, l, c, e) -> placeErr tab f l c (places tab refDefs env (unbox e))
     | EVar(x) -> readable tab env x
-    | EAssign(x, e) -> orErr (writable tab env x) (places tab env (unbox e))
-    | EApp(f, a) -> (case unbox a of
-        { EBorrow(x) -> orErr (readable tab env x) (orErr (rebindable tab env x) (places tab env (unbox f)))
-        | EBorrowMut(x) -> orErr (writable tab env x) (places tab env (unbox f))
-        | _ -> placesAll tab env (children tm) })
+    | EAssign(x, e) -> orErr (writable tab env x) (places tab refDefs env (unbox e))
+    | EApp(_, _) ->
+        let (h, args) = spine tm Nil in
+        let eH = places tab refDefs env h in
+        let ePart = case unAt h of
+          { EVar(f) -> (case get f refDefs of
+              { Some(n) -> if length args < n then refErr "RefEscape" (append "partial application of " (append (symStr tab f) ", which takes reference parameters")) else None
+              | None -> None })
+          | ETyApp(f, _) -> (case get f refDefs of
+              { Some(n) -> if length args < n then refErr "RefEscape" (append "partial application of " (append (symStr tab f) ", which takes reference parameters")) else None
+              | None -> None })
+          | _ -> None } in
+        let eArgs = checkAppArgs tab refDefs env args in
+        let eAlias = checkAliases tab (freeVars h) args 0 args in
+        orErr eH (orErr ePart (orErr eArgs eAlias))
     | EBorrow(x) -> refErr "RefEscape" (append "&" (append (symStr tab x) " is only allowed as a function argument"))
     | EBorrowMut(x) -> refErr "RefEscape" (append "&mut " (append (symStr tab x) " is only allowed as a function argument"))
-    | ELam(x, t, b) -> orErr (paramOk t) (places tab (enter env x t) (unbox b))
-    | EVarIn(x, e, b) -> orErr (places tab env (unbox e)) (places tab (put x AMut env) (unbox b))
+    | ELam(_, _, _) ->
+        let (ps, body) = peelLams tm in
+        let ePs = firstErr (\xt. let (_, t) = xt in paramOk t) ps in
+        orErr ePs (places tab refDefs (enterParams env ps) body)
+    | EVarIn(x, e, b) -> orErr (places tab refDefs env (unbox e)) (places tab refDefs (put x AMut env) (unbox b))
     | EHandle(l, b, cs) ->
-        orErr (places tab (mapAcc freeze env) (unbox b)) (placesAll tab (mapAcc (\a. ACaptured) env) (map altBody (unbox cs)))
-    | ECocase(d, tys, bs) -> placesAll tab (mapAcc (\a. ACaptured) env) (map altBody (unbox bs))
-    | _ -> placesAll tab env (children tm) }
+        orErr (places tab refDefs (mapAcc freeze env) (unbox b)) (placesAll tab refDefs (mapAcc (\a. ACaptured) env) (map altBody (unbox cs)))
+    | ECocase(d, tys, bs) -> placesAll tab refDefs (mapAcc (\a. ACaptured) env) (map altBody (unbox bs))
+    | _ -> placesAll tab refDefs env (children tm) }
 
-def placesAll : SymTab -> map.Map u32 Acc -> List Term ->{Diverge, Panic} Option (List u8) =
-  \tab env ts. case ts of
+def placesAll : SymTab -> map.Map u32 i64 -> map.Map u32 Acc -> List Term ->{Diverge, Panic} Option (List u8) =
+  \tab refDefs env ts. case ts of
     { Nil -> None
-    | Cons(t, rest) -> orErr (places tab env t) (placesAll tab env (unbox rest)) }
+    | Cons(t, rest) -> orErr (places tab refDefs env t) (placesAll tab refDefs env (unbox rest)) }
 
-def declRefs : SymTab -> Decl ->{Diverge, Panic} Option (List u8) =
-  \tab d. case d of
+def declRefs : SymTab -> map.Map u32 i64 -> Decl ->{Diverge, Panic} Option (List u8) =
+  \tab refDefs d. case d of
     { DData(lin, nm, ps, cs) -> firstErr (\c. firstErr tyOk (ctorFields c)) cs
     | DCodata(nm, ps, os) -> firstErr (\c. firstErr tyOk (ctorFields c)) os
     | DEffect(l, os) -> firstErr (\c. firstErr tyOk (ctorFields c)) os
-    | DDef(f, t, e) -> orErr (tyOk t) (places tab map.Tip e)
+    | DDef(f, t, e) -> orErr (tyOk t) (places tab refDefs map.Tip e)
     | _ -> None }
 
 -- Keel.Elab.checkRefs: the place rules (§3.2) on the declarations, then main.
 def checkRefs : SymTab -> List Decl -> Term ->{Diverge, Panic} Option (List u8) =
-  \tab ds prog. orErr (firstErr (\m. m) (parMapList (\d. declRefs tab d) ds)) (places tab map.Tip prog)
+  \tab ds prog.
+    let refDefs = defRefArityMap ds in
+    orErr (firstErr (\m. m) (parMapList (\d. declRefs tab refDefs d) ds)) (places tab refDefs map.Tip prog)
 
--- Elaboration (§3.3): &τ →ε σ and &mut τ →ε σ both become τ →ε σ ⊗ τ; a call f(&mut x)
--- returns its result with the new x, which is rebound; x := e binds a fresh x#n.
+-- Elaboration (§3.3): multi-ref arrows, exclusivity, and O(N) join points on mutating branches.
+private def packPairTys : List Ty ->{Diverge} Ty =
+  \ts. case ts of
+    { Nil -> TUnit
+    | Cons(a, rest) -> case unbox rest of
+        { Nil -> a
+        | _ -> tPair a (packPairTys (unbox rest)) } }
+
+private def wrapRefArrows : List (Bool, (Ty, List u32)) -> Ty ->{Diverge} Ty =
+  \ars ret. case ars of
+    { Nil -> ret
+    | Cons(item, rest) ->
+        let (lin, pe) = item in
+        let (p, e) = pe in
+        let r = wrapRefArrows (unbox rest) ret in
+        if lin then TLFun(box (elabTy p), e, box r) else TFun(box (elabTy p), e, box r) }
+
 def elabTy : Ty ->{Diverge} Ty =
   \t. case t of
-    { TFun(a, e, b) -> elabArrow false (unbox a) e (unbox b)
-    | TLFun(a, e, b) -> elabArrow true (unbox a) e (unbox b)
+    { TForall(vs, es, b) -> TForall(vs, es, box (elabTy (unbox b)))
+    | TFun(_, _, _) ->
+        let (ars, ret) = peelRefArrows t in
+        if hasAnyRefArrow ars then
+          let refs = concatMap (\item. let (_, pe) = item in let (p, _) = pe in if isRefTy p then Cons(elabTy (refInnerTy p), box Nil) else Nil) ars in
+          wrapRefArrows ars (tPair (elabTy ret) (packPairTys refs))
+        else wrapRefArrows ars (elabTy ret)
+    | TLFun(_, _, _) ->
+        let (ars, ret) = peelRefArrows t in
+        if hasAnyRefArrow ars then
+          let refs = concatMap (\item. let (_, pe) = item in let (p, _) = pe in if isRefTy p then Cons(elabTy (refInnerTy p), box Nil) else Nil) ars in
+          wrapRefArrows ars (tPair (elabTy ret) (packPairTys refs))
+        else wrapRefArrows ars (elabTy ret)
     | TBox(a) -> TBox(box (elabTy (unbox a)))
     | TPair(a, b) -> TPair(box (elabTy (unbox a)), box (elabTy (unbox b)))
     | TData(d, ts) -> TData(d, box (map elabTy (unbox ts)))
-    | TForall(vs, es, b) -> TForall(vs, es, box (elabTy (unbox b)))
     | TRef(a) -> elabTy (unbox a)
     | TMut(a) -> elabTy (unbox a)
     | _ -> t }
-
-def elabArrow : Bool -> Ty -> List u32 -> Ty ->{Diverge} Ty =
-  \lin a e b.
-    let a2 = elabTy a in
-    let r = if isRefTy a then tPair (elabTy b) a2 else elabTy b in
-    if lin then TLFun(box a2, e, box r) else TFun(box a2, e, box r)
 
 def hasRef : Ty ->{Diverge} Bool =
   \t. case t of
@@ -3297,23 +3494,173 @@ def curName : map.Map u32 u32 -> u32 ->{Diverge} u32 =
 
 def idK : map.Map u32 u32 -> Term -> i64 -> (Term, i64) = \ps v n. (v, n)
 
+private def mutatedPlaces : Term ->{Diverge} List u32 =
+  \tm. case tm of
+    { EAssign(x, e) -> sInsert x (mutatedPlaces (unbox e))
+    | EBorrow(x) -> Cons(x, box Nil)
+    | EBorrowMut(x) -> Cons(x, box Nil)
+    | EVarIn(x, e, b) -> sUnion (mutatedPlaces (unbox e)) (sDelete x (mutatedPlaces (unbox b)))
+    | ELet(x, e, b) -> sUnion (mutatedPlaces (unbox e)) (sDelete x (mutatedPlaces (unbox b)))
+    | ELetPair(x, y, e, b) -> sUnion (mutatedPlaces (unbox e)) (sDelete x (sDelete y (mutatedPlaces (unbox b))))
+    | ELam(_, _, _) -> Nil
+    | ECocase(_, _, _) -> Nil
+    | EHandle(_, b, _) -> mutatedPlaces (unbox b)
+    | ECase(e, alts) -> sUnion (mutatedPlaces (unbox e)) (unions (map (\al. case al of { Alt(_, xs, b) -> sDiff (mutatedPlaces b) xs }) (unbox alts)))
+    | _ -> unions (map mutatedPlaces (children tm)) }
+
+private def packVarTerms : List u32 ->{Diverge} Term =
+  \vs. case vs of
+    { Nil -> EUnit
+    | Cons(v, rest) -> case unbox rest of
+        { Nil -> EVar(v)
+        | _ -> EPair(box (EVar(v)), box (packVarTerms (unbox rest))) } }
+
+private def freshPairs : List u32 -> i64 ->{Diverge} (List (u32, u32), i64) =
+  \xs n. case xs of
+    { Nil -> (Nil, n)
+    | Cons(x, rest) ->
+        let x2 = freshN x n in
+        let (more, n2) = freshPairs (unbox rest) (n +% 1) in
+        (Cons((x, x2), box more), n2) }
+
+private def unpackVars : Term -> List (u32, u32) -> map.Map u32 u32 -> i64 -> (map.Map u32 u32 -> i64 ->{Diverge, Panic} (Term, i64)) ->{Diverge, Panic} (Term, i64) =
+  \src pairs ps n k. case pairs of
+    { Nil -> k ps n
+    | Cons(p1, rest) ->
+        let (o1, n1) = p1 in
+        case unbox rest of
+          { Nil ->
+              let (body, n2) = k (put o1 n1 ps) n in
+              (ELet(n1, box src, box body), n2)
+          | Cons(p2, rest2) -> case unbox rest2 of
+              { Nil ->
+                  let (o2, n2v) = p2 in
+                  let (body, n3) = k (put o2 n2v (put o1 n1 ps)) n in
+                  (ELetPair(n1, n2v, box src, box body), n3)
+              | _ ->
+                  let tl = freshN (symTemp 9) n in
+                  let (body, n3) = unpackVars (EVar(tl)) (Cons(p2, rest2)) (put o1 n1 ps) (n +% 1) k in
+                  (ELetPair(n1, tl, box src, box body), n3) } } }
+
+private def unpackJoin : Term -> List u32 -> map.Map u32 u32 -> i64 -> (map.Map u32 u32 -> Term -> i64 ->{Diverge, Panic} (Term, i64)) ->{Diverge, Panic} (Term, i64) =
+  \tm muts ps n k.
+    let r = freshN (symTemp 9) n in
+    let (pairs, n1) = freshPairs muts (n +% 1) in
+    case pairs of
+      { Cons(p1, rest) -> case unbox rest of
+          { Nil ->
+              let (o1, v1) = p1 in
+              let (body, n2) = k (put o1 v1 ps) (EVar(r)) n1 in
+              (ELetPair(r, v1, box tm, box body), n2)
+          | _ ->
+              let tup = freshN (symTemp 9) n1 in
+              let (body, n2) = unpackVars (EVar(tup)) pairs ps (n1 +% 1) (\ps2 n3. k ps2 (EVar(r)) n3) in
+              (ELetPair(r, tup, box tm, box body), n2) }
+      | Nil -> k ps tm n }
+
+private def mutatedKeys : map.Map u32 u32 -> List u32 ->{Diverge} List u32 =
+  \ps mset. concatMap (\kv. let (p, _) = kv in if elem p mset then Cons(p, box Nil) else Nil) (map.toList ps)
+
+private def joinIf : map.Map u32 u32 -> Term -> Term -> Term -> i64 -> (map.Map u32 u32 -> Term -> i64 ->{Diverge, Panic} (Term, i64)) ->{Diverge, Panic} (Term, i64) =
+  \ps1 vc a b n1 k.
+    let muts = mutatedKeys ps1 (sUnion (mutatedPlaces a) (mutatedPlaces b)) in
+    if isNil muts then
+      let (ra, n2) = expr ps1 a n1 idK in
+      let (rb, n3) = expr ps1 b n2 idK in
+      let r = freshN (symTemp 9) n3 in
+      let (body, n4) = k ps1 (EVar(r)) (n3 +% 1) in
+      (ELet(r, box (EIf(box vc, box ra, box rb)), box body), n4)
+    else
+      let brK = \psB v nb. (EPair(box v, box (packVarTerms (map (\p. curName psB p) muts))), nb) in
+      let (ra, n2) = expr ps1 a n1 brK in
+      let (rb, n3) = expr ps1 b n2 brK in
+      unpackJoin (EIf(box vc, box ra, box rb)) muts ps1 n3 k
+
+private def joinCase : map.Map u32 u32 -> Term -> List Alt -> i64 -> (map.Map u32 u32 -> Term -> i64 ->{Diverge, Panic} (Term, i64)) ->{Diverge, Panic} (Term, i64) =
+  \ps1 ve alts n1 k.
+    let mset = unions (map (\al. case al of { Alt(_, xs, br) -> sDiff (mutatedPlaces br) xs }) alts) in
+    let muts = mutatedKeys ps1 mset in
+    if isNil muts then
+      let (alts2, n2) = exprAlts ps1 alts n1 idK in
+      let r = freshN (symTemp 9) n2 in
+      let (body, n3) = k ps1 (EVar(r)) (n2 +% 1) in
+      (ELet(r, box (ECase(box ve, box alts2)), box body), n3)
+    else
+      let brK = \psB v nb. (EPair(box v, box (packVarTerms (map (\p. curName psB p) muts))), nb) in
+      let (alts2, n2) = exprAlts ps1 alts n1 brK in
+      unpackJoin (ECase(box ve, box alts2)) muts ps1 n2 k
+
+private def elabBorrowArgs : map.Map u32 u32 -> List Term -> i64 -> (map.Map u32 u32 -> List Term -> i64 ->{Diverge, Panic} (Term, i64)) ->{Diverge, Panic} (Term, i64) =
+  \ps0 args n k. case args of
+    { Nil -> k ps0 Nil n
+    | Cons(a, rest) -> case anyBorrowOf a of
+        { Some(x) -> elabBorrowArgs ps0 (unbox rest) n (\ps1 vs n1. k ps1 (Cons(EVar(curName ps0 x), box vs)) n1)
+        | None -> expr ps0 a n (\ps1 v n1.
+            if any (\t. (case anyBorrowOf t of { Some(_) -> true | None -> false }) || usesRefs t) (unbox rest) then
+              let tmp = freshN (sA ()) n1 in
+              let (r, n2) = elabBorrowArgs ps1 (unbox rest) (n1 +% 1) (\ps2 vs n3. k ps2 (Cons(EVar(tmp), box vs)) n3) in
+              (ELet(tmp, box v, box r), n2)
+            else elabBorrowArgs ps1 (unbox rest) n1 (\ps2 vs n2. k ps2 (Cons(v, box vs)) n2)) } }
+
+private def wrapElabLams : List (u32, Ty) -> Term ->{Diverge} Term =
+  \psL body. case psL of
+    { Nil -> body
+    | Cons(xt, rest) -> let (x, t) = xt in ELam(x, elabTy t, box (wrapElabLams (unbox rest) body)) }
+
 -- expr ps tm n k: tm elaborated, its value and the places' new names given to k; n numbers
--- the fresh names. The continuation is the rest of the computation.
--- ponytail: like Elab.hs, the continuation is copied into both branches of an if or case, so
--- nested branches that mutate grow the output exponentially.
+-- the fresh names. Uses O(N) join points on mutating branches and multi-ref spines.
 def expr : map.Map u32 u32 -> Term -> i64 -> (map.Map u32 u32 -> Term -> i64 ->{Diverge, Panic} (Term, i64)) ->{Diverge, Panic} (Term, i64) =
   \ps tm n k.
     if not (usesRefs tm) then k ps (renameTm ps tm) n
     else case tm of
-      { EAt(f, l, c, e) -> expr ps (unbox e) n k -- positions are kept only where no references are elaborated
+      { EAt(f, l, c, e) -> expr ps (unbox e) n k
       | EAssign(x, e) -> expr ps (unbox e) n (\ps1 v n1.
           let x2 = freshN x n1 in
           let (r, n2) = k (put x x2 ps1) EUnit (n1 +% 1) in
           (ELet(x2, box v, box r), n2))
-      | ESeq(a, b) -> expr ps (unbox a) n (\ps1 v n1.
-          let u = freshN (symTemp 8) n1 in
-          let (r, n2) = expr ps1 (unbox b) (n1 +% 1) k in
-          (ELet(u, box v, box r), n2))
+      | ESeq(a, b) -> (case unAt (unbox a) of
+          { EIf(c, t, f) -> expr ps (unbox c) n (\ps1 vc n1.
+              let muts = mutatedKeys ps1 (sUnion (mutatedPlaces (unbox t)) (mutatedPlaces (unbox f))) in
+              case muts of
+                { Cons(p, rest) -> (case unbox rest of
+                    { Nil ->
+                        let brK = \psB v nb. let u = freshN (symTemp 8) nb in (ELet(u, box v, box (EVar(curName psB p))), nb +% 1) in
+                        let (t2, n2) = expr ps1 (unbox t) n1 brK in
+                        let (f2, n3) = expr ps1 (unbox f) n2 brK in
+                        let p2 = freshN p n3 in
+                        let (r, n4) = expr (put p p2 ps1) (unbox b) (n3 +% 1) k in
+                        (ELet(p2, box (EIf(box vc, box t2, box f2)), box r), n4)
+                    | _ -> joinIf ps1 vc (unbox t) (unbox f) n1 (\ps2 v n2.
+                        let u = freshN (symTemp 8) n2 in
+                        let (r, n3) = expr ps2 (unbox b) (n2 +% 1) k in
+                        (ELet(u, box v, box r), n3)) })
+                | Nil -> joinIf ps1 vc (unbox t) (unbox f) n1 (\ps2 v n2.
+                    let u = freshN (symTemp 8) n2 in
+                    let (r, n3) = expr ps2 (unbox b) (n2 +% 1) k in
+                    (ELet(u, box v, box r), n3)) })
+          | ECase(e, alts) -> expr ps (unbox e) n (\ps1 ve n1.
+              let mset = unions (map (\al. case al of { Alt(_, xs, br) -> sDiff (mutatedPlaces br) xs }) (unbox alts)) in
+              let muts = mutatedKeys ps1 mset in
+              case muts of
+                { Cons(p, rest) -> (case unbox rest of
+                    { Nil ->
+                        let brK = \psB v nb. let u = freshN (symTemp 8) nb in (ELet(u, box v, box (EVar(curName psB p))), nb +% 1) in
+                        let (alts2, n2) = exprAlts ps1 (unbox alts) n1 brK in
+                        let p2 = freshN p n2 in
+                        let (r, n3) = expr (put p p2 ps1) (unbox b) (n2 +% 1) k in
+                        (ELet(p2, box (ECase(box ve, box alts2)), box r), n3)
+                    | _ -> joinCase ps1 ve (unbox alts) n1 (\ps2 v n2.
+                        let u = freshN (symTemp 8) n2 in
+                        let (r, n3) = expr ps2 (unbox b) (n2 +% 1) k in
+                        (ELet(u, box v, box r), n3)) })
+                | Nil -> joinCase ps1 ve (unbox alts) n1 (\ps2 v n2.
+                    let u = freshN (symTemp 8) n2 in
+                    let (r, n3) = expr ps2 (unbox b) (n2 +% 1) k in
+                    (ELet(u, box v, box r), n3)) })
+          | _ -> expr ps (unbox a) n (\ps1 v n1.
+              let u = freshN (symTemp 8) n1 in
+              let (r, n2) = expr ps1 (unbox b) (n1 +% 1) k in
+              (ELet(u, box v, box r), n2)) })
       | EVarIn(x, e, b) -> expr ps (unbox e) n (\ps1 v n1.
           let x2 = freshN x n1 in
           let (r, n2) = expr (put x x2 ps1) (unbox b) (n1 +% 1) (\ps2 v2 n3. k (map.delete symCmp x ps2) v2 n3) in
@@ -3321,21 +3668,34 @@ def expr : map.Map u32 u32 -> Term -> i64 -> (map.Map u32 u32 -> Term -> i64 ->{
       | ELet(x, e, b) -> expr ps (unbox e) n (\ps1 v n1.
           let (r, n2) = expr ps1 (unbox b) n1 k in
           (ELet(x, box v, box r), n2))
-      | EApp(f, a) -> (case unbox a of
-          { EBorrow(x) -> exprCall ps (unbox f) x n k
-          | EBorrowMut(x) -> exprCall ps (unbox f) x n k
-          | _ -> let (h, args) = spine tm Nil in
-                 -- A builtin (arena, array and float operations) is keelc's ArrayPrim: its head
-                 -- isn't an operand, only its arguments are.
-                 (if builtinHead h
-                  then exprs ps args n (\ps1 vs n1. k ps1 (foldl (\acc v. EApp(box acc, box v)) h vs) n1)
-                  else exprs ps (Cons(unbox f, box (Cons(unbox a, box Nil)))) n (\ps1 vs n1. k ps1 (appOf vs) n1)) })
-      | ELam(x, t, b) ->
-          let (body, n1) =
-            (if isRefTy t
-             then expr (put x x map.Tip) (unbox b) n (\ps1 v n2. (EPair(box v, box (EVar(curName ps1 x))), n2))
-             else expr map.Tip (unbox b) n idK) in
-          k ps (ELam(x, elabTy t, box body)) n1
+      | EApp(f, a) ->
+          let (h, args) = spine tm Nil in
+          let borrows = concatMap (\arg. case anyBorrowOf arg of { Some(x) -> Cons(x, box Nil) | None -> Nil }) args in
+          (if not (isNil borrows) then
+             expr ps h n (\ps1 vh n1.
+               if any usesRefs args then
+                 let fnV = freshN (sA ()) n1 in
+                 let (rest, n2) = elabBorrowArgs ps1 args (n1 +% 1) (\ps2 vArgs n3.
+                   let callTm = foldl (\acc v. EApp(box acc, box v)) (EVar(fnV)) vArgs in
+                   unpackJoin callTm borrows ps2 n3 k) in
+                 (ELet(fnV, box vh, box rest), n2)
+               else
+                 elabBorrowArgs ps1 args n1 (\ps2 vArgs n2.
+                   let callTm = foldl (\acc v. EApp(box acc, box v)) vh vArgs in
+                   unpackJoin callTm borrows ps2 n2 k))
+           else if builtinHead h then
+             exprs ps args n (\ps1 vs n1. k ps1 (foldl (\acc v. EApp(box acc, box v)) h vs) n1)
+           else
+             exprs ps (Cons(unbox f, box (Cons(unbox a, box Nil)))) n (\ps1 vs n1. k ps1 (appOf vs) n1))
+      | ELam(_, _, _) ->
+          let (psL, body) = peelLams tm in
+          let refs = concatMap (\xt. let (x, t) = xt in if isRefTy t then Cons(x, box Nil) else Nil) psL in
+          let (body2, n1) =
+            (if isNil refs then expr map.Tip body n idK
+             else
+               let ps0 = foldl (\m x. put x x m) map.Tip refs in
+               expr ps0 body n (\ps1 v n2. (EPair(box v, box (packVarTerms (map (\x. curName ps1 x) refs))), n2))) in
+          k ps (wrapElabLams psL body2) n1
       | EPrim(op, a, b) -> exprs ps (Cons(unbox a, box (Cons(unbox b, box Nil)))) n (\ps1 vs n1. k ps1 (primOf op vs) n1)
       | ECon(c, tys, args) -> exprs ps (unbox args) n (\ps1 vs n1. k ps1 (ECon(c, box (map elabTy (unbox tys)), box vs)) n1)
       | ECocase(d, tys, bs) ->
@@ -3348,13 +3708,8 @@ def expr : map.Map u32 u32 -> Term -> i64 -> (map.Map u32 u32 -> Term -> i64 ->{
       | ELetPair(x, y, e, b) -> expr ps (unbox e) n (\ps1 v n1.
           let (r, n2) = expr ps1 (unbox b) n1 k in
           (ELetPair(x, y, box v, box r), n2))
-      | EIf(c, a, b) -> expr ps (unbox c) n (\ps1 vc n1.
-          let (ra, n2) = expr ps1 (unbox a) n1 k in
-          let (rb, n3) = expr ps1 (unbox b) n2 k in
-          (EIf(box vc, box ra, box rb), n3))
-      | ECase(e, alts) -> expr ps (unbox e) n (\ps1 ve n1.
-          let (alts2, n2) = exprAlts ps1 (unbox alts) n1 k in
-          (ECase(box ve, box alts2), n2))
+      | EIf(c, a, b) -> expr ps (unbox c) n (\ps1 vc n1. joinIf ps1 vc (unbox a) (unbox b) n1 k)
+      | ECase(e, alts) -> expr ps (unbox e) n (\ps1 ve n1. joinCase ps1 ve (unbox alts) n1 k)
       -- The handled expression only reads outer places, so their names don't change.
       | EHandle(l, b, cs) ->
           let (b2, n1) = expr ps (unbox b) n idK in
@@ -3418,7 +3773,7 @@ def elabMain : Term ->{Diverge, Panic} Term = \prog. fst (expr map.Tip prog 0 id
 def program : SymTab -> List Decl -> List (Bool, Decl) -> Term ->{Diverge, Panic} Core =
   \tab prelude decls prog.
     let user = map (\pd. let (p, d) = pd in d) decls in
-    let all = map allocDecl (append (withPrelude prelude user) user) in
+    let all = linearizeDecls (map allocDecl (append (withPrelude prelude user) user)) in
     let s = buildSigOnly tab all in
     let (core, rest) = inferAll s all prog in let (main2, err) = rest in
     case err of

@@ -153,12 +153,17 @@ inferDecls queues userDecls main = evalStateT go (St 0 M.empty M.empty S.empty M
     decls = builtinDataDecls ++ userDecls
     bitsInfo = M.fromList [(b, (it, fs)) | Bitdata b it fs <- userDecls]
     rangeInfo = M.fromList [(r, (it, lo, hi)) | RangeType r it lo hi <- userDecls]
+    dataMap = M.fromList [(d, (lin, ps, cs)) | Data lin d ps cs <- decls]
+    -- Multi-parameter definitions with a linear leading parameter: upgrade subsequent leading
+    -- arrows from -> to -o so users don't have to write -o on normal multi-arg defs, while
+    -- partial application still produces a linear one-shot closure (100% sound).
+    defTys = M.fromList [(f, linearizeDefTy dataMap t e) | Def f t e <- userDecls]
     sig =
       Sig
-        { sData = M.fromList [(d, (lin, ps, cs)) | Data lin d ps cs <- decls]
+        { sData = dataMap
         , sCons = M.fromList [(c, (d, fs)) | Data _ d _ cs <- decls, (c, fs) <- cs]
         , sCodata = M.fromList [(d, (ps, os)) | Codata d ps os <- decls]
-        , sDefs = M.fromList [(f, t) | Def f t _ <- userDecls]
+        , sDefs = defTys
         , sOps = M.fromList [(op, (l, a, r)) | (l, ops) <- builtinEffects ++ [(l, os) | Effect l os <- decls], (op, a, r) <- ops]
         , sBits = bitsInfo
         , sRanges = rangeInfo
@@ -175,8 +180,9 @@ inferDecls queues userDecls main = evalStateT go (St 0 M.empty M.empty S.empty M
         when (lo < tlo || hi > thi) $
           failWith Mismatch ("type " ++ n ++ ": " ++ show lo ++ ".." ++ show hi ++ " does not fit in " ++ prettyTy (TInt it))
       decls' <- forM userDecls $ \d -> case d of
-        Def f t e -> do
-          let (vs, _, body) = case t of
+        Def f t0 e -> do
+          let t = M.findWithDefault t0 f defTys
+              (vs, _, body) = case t of
                 TForall vs' es' b -> (vs', es', b)
                 _ -> ([], [], t)
               env = Env sig M.empty M.empty (M.findWithDefault S.empty f groups) (M.fromList vs)
@@ -1253,6 +1259,37 @@ inferPrim env hint op a b = do
             Arith _ _ -> (ta, S.empty)
             Bits _ -> (ta, S.empty)
       pure (Prim op a' b', t, S.unions [ea, eb, extra], Nothing)
+
+-- | Upgrade leading arrows after a linear parameter in a top-level multi-arg def from -> to -o.
+linearizeDefTy :: M.Map String (Bool, [String], [(String, [Ty])]) -> Ty -> Term -> Ty
+linearizeDefTy dataMap t e = case t of
+  TForall vs es b -> TForall vs es (go (M.fromList vs) False b e)
+  _ -> go M.empty False t e
+  where
+    go tv seenLin ty tm = case (ty, unAt tm) of
+      (TFun p eff r, Lam _ _ b) ->
+        let mk = if seenLin then TLFun else TFun
+            seen' = seenLin || kindOfTy tv (content p) == Lin
+         in mk p eff (go tv seen' r b)
+      (TFun p eff r, LLam _ _ b) ->
+        let seen' = seenLin || kindOfTy tv (content p) == Lin
+         in TLFun p eff (go tv seen' r b)
+      (TLFun p eff r, Lam _ _ b) ->
+        let seen' = seenLin || kindOfTy tv (content p) == Lin
+         in TLFun p eff (go tv seen' r b)
+      (TLFun p eff r, LLam _ _ b) ->
+        let seen' = seenLin || kindOfTy tv (content p) == Lin
+         in TLFun p eff (go tv seen' r b)
+      _ -> ty
+    kindOfTy tv ty = case ty of
+      TLFun {} -> Lin
+      TBox a -> kindOfTy tv a
+      TPair a b | Lin `elem` [kindOfTy tv a, kindOfTy tv b] -> Lin
+      TVar a -> M.findWithDefault Lin a tv
+      TData d as
+        | Just (lin, _, _) <- M.lookup d dataMap
+        , lin || any ((== Lin) . kindOfTy tv) as -> Lin
+      _ -> Free
 
 -- | λ captures a linear value ⇒ λ°.
 linearize :: Env -> M.Map String Ty -> Term -> Term

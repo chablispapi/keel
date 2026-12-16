@@ -578,17 +578,18 @@ before elaboration (`checkRefs`):
    parameter or `var` (`NotAPlace` if `x` isn't a place, `NotMutable` if it's a `&` parameter).
    `f(&x)` requires a place of either kind.
 3. **No capture** (`PlaceCapture`). A λ, λ° or handler clause can't mention any place from
-   outside it. Its only places are its own reference parameter and the `var`s inside it.
+   outside it. Its only places are its own reference parameters and the `var`s inside it.
 4. **Handled expressions only read outer places** (`PlaceCapture`). Inside
    `handle e with …`, `e` may read places from outside but not assign or borrow them, because
    a handler could otherwise observe them mid-update.
 
-**Exclusivity holds by construction.** Every λ has one parameter, and a closure can't
-capture places (rule 3), so a function with a reference parameter must be applied to exactly
-one borrow, and nothing else in scope can reach that place during the call. Two `&mut` to the
-same variable in one call, or reading a place while a call mutates it, can't be written.
-Once functions take several parameters, this becomes an explicit rule (Hylo's law of
-exclusivity).
+5. **Exclusivity** (`AliasConflict`, Hylo's law of exclusivity). In one call `f a₁ … aₙ`, a
+   place borrowed `&mut x` in some aᵢ may not appear in any other aⱼ or in f: not as `&mut x`,
+   not as `&x`, and not read. `swap (&mut x) (&mut x)`, `f (&mut x) (&x)` and `f (&mut x) x`
+   are rejected; `swap (&mut x) (&mut y)` is fine.
+6. **No partial borrowing calls** (`RefEscape`). A `def` with reference parameters is applied
+   to all of its leading arrows up to the last reference parameter, so the borrow can't
+   escape into a closure.
 
 ### 3.3 Elaboration to λK₂
 
@@ -596,10 +597,13 @@ Types:
 
 ```
 ⟦&τ →ε σ⟧ = ⟦&mut τ →ε σ⟧ = ⟦τ⟧ →ε ⟦σ⟧ ⊗ ⟦τ⟧        (same for ⊸)
+⟦p₁ → … → pₙ →ε σ⟧ = ⟦p₁⟧ → … → ⟦pₙ⟧ →ε ⟦σ⟧ ⊗ (⟦τ₁⟧ ⊗ … ⊗ ⟦τₖ⟧)
 ```
 
-A function with a reference parameter returns its result *and* the final value of the
-parameter. `&` is elaborated like `&mut` (pass and return); the place rules forbid assigning
+A function with reference parameters returns its result *and* the final values of those
+parameters; in the second line, τ₁ … τₖ are the referenced types of the pᵢ that are `&τ` or
+`&mut τ`, in order, and the tuple nests to the right. The arrows are peeled together, so all
+k places are in scope in the body. `&` is elaborated like `&mut` (pass and return); the place rules forbid assigning
 it, so the returned value is the one passed in, and a later optimization can drop the copy.
 
 Terms are translated left to right, call-by-value, threading the **current name** of each
@@ -611,14 +615,18 @@ version:
 | `x := e; rest` | `let x#1 = e in rest[x ↦ x#1]` |
 | `var x = e in body` | `let x#1 = e in body[x ↦ x#1]` |
 | `f(&mut x); rest` | `let (r, x#2) = f x#1 in rest[x ↦ x#2]` (r is the call's value) |
+| `f (&mut x) (&y); rest` | `let (r, p) = f x#1 y#1 in let (x#2, y#2) = p in rest[x ↦ x#2, y ↦ y#2]` |
 | `λ(&mut x:τ). body` | `λ(x:τ). body'`, where `body'` ends in `(v, x#n)`: the value and the final version of x |
 | `e₁; e₂` | `let _ = e₁ in e₂` |
 
 Subterms that use no references are copied unchanged (with place reads renamed). When a
 later sibling needs elaboration, earlier values are let-bound first, so evaluation order is
-preserved. `if`/`case` branches each receive a copy of the rest of the computation. That is
-correct but can grow exponentially for nested mutating branches; join points fix it when it
-matters.
+preserved. An `if`/`case` is a join point: each branch ends in its value paired with the new
+versions of the outer places it changes, and the rest of the computation follows once, after
+`let (r, x#n) = if … in rest`. When the branch is a statement (`(if … then x := … else ()); rest`)
+and it changes exactly one place, the branches return that place's new version alone, so no
+pair is built and the code stays `!Alloc`. Output size is linear in the input
+(`test/syntax/multi-arg.kl` has 16 sequential mutating `if`s).
 
 Example (output of `elaborate`, names as generated):
 
@@ -716,8 +724,6 @@ the hand-written state-passing version produce the same value and the same outpu
 
 ### 3.7 Limitations and open questions
 
-- **One parameter per function.** A function can borrow only one place. `swap(&mut a, &mut b)`
-  needs n-ary functions in the core, and with them an explicit exclusivity rule (§3.2).
 - **`&` on linear values is weak.** `&` is pass-and-return, and reading a linear place moves
   it, so a function can only pass a `&Lin` value along, not inspect it. Non-consuming reads
   (for example, reading `Free` fields of a linear value) are future work.

@@ -13,7 +13,7 @@ def sendNums : i64 -> i64 -> Sender (List i64) ->{Thread, Panic, Diverge} Unit =
 def sumList : List i64 -> i64 ->{Panic} i64 =
   \xs acc. case xs of { Nil -> acc | Cons(x, rest) -> sumList (unbox rest) (acc + x) }
 
-def recvNums : Receiver (List i64) -> i64 -o{Thread, Panic, Diverge} i64 =
+def recvNums : Receiver (List i64) -> i64 ->{Thread, Panic, Diverge} i64 =
   \rx acc. case thread.recv rx of
     { None -> acc
     | Some(p) -> let (xs, rx2) = p in recvNums rx2 (acc + sumList xs 0) }
@@ -23,7 +23,7 @@ def sendTokens : i64 -> i64 -> Sender Token ->{Thread, Panic, Diverge} Unit =
     if i >= n then thread.close tx
     else sendTokens (i + 1) n (thread.send tx (Tok(i)))
 
-def recvTokens : Receiver Token -> i64 -o{Thread, Panic, Diverge} i64 =
+def recvTokens : Receiver Token -> i64 ->{Thread, Panic, Diverge} i64 =
   \rx acc. case thread.recv rx of
     { None -> acc
     | Some(p) -> let (tok, rx2) = p in recvTokens rx2 (acc + spend tok) }

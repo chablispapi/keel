@@ -1,0 +1,3 @@
+-- Exclusivity: a place cannot be mutably borrowed twice in the same call.
+def swap : &mut i64 -> &mut i64 -> Unit = \&mut a &mut b. let t = a in a := b; b := t
+main = var x = 1 in swap (&mut x) (&mut x); x

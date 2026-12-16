@@ -498,8 +498,35 @@ implicitAlloc (Program decls main) = Program (map decl decls) (term main)
       Data lin n ps cs -> Data lin n ps [(c, map ty fs) | (c, fs) <- cs]
       Codata n ps os -> Codata n ps [(o, ty t) | (o, t) <- os]
       Effect l os -> Effect l [(o, ty a, ty r) | (o, a, r) <- os]
-      Def f t e -> Def f (ty t) (term e)
+      Def f t e -> Def f (defTy (lamCount e) t) (term e)
       _ -> d
+    lamCount tm = case tm of
+      At _ x -> lamCount x
+      Lam _ _ b -> 1 + lamCount b
+      LLam _ _ b -> 1 + lamCount b
+      _ -> 0 :: Int
+    -- When a multi-parameter def's final parameter arrow says !Alloc, allow !Alloc on its
+    -- earlier leading arrows too (full calls never build intermediate closures; partial calls
+    -- still charge Alloc via the returned closure type).
+    defTy n t = case t of
+      TForall vs es b -> TForall vs es (defBody n b)
+      _ -> defBody n t
+    defBody n b =
+      let finalNoAlloc = n > 1 && nthArrowHasNoAlloc n b
+       in go 1 finalNoAlloc b
+      where
+        nthArrowHasNoAlloc k x = case x of
+          TFun _ e r -> if k == 1 then noAlloc `S.member` e else nthArrowHasNoAlloc (k - 1) r
+          TLFun _ e r -> if k == 1 then noAlloc `S.member` e else nthArrowHasNoAlloc (k - 1) r
+          _ -> False
+        go i allowEarly x = case x of
+          TFun a e r ->
+            let e' = if allowEarly && i < n && noAlloc `S.member` e then S.insert allocE (S.delete noAlloc e) else row e
+             in TFun (ty a) e' (go (i + 1) allowEarly r)
+          TLFun a e r ->
+            let e' = if allowEarly && i < n && noAlloc `S.member` e then S.insert allocE (S.delete noAlloc e) else row e
+             in TLFun (ty a) e' (go (i + 1) allowEarly r)
+          _ -> ty x
     term tm = descend term $ case tm of
       Lam x t b -> Lam x (ty t) b
       LLam x t b -> LLam x (ty t) b

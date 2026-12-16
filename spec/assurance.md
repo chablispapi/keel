@@ -115,6 +115,70 @@ checker report the overflow.
 test fills the stack with a canary pattern and checks the high-water mark it reaches against the
 printed bound, on RV32 and RV64.
 
+### Step 2b: recursion bounded by a range-typed fuel parameter (sketch)
+
+Step 2 bounds the stack by forbidding recursion. This step allows recursion that a range type
+bounds: termination comes from a guard, and depth comes from the interval.
+
+```
+type Fuel = u8 in 0 .. 16
+
+-- Not a tail call (the +% 1 runs after it), so it really uses stack: at most 17 frames.
+def descend : Fuel -> i64 ->{!Alloc, !Recurse} i64 = \d x.
+  if d < 1 then x else descend (d - 1) (x / 2) +% 1
+```
+
+- **The shape.** A recursive group is *fuel-decreasing* when each member f has a parameter
+  position i_f, of integer type, such that every reference to a member g inside f is:
+  - a call `g a₀ … aₙ` with n ≥ i_g;
+  - whose argument a_{i_g} is `p - k` or `p -% k`, where p is f's parameter i_f (never an
+    assigned `var`) and k is a literal ≥ 1;
+  - placed in the `else` branch of a guard `if p < c then … else …`, with c a literal, at any
+    depth inside that branch.
+
+  As in §2.4 a reference that isn't such a call fails the shape (`twice f k` still diverges). A
+  group uses the structural rule or this one, not a mix of both, and there are no lexicographic
+  orders.
+- **Termination (Core, no ranges needed).** Under the guard p ≥ c, so each call's argument is
+  either strictly smaller and still ≥ c − k, or overflows and panics. A chain of calls is
+  therefore finite for any integer type, signed or not. `Termination.hs` accepts the shape, and
+  the group loses `Diverge`. This works for plain `u64` too, so `f (n - 1)` on an integer stops
+  diverging when it is guarded. It runs in inference and in the Core checker alike: the shape
+  survives elaboration, with `-` turned into `-%` when proven safe.
+- **No `Panic` (inference only).** This is the one refinement inference learns from a branch, and
+  only in this shape: in the `else` branch of `if p < c` with p : R = ι in lo .. hi, p has the
+  interval max(lo, c) .. hi. So `p - k` lies in max(lo, c) − k .. hi − k, and it has no `Panic`
+  when that interval fits ι. Passing it to g needs it to fit g's parameter type, which holds
+  without a conversion when max(lo, c) − k ≥ lo, that is c ≥ lo + k. Otherwise the call needs a
+  checked `as R` and gets `Panic` back.
+- **Depth bound.** Inference records, for each fuel-decreasing group, the fuel interval
+  lo .. hi, the guard c and the smallest decrement k_min. A chain from any entry makes at most
+  N = ⌊(hi − c) / k_min⌋ + 1 recursive calls (0 if hi < c), so it uses at most N + 1 frames. With
+  no range type, lo .. hi is ι's full interval: still finite, and useless for a stack, which is
+  correct.
+- **`Recurse` becomes "bounded".** References inside a fuel-decreasing group don't carry
+  `Recurse`, so `!Recurse` now means "statically bounded stack" rather than "acyclic".
+  `keelc stack` charges such a group (N + 1) × (its largest member frame), plus the deepest call
+  out of any member. The stack-fit check from Step 2 is the gate: a fuel-decreasing `u64` group in
+  an `interrupt` passes the type checker and then fails because 2⁶⁴ frames don't fit the
+  reserved stack. The message must say so, naming the group and its N.
+- **What it doesn't cover.** Structural recursion over `List` and `Box` data stays `Recurse`,
+  because nothing in the type bounds a list's length. Code that has to walk unbounded data in
+  bounded stack threads a `Fuel` argument beside the data and returns a "fuel ran out" result.
+  That makes the cutoff explicit and part of the type.
+- **Error messages.** Give the recursive call that broke the shape and why: `descend x (d - 1)`
+  passes the fuel in the wrong position; the call is not under `if d < c`; or `d - 2` on
+  0 .. 16 under `if d < 1` reaches −1 (needs `c ≥ lo + k`, here `if d < 2`). Add them to the
+  skill's table.
+- **Files:** `Termination.hs` (the shape, beside `walk`), inference (the guarded interval and
+  the recorded bound), `keelc stack`, `spec/core.md` §2.4 (the second terminating shape, which
+  needs a short Agda lemma: a guarded decreasing integer is well-founded), `spec/surface.md`.
+
+**Done when:** `test/assurance/fuel.kl` (`descend` above, plus a bounded tree search that
+threads `Fuel`) type-checks as `!Alloc, !Recurse` with no `Panic` or `Diverge`; `keelc stack`
+prints 17 × the frame size of `descend`; the QEMU canary test confirms it; and widening `Fuel`
+to `u64` makes the interrupt stack-fit check fail with the group's N.
+
 ### Step 3: prioritized tasks with ceiling locks (Ravenscar / RTIC on Keel)
 
 This replaces the single handler with tasks, keeping the old form as sugar.

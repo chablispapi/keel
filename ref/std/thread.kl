@@ -16,7 +16,7 @@ def join : forall a. Task a ->{Thread} a =
 def channel : forall a. Unit ->{Thread} (Sender a, Receiver a) =
   \u. chanNew u
 
-def send : forall a. Sender a -> a -o{Thread} Sender a =
+def send : forall a. Sender a -> a ->{Thread} Sender a =
   \tx v. chanSend tx v
 
 def close : forall a. Sender a ->{Thread} Unit =

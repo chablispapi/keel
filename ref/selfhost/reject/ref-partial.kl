@@ -1,0 +1,3 @@
+-- Partial application of a function with reference parameters is rejected.
+def swap : &mut i64 -> &mut i64 -> Unit = \&mut a &mut b. let t = a in a := b; b := t
+main = var x = 1 in let g = swap (&mut x) in x

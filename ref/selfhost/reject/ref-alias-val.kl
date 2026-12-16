@@ -1,0 +1,3 @@
+-- Exclusivity: a place cannot be read while mutably borrowed in the same call.
+def addVal : &mut i64 -> i64 ->{Panic} Unit = \&mut a b. a := a + b
+main = var x = 1 in addVal (&mut x) x; x
