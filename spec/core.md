@@ -1071,6 +1071,17 @@ be lifted by the optimizer, yet both count. Because the optimizer's output is ch
 an optimization that introduced an allocation into code without `Alloc` would be a type
 error. The surface language writes `Alloc` implicitly (`spec/surface.md`).
 
+**Recurse.** A built-in label with no operations, not handleable, that `main` may leave
+unhandled, like `Alloc`. It marks code whose stack use may have no bound. While checking a
+definition f in a recursive group G (§2.4), a reference to a member of G has effect `{Recurse}`,
+unless every reference to G in f's body is a call of f itself with all its parameters
+(its leading λs) in tail position: the body under them, the branches of an `if` or `case` in
+tail position, and the body of a `let` or the second term of `e; e` in tail position. Those
+compile to jumps. A function type without `Recurse` on its last arrow therefore has an acyclic
+call graph below it, apart from such loops, and a finite worst-case stack: `keelc stack` reads
+the bound off the code the back end emits (`ref/src/Keel/Stack.hs`). `def interrupt` must be
+`!Recurse`. The surface language writes `Recurse` implicitly, like `Alloc`.
+
 **Cells.** A declaration `cell c : ι [n] = v` reserves word slots in one static area, in
 declaration order: one slot, or n for an array, each starting as v. The built-in label
 `Shared` has two operations, `%cellLoad : usize ⇒ usize` and `%cellStore : usize ⊗ usize ⇒

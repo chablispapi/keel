@@ -115,6 +115,31 @@ checker report the overflow.
 test fills the stack with a canary pattern and checks the high-water mark it reaches against the
 printed bound, on RV32 and RV64.
 
+**Status:** Implemented in `ref/src/Keel/{Syntax,Check,Infer,Stack}.hs`, `ref/app/keelc.hs` and
+`ref/selfhost/{sym,checker}.kl`. Differences from the plan above:
+- **Bounds come from the assembly.** `Keel.Stack` reads the RISC-V code the back end emits, so
+  the frames are the ones that run, runtime routines included, and no back end had to
+  report its frames. A function's frame is the sum of its `sp` decrements, which over-counts
+  when two paths each push. AArch64 and x86-64 have no bounds yet; interrupts exist only on
+  RISC-V.
+- **Allocating code has no bound.** `_keel_drop` descends into nested blocks with a push per
+  level, and a decrement of `sp` inside a loop leaves no bound. Code whose type lacks `Alloc`
+  never holds a block, so the allocator and `_keel_drop` count as nothing under it: always
+  for the interrupt, for `main` when its effects lack `Alloc`, and for `!Alloc` definitions.
+- **Not every tail call is a jump.** The checker's tail rule is the language's; a back end
+  may still emit a real call (when the function drops an owned parameter after it). Then
+  `keelc stack` reports the recursion the checker allowed.
+- **Handler clauses.** `_keel_perform`'s indirect call runs a clause of an enclosing `handle`.
+  It isn't counted: the trap entry clears the handler list, so it never runs inside the
+  interrupt.
+- **No canary fill.** QEMU starts with RAM zeroed and nothing clears the stack, so the runtime
+  takes the lowest nonzero stack word as the high-water mark, printed as `stack=N` on the
+  `keel-stats` line. Zero words at the bottom of the deepest frame go unseen. Every firmware
+  test on QEMU checks `N` ≤ main's bound plus the interrupt's, when both exist. For
+  `test/firmware/interrupt.kl` (whose sum is `!Alloc, !Recurse`, so `main` has a bound too):
+  RV64 measured 328 against a bound of 496 bytes, RV32 328 against 464.
+- `selfhost/reject/recurse-interrupt.kl` is the rejected handler.
+
 ### Step 2b: recursion bounded by a range-typed fuel parameter (sketch)
 
 Step 2 bounds the stack by forbidding recursion. This step allows recursion that a range type

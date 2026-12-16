@@ -9,14 +9,14 @@ def mtime : usize = 0x0200_BFF8
 def mtimecmp : usize = 0x0200_4000
 def uartScratch : usize = 0x1000_0007
 
-def rearm : Unit ->{MMIO, Panic, !Alloc} Unit =
+def rearm : Unit ->{MMIO, Panic, !Alloc, !Recurse} Unit =
   \u. write32(mtimecmp + 4, 0); write32(mtimecmp, read32(mtime) + 1000)
 
-def interrupt : usize ->{MMIO, Panic, !Alloc} Unit =
+def interrupt : usize ->{MMIO, Panic, !Alloc, !Recurse} Unit =
   \cause. let n = read8(uartScratch) in
     (if n < 255 then write8(uartScratch, n + 1) else ()); rearm ()
 
-def sumTo : i64 -> i64 -> i64 ->{Panic, Diverge} i64 =
+def sumTo : i64 -> i64 -> i64 ->{Panic, Diverge, !Alloc, !Recurse} i64 =
   \i n acc. if i > n then acc else sumTo (i + 1) n (acc + i)
 
 main = write8(uartScratch, 0); rearm (); csrSet(mie, 0x80); csrSet(mstatus, 0x8);

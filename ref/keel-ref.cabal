@@ -16,7 +16,7 @@ library
   hs-source-dirs:  src
   exposed-modules: Keel.Syntax, Keel.Check, Keel.Eval, Keel.Elab, Keel.Mono, Keel.Lower, Keel.AArch64,
                    Keel.AArch64.Encode, Keel.MachO,
-                   Keel.Infer, Keel.Parser, Keel.RiscV, Keel.Toolchain, Keel.Opt, Keel.Range, Keel.Fold, Keel.X86, Keel.Prelude, Keel.Modules, Keel.Termination,
+                   Keel.Infer, Keel.Parser, Keel.RiscV, Keel.Stack, Keel.Toolchain, Keel.Opt, Keel.Range, Keel.Fold, Keel.X86, Keel.Prelude, Keel.Modules, Keel.Termination,
                    Keel.Lsp, Keel.Asm, Keel.Runtime, Keel.ParRuntime, Keel.Par
   other-modules:   Paths_keel_ref
   autogen-modules: Paths_keel_ref

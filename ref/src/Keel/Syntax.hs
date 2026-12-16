@@ -445,7 +445,9 @@ prettyTy t = case t of
 
 -- | An arrow's row as the surface writes it: Alloc is implied, its absence is @!Alloc@.
 prettyRow :: Eff -> String
-prettyRow e = prettyEff (if allocE `S.member` e then S.delete allocE e else S.insert ('!' : allocE) e)
+prettyRow e = prettyEff (flipImplied recurseE (flipImplied allocE e))
+  where
+    flipImplied l r = if l `S.member` r then S.delete l r else S.insert ('!' : l) r
 
 prettyEff :: Eff -> String
 prettyEff e
@@ -485,6 +487,10 @@ hartE = "Hart"
 panicE = "Panic"
 divergeE = "Diverge"
 allocE = "Alloc"
+
+-- | §5: may use stack beyond a fixed bound (recursion). Implied on every arrow, like Alloc.
+recurseE :: String
+recurseE = "Recurse"
 
 -- | A record is a data type with one constructor, named like the type, whose fields have
 -- names (spec/surface.md). This adds that data type next to each 'Record', which stays for
@@ -556,7 +562,9 @@ implicitAlloc :: Program -> Program
 implicitAlloc (Program decls main) = Program (map decl decls) (term main)
   where
     noAlloc = '!' : allocE
-    row e = if noAlloc `S.member` e then S.delete noAlloc e else S.insert allocE e
+    row e = recurseRow (if noAlloc `S.member` e then S.delete noAlloc e else S.insert allocE e)
+    noRecurse = '!' : recurseE
+    recurseRow e = if noRecurse `S.member` e then S.delete noRecurse e else S.insert recurseE e
     decl d = case d of
       Data lin n ps cs -> Data lin n ps [(c, map ty fs) | (c, fs) <- cs]
       Codata n ps os -> Codata n ps [(o, ty t) | (o, t) <- os]
@@ -584,10 +592,10 @@ implicitAlloc (Program decls main) = Program (map decl decls) (term main)
           _ -> False
         go i allowEarly x = case x of
           TFun a e r ->
-            let e' = if allowEarly && i < n && noAlloc `S.member` e then S.insert allocE (S.delete noAlloc e) else row e
+            let e' = if allowEarly && i < n && noAlloc `S.member` e then recurseRow (S.insert allocE (S.delete noAlloc e)) else row e
              in TFun (ty a) e' (go (i + 1) allowEarly r)
           TLFun a e r ->
-            let e' = if allowEarly && i < n && noAlloc `S.member` e then S.insert allocE (S.delete noAlloc e) else row e
+            let e' = if allowEarly && i < n && noAlloc `S.member` e then recurseRow (S.insert allocE (S.delete noAlloc e)) else row e
              in TLFun (ty a) e' (go (i + 1) allowEarly r)
           _ -> ty x
     term tm = descend term $ case tm of

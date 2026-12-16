@@ -14,6 +14,11 @@
 -- >                                RISC-V cores) and load it with picotool; the board must be
 -- >                                in BOOTSEL mode
 --
+-- > keelc stack [FILE.kl] [--target riscv32|rp2350]
+-- >                                worst-case stack use of main, def interrupt and every
+-- >                                !Recurse definition, on RISC-V ("Keel.Stack"); fails if
+-- >                                main and an interrupt together may overflow the stack
+--
 -- @run@ takes --target too: usize is u32 for riscv32 and rp2350, u64 otherwise.
 -- > keelc lsp                      the language server, over stdin/stdout ("Keel.Lsp")
 --
@@ -38,8 +43,10 @@ import Keel.Modules (loadModules)
 import Keel.Mono (compileFromMonoWith, typecheckWithOpts)
 import Keel.X86 (compileX86Mono, linkCommand)
 import System.Info qualified as Info
-import Keel.RiscV (Board (..), compileRiscVMonoFor)
-import Keel.Syntax (Eff, Program, Ty, prettyEff, prettyTy)
+import Keel.RiscV (Board (..), compileRiscVMonoFor, stackBytes)
+import Keel.Stack (Bound (..), labelNames, stackBounds)
+import Keel.Syntax (Decl (..), Eff, Program (..), Ty (..), allocE, interruptDef, prettyEff, prettyTy, recurseE)
+import Data.Set qualified as S
 import Keel.Toolchain (buildNative, buildNativeObj, buildRiscV, findRiscVTools, qemuArgs, qemuFor, RiscVTools)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, findExecutable, makeAbsolute)
 import System.Environment (getArgs)
@@ -52,7 +59,7 @@ usage :: String
 usage =
   unlines
     [ "usage: keelc new NAME"
-    , "       keelc (check | run | asm | qemu | flash) [FILE.kl] [-O0] [--verify-ir]"
+    , "       keelc (check | run | asm | qemu | flash | stack) [FILE.kl] [-O0] [--verify-ir]"
     , "       keelc build [FILE.kl] [-o OUT] [--target native|riscv64|riscv32|rp2350|x86_64] [-g] [-O0] [--verify-ir]"
     , "       keelc lsp"
     , "Without FILE.kl, keelc uses keel.project in the current directory."
@@ -70,7 +77,7 @@ main = do
   case args of
     ["new", name] -> newProject name
     ["lsp"] -> serve stdin stdout
-    cmd : rest | cmd `elem` ["check", "run", "asm", "qemu", "flash", "build"] -> do
+    cmd : rest | cmd `elem` ["check", "run", "asm", "qemu", "flash", "build", "stack"] -> do
       job <- jobFor rest
       case cmd of
         "check" -> do
@@ -99,6 +106,7 @@ main = do
           (tools, elf) <- buildRv (Virt xlen) (jobOpt job) (jobVerify job) (jobEntry job) (jobOut job)
           -- The terminal is the UART, both ways: firmware can read what you type (Ctrl-A x quits).
           exitWith =<< rawSystem (qemuFor tools xlen) (qemuArgs elf)
+        "stack" -> stackReport job
         "flash" -> do
           (_, elf) <- buildRv Pico2 (jobOpt job) (jobVerify job) (jobEntry job) (jobOut job)
           picotool <- maybe (die "flashing needs picotool: brew install picotool") pure =<< findExecutable "picotool"
@@ -249,6 +257,59 @@ buildRv board opt verify f out = do
   elf <- orDie =<< buildRiscV tools board out asm
   hPutStrLn stderr ("built " ++ elf ++ (case board of Virt n -> " (RV" ++ show n ++ ", QEMU virt)"; Pico2 -> " (RP2350, RISC-V)"))
   pure (tools, elf)
+
+-- | keelc stack: bounds from the RISC-V assembly ("Keel.Stack"), for main, def interrupt (with
+-- the trap entry's frame) and every !Recurse definition the optimizer kept as a function.
+stackReport :: Job -> IO ()
+stackReport job = do
+  let board = case jobTarget job of
+        RiscV32 -> Virt 32
+        RP2350 -> Pico2
+        _ -> Virt 64
+  (sources, mono, t0, eff0) <- loadChecked (jobVerify job) (jobEntry job)
+  (optProg@(Program decls _), t, _) <- orDie (showErr sources (compileFromMonoWith False (jobOpt job) (jobVerify job) mono t0 eff0))
+  asm <- orDie (compileRiscVMonoFor board optProg t)
+  -- Code without Alloc never runs the allocator or _keel_drop ("Keel.Stack").
+  let withAlloc = stackBounds False asm
+      noAlloc = stackBounds True asm
+      boundsFor e = if allocE `S.member` e then withAlloc else noAlloc
+      labels = labelNames asm
+      byLabel = M.fromList [(l, n) | (n, l) <- M.toList labels]
+      named l = M.findWithDefault l l byLabel
+      noRecurse = [(f, lastRow ty) | Def f ty _ <- decls, f /= interruptDef, recurseE `S.notMember` lastRow ty]
+      shown b = case b of
+        Bytes n p -> show n ++ "  " ++ foldr1 (\a c -> a ++ " → " ++ c) (map named p)
+        Unbounded why -> "unbounded: " ++ why
+      at' bs l = M.findWithDefault (Unbounded (l ++ " is missing")) l bs
+      stack = stackBytes board
+  putStrLn ("stack bounds in bytes, " ++ (case board of Virt n -> "RV" ++ show n; Pico2 -> "RP2350") ++ " (a handler's clauses count where its handle is):")
+  forM_ noRecurse $ \(f, e) -> forM_ (M.lookup f labels) $ \l -> putStrLn ("  " ++ f ++ ": " ++ shown (at' (boundsFor e) l))
+  let mainB = at' (boundsFor eff0) "_kf_main"
+  putStrLn ("  main: " ++ shown mainB)
+  irq <- case M.lookup interruptDef labels of
+    Nothing -> pure (Just 0)
+    Just _ -> do
+      let b = at' noAlloc "_keel_trap"
+      putStrLn ("  interrupt, with the trap entry: " ++ shown b)
+      pure (case b of Bytes n _ -> Just n; _ -> Nothing)
+  case (mainB, irq) of
+    (_, Nothing) -> die "def interrupt has no stack bound"
+    (Bytes m _, Just i)
+      | toInteger (m + i) > stack -> die ("main and an interrupt may use " ++ show (m + i) ++ " bytes, more than the " ++ show stack ++ "-byte stack")
+      | otherwise -> putStrLn ("main and an interrupt: " ++ show (m + i) ++ " of " ++ show stack ++ " bytes")
+    (Unbounded _, Just i)
+      | toInteger i > stack -> die ("an interrupt may use " ++ show i ++ " bytes, more than the " ++ show stack ++ "-byte stack")
+      | otherwise -> putStrLn ("main has no bound, so only the interrupt is checked: " ++ show i ++ " of " ++ show stack ++ " bytes")
+  where
+    lastRow ty = case ty of
+      TForall _ _ b -> lastRow b
+      TFun _ e r -> if isArrow r then lastRow r else e
+      TLFun _ e r -> if isArrow r then lastRow r else e
+      _ -> S.singleton recurseE
+    isArrow ty = case ty of
+      TFun {} -> True
+      TLFun {} -> True
+      _ -> False
 
 -- | @file:line:col: error [Kind]: message@, then the source line with a caret under the column.
 showErr :: M.Map FilePath String -> Either TypeError a -> Either String a

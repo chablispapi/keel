@@ -5,7 +5,7 @@ data Rx = Byte(u8) | Tick(u32, i8) | Stop
 
 queue rx : [Rx; 4]
 
-def interrupt : usize ->{Shared, !Alloc} Unit =
+def interrupt : usize ->{Shared, !Alloc, !Recurse} Unit =
   \cause. if cause == 0 then post(rx, Stop)
     else if cause < 256 then post(rx, Byte(cause as u8))
     else post(rx, Tick(cause as u32, -2))

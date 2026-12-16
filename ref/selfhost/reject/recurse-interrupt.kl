@@ -1,0 +1,7 @@
+-- def interrupt must be !Recurse, and so must everything it calls: count recurses, though not
+-- as a tail call, so its stack depth has no bound.
+def count : u32 ->{Panic, Diverge} u32 = \n. if n == 0 then 0 else 1 + count (n - 1)
+
+def interrupt : usize ->{Panic, Diverge, !Alloc, !Recurse} Unit = \c. let k = count 3 in ()
+
+main = 0

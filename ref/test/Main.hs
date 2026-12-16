@@ -65,7 +65,7 @@ positionCases =
   , ("position: !Alloc calling an allocating function", "def g : i64 -> i64 = \\n. n\ndef f : i64 ->{!Alloc} i64 = \\n. g n\nmain = f 1\n", EffectMismatch, (2, 30))
   , ("position: !Alloc and a partial application", "def add : i64 -> i64 ->{Panic, !Alloc} i64 = \\a b. a + b\ndef f : i64 ->{Panic, !Alloc} i64 = \\n. let h = add n in h 1\nmain = f 1\n", EffectMismatch, (2, 49))
   , ("position: an interrupt handler that may allocate", "def interrupt : usize -> Unit = \\c. ()\nmain = 0\n", Mismatch, (1, 33))
-  , ("position: an interrupt handler with effects main lacks", "def interrupt : usize ->{IO, !Alloc} Unit = \\c. out(1)\nmain = 0\n", Unhandled, (1, 45))
+  , ("position: an interrupt handler with effects main lacks", "def interrupt : usize ->{IO, !Alloc, !Recurse} Unit = \\c. out(1)\nmain = 0\n", Unhandled, (1, 55))
   , ( "position: a handler that would catch its caller's operations"
     , unlines
         [ "effect Log { log : i64 => Unit }"

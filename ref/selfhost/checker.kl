@@ -176,7 +176,8 @@ def substEff : map.Map u32 (List u32) -> List u32 ->{Diverge} List u32 =
 
 -- Keel.Syntax.implicitAlloc: a written row allows Alloc unless it says !Alloc.
 def rowAlloc : List u32 -> List u32 =
-  \e. if elem (sNoAlloc ()) e then sDelete (sNoAlloc ()) e else sInsert (sAlloc ()) e
+  \e. let e2 = if elem (sNoAlloc ()) e then sDelete (sNoAlloc ()) e else sInsert (sAlloc ()) e in
+      if elem (sNoRecurse ()) e2 then sDelete (sNoRecurse ()) e2 else sInsert (sRecurse ()) e2
 
 def allocTy : Ty ->{Diverge} Ty =
   \t. case t of
@@ -215,7 +216,8 @@ def paren : SymTab -> Ty ->{Diverge, Panic} Array u8 =
     | _ -> showTy tab t }
 
 def showRow : SymTab -> List u32 ->{Diverge, Panic} Array u8 =
-  \tab e. showSet tab (if elem (sAlloc ()) e then sDelete (sAlloc ()) e else sInsert (sNoAlloc ()) e)
+  \tab e. let e2 = if elem (sAlloc ()) e then sDelete (sAlloc ()) e else sInsert (sNoAlloc ()) e in
+    showSet tab (if elem (sRecurse ()) e2 then sDelete (sRecurse ()) e2 else sInsert (sNoRecurse ()) e2)
 
 -- Errors -------------------------------------------------------------------------------------
 
@@ -259,7 +261,8 @@ def orErr : Option (Array u8) -> Option (Array u8) -> Option (Array u8) =
 -- Sig(data ↦ (linear?, (params, constructors)), constructor ↦ (fields, data), def ↦ type,
 -- effect ↦ operations (Ctor(op, [argument, result])), operation ↦ (effect, (argument, result)),
 -- type variables in scope ↦ linear?, effect variables in scope, λ definition ↦ arity,
--- codata ↦ (params, observations as Ctor(o, [type])), symbols, record ↦ fields as Ctor(f, [type])).
+-- codata ↦ (params, observations as Ctor(o, [type])), symbols, record ↦ fields as Ctor(f, [type]),
+-- the names whose references are Recurse in the definition being checked).
 data Sig = Sig(
   map.Map u32 (Bool, (List u32, List Ctor)),
   map.Map u32 (List Ty, u32),
@@ -271,26 +274,31 @@ data Sig = Sig(
   map.Map u32 i64,
   map.Map u32 (List u32, List Ctor),
   SymTab,
-  map.Map u32 (List Ctor))
+  map.Map u32 (List Ctor),
+  List u32)
 
-def sigRecords : Sig -> map.Map u32 (List Ctor) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) -> rc }
+def sigRecords : Sig -> map.Map u32 (List Ctor) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc, gr) -> rc }
 
 def recordsOf : List Decl ->{Diverge} List (u32, List Ctor) =
   \ds. concatMap (\d. case d of { DRecord(lin, n, ps, fs) -> Cons((n, fs), box Nil) | _ -> Nil }) ds
 
-def sigData : Sig -> map.Map u32 (Bool, (List u32, List Ctor)) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) -> d }
-def sigCons : Sig -> map.Map u32 (List Ty, u32) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) -> c }
-def sigDefs : Sig -> map.Map u32 Ty = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) -> f }
-def sigEffs : Sig -> map.Map u32 (List Ctor) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) -> e }
-def sigOps : Sig -> map.Map u32 (u32, (Ty, Ty)) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) -> o }
-def sigTv : Sig -> map.Map u32 Bool = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) -> tv }
-def sigEv : Sig -> List u32 = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) -> ev }
-def sigArity : Sig -> map.Map u32 i64 = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) -> ar }
-def sigCodata : Sig -> map.Map u32 (List u32, List Ctor) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) -> co }
-def sigTab : Sig -> SymTab = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) -> tb }
+def sigData : Sig -> map.Map u32 (Bool, (List u32, List Ctor)) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc, gr) -> d }
+def sigCons : Sig -> map.Map u32 (List Ty, u32) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc, gr) -> c }
+def sigDefs : Sig -> map.Map u32 Ty = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc, gr) -> f }
+def sigEffs : Sig -> map.Map u32 (List Ctor) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc, gr) -> e }
+def sigOps : Sig -> map.Map u32 (u32, (Ty, Ty)) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc, gr) -> o }
+def sigTv : Sig -> map.Map u32 Bool = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc, gr) -> tv }
+def sigEv : Sig -> List u32 = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc, gr) -> ev }
+def sigArity : Sig -> map.Map u32 i64 = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc, gr) -> ar }
+def sigCodata : Sig -> map.Map u32 (List u32, List Ctor) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc, gr) -> co }
+def sigTab : Sig -> SymTab = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc, gr) -> tb }
+def sigGroup : Sig -> List u32 = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc, gr) -> gr }
+
+def withGroup : List u32 -> Sig -> Sig =
+  \gr s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc, gr0) -> Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc, gr) }
 
 def withVars : map.Map u32 Bool -> List u32 -> Sig -> Sig =
-  \tv ev s. case s of { Sig(d, c, f, e, o, tv0, ev0, ar, co, tb, rc) -> Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) }
+  \tv ev s. case s of { Sig(d, c, f, e, o, tv0, ev0, ar, co, tb, rc, gr) -> Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc, gr) }
 
 def ty1 : Ty -> List Ty = \t. Cons(t, box Nil)
 def ty2 : Ty -> Ty -> List Ty = \a b. Cons(a, box Cons(b, box Nil))
@@ -410,7 +418,7 @@ def wfEff : Sig -> List u32 ->{Diverge, Panic} Option (Array u8) =
   \s e. case e of
     { Nil -> None
     | Cons(l, rest) ->
-        if has l (sigEffs s) || elem l (Cons(sThread (), box Cons(sPanic (), box Cons(sDiverge (), box Cons(sAlloc (), box Nil))))) || elem l (sigEv s)
+        if has l (sigEffs s) || elem l (Cons(sThread (), box Cons(sPanic (), box Cons(sDiverge (), box Cons(sAlloc (), box Cons(sRecurse (), box Nil)))))) || elem l (sigEv s)
         then wfEff s (unbox rest)
         else Some(errLine "Unbound" (string.concat "effect " (symStr (sigTab s) l))) }
 
@@ -445,7 +453,7 @@ def buildSigOnly : SymTab -> List Decl ->{Diverge, Panic} Sig =
                 map (\o. case o of { Ctor(op, ar) -> (op, (l, (nth 0 ar, nth 1 ar))) }) os) effs in
     let arities = concatMap (\d. case d of { DDef(f, t, e) -> if arity e > 0 then Cons((f, arity e), box Nil) else Nil | _ -> Nil }) decls in
     let codatas = concatMap (\d. case d of { DCodata(n, ps, os) -> Cons((n, (ps, os)), box Nil) | _ -> Nil }) decls in
-    Sig(fromPairs datas, fromPairs cons, fromPairs defs, fromPairs effs, fromPairs ops, map.Tip, Nil, fromPairs arities, fromPairs codatas, tab, fromPairs (recordsOf decls))
+    Sig(fromPairs datas, fromPairs cons, fromPairs defs, fromPairs effs, fromPairs ops, map.Tip, Nil, fromPairs arities, fromPairs codatas, tab, fromPairs (recordsOf decls), Nil)
 
 -- Keel.Check.buildSig: the signature of the declarations (with Option and Array), and the
 -- first error in them.
@@ -461,14 +469,14 @@ def buildSig : SymTab -> List Decl ->{Diverge, Panic} (Sig, Option (Array u8)) =
                 map (\o. case o of { Ctor(op, ar) -> (op, (l, (nth 0 ar, nth 1 ar))) }) os) effs in
     let arities = concatMap (\d. case d of { DDef(f, t, e) -> if arity e > 0 then Cons((f, arity e), box Nil) else Nil | _ -> Nil }) decls in
     let codatas = concatMap (\d. case d of { DCodata(n, ps, os) -> Cons((n, (ps, os)), box Nil) | _ -> Nil }) decls in
-    let s = Sig(fromPairs datas, fromPairs cons, fromPairs defs, fromPairs effs, fromPairs ops, map.Tip, Nil, fromPairs arities, fromPairs codatas, tab, fromPairs (recordsOf decls)) in
+    let s = Sig(fromPairs datas, fromPairs cons, fromPairs defs, fromPairs effs, fromPairs ops, map.Tip, Nil, fromPairs arities, fromPairs codatas, tab, fromPairs (recordsOf decls), Nil) in
     let types = append (map fst datas) (map fst codatas) in
     let inDecl = \ps. withVars (fromPairs (map (\p. (p, false)) ps)) Nil s in
     let err =
       orErr (unique "type" types)
       (orErr (unique "constructor" (map fst cons))
       (orErr (unique "def" (map fst defs))
-      (orErr (unique "effect" (append (map fst effs) (Cons(sThread (), box Cons(sPanic (), box Cons(sDiverge (), box Cons(sAlloc (), box Nil)))))))
+      (orErr (unique "effect" (append (map fst effs) (Cons(sThread (), box Cons(sPanic (), box Cons(sDiverge (), box Cons(sAlloc (), box Cons(sRecurse (), box Nil))))))))
       (orErr (unique "operation" (map fst ops))
       (orErr (firstErr (\d. let (n, po) = d in let (ps, os) = po in unique "observation" (map ctorName os)) codatas)
       (orErr (firstErr (\d. let (n, info) = d in let (lin, pc) = info in let (ps, cs) = pc in unique "type parameter" ps) datas)
@@ -963,7 +971,7 @@ def infer : St -> Env -> Term ->{Diverge, Panic} R =
     | ELam(x, t, b) ->
         let (t2, st) = fill st (allocTy t) in
         let (x2, es) = binder st env x (content t2) in let (env2, st) = es in
-        (case infer st env2 (unbox b) of { R(b2, tb, eb, st) -> R(ELam(x2, t2, box b2), TFun(box t2, sInsert (sAlloc ()) eb, box tb), Nil, st) })
+        (case infer st env2 (unbox b) of { R(b2, tb, eb, st) -> R(ELam(x2, t2, box b2), TFun(box t2, sInsert (sRecurse ()) (sInsert (sAlloc ()) eb), box tb), Nil, st) })
     | EApp(f, a) ->
         (case xsApp st env (unbox f) (unbox a) of { Some(r) -> r | None ->
         (if isArena env (unbox f) then
@@ -2263,7 +2271,7 @@ def cinfer : Sig -> List u32 -> map.Map u32 Ty -> Term ->{Diverge, Panic} Q =
         | None -> case get x (sigDefs s) of
             { Some(t) -> (case t of
                 { TForall(vs, es, b) -> qErr "Mismatch" (string.concat (symStr (sigTab s) x) " is polymorphic: apply it to types")
-                | _ -> Q(t, sUnion (if elem x rec then one (sDiverge ()) else Nil) (allocOf s t), Nil, None) })
+                | _ -> Q(t, sUnion (if elem x rec then one (sDiverge ()) else Nil) (sUnion (if elem x (sigGroup s) then one (sRecurse ()) else Nil) (allocOf s t)), Nil, None) })
             | None -> qErr "Unbound" (symStr (sigTab s) x) } })
     | EUnit -> Q(TUnit, Nil, Nil, None)
     | EBool(b) -> Q(TBool, Nil, Nil, None)
@@ -2499,7 +2507,7 @@ def ctyapp : Sig -> List u32 -> u32 -> List Ty ->{Diverge, Panic} Q =
                   { Some(m) -> Q(TUnit, Nil, Nil, Some(m))
                   | None ->
                       let t2 = substTy (fromPairs (zipL (map fst vs) tys)) (fromPairs (zipL es effs)) (unbox body) in
-                      Q(t2, sUnion (if elem f rec then one (sDiverge ()) else Nil) (allocOf s t2), Nil, None) } })
+                      Q(t2, sUnion (if elem f rec then one (sDiverge ()) else Nil) (sUnion (if elem f (sigGroup s) then one (sRecurse ()) else Nil) (allocOf s t2)), Nil, None) } })
         | _ -> qErr "Mismatch" (string.concat (symStr (sigTab s) f) " is not polymorphic") })
     | None -> qErr "Unbound" (symStr (sigTab s) f) }
 
@@ -2507,7 +2515,7 @@ def takeL : forall (a : Free). i64 -> List a ->{Diverge} List a =
   \n xs. if n <= 0 then Nil else (case xs of { Nil -> Nil | Cons(x, rest) -> Cons(x, box (takeL (n -% 1) (unbox rest))) })
 
 def pureParEffs : Unit -> List u32 =
-  \u. Cons(sAlloc (), box (Cons(sPanic (), box (one (sDiverge ())))))
+  \u. Cons(sAlloc (), box Cons(sRecurse (), box (Cons(sPanic (), box (one (sDiverge ()))))))
 
 def cpar : Sig -> List u32 -> map.Map u32 Ty -> List Term ->{Diverge, Panic} Q =
   \s rec ctx args. case args of
@@ -2563,7 +2571,7 @@ def cparMap : Sig -> List u32 -> map.Map u32 Ty -> List Ty -> List Term ->{Diver
     | Nil -> qErr "Mismatch" "parMap: wrong type arguments" }
 
 def threadAllowedEffs : Unit ->{Diverge} List u32 =
-  \u. sFrom (Cons(sAlloc (), box Cons(sPanic (), box Cons(sDiverge (), box Cons(sThread (), box Cons(sIO (), box Cons(sInput (), box Cons(sFiles (), box Cons(sNet (), box Nil)))))))))
+  \u. sFrom (Cons(sAlloc (), box Cons(sRecurse (), box Cons(sPanic (), box Cons(sDiverge (), box Cons(sThread (), box Cons(sIO (), box Cons(sInput (), box Cons(sFiles (), box Cons(sNet (), box Nil))))))))))
 
 def isThreadChanOp : u32 -> Bool =
   \x. (x == sThreadJoin ()) || (x == sChanNew ()) || (x == sChanSend ()) || (x == sChanClose ()) || (x == sChanRecv ())
@@ -2913,6 +2921,38 @@ def recursiveGroups : List (u32, Term) ->{Diverge, Panic} map.Map u32 (List u32)
     let order = dfs1All adj 0 n (arrayNew n false) Nil in
     let rev = buildRev adj 0 n (arrayNew n Nil) in
     collectSCCs adj rev idxToName (arrayNew n false) order map.Tip
+
+-- Keel.Check.selfTailOnly (§5): the only references to f's group in its body are calls of f
+-- with all its parameters, in tail position, which the back ends compile as jumps.
+def selfTailOnly : u32 -> List u32 -> Term ->{Diverge, Panic} Bool =
+  \f grp e. let ids = fromPairs (map (\g. (g, 0)) grp) in
+    let clean = \tm. case freeDefIds ids map.Tip tm map.Tip of { map.Tip -> true | _ -> false } in
+    stTop f (arity e) clean e
+
+private def stTop : u32 -> i64 -> (Term ->{Diverge, Panic} Bool) -> Term ->{Diverge, Panic} Bool =
+  \f n clean tm. case tm of
+    { EAt(p, l, c, b) -> stTop f n clean (unbox b)
+    | ELam(x, t, b) -> stTop f n clean (unbox b)
+    | _ -> stTail f n clean tm }
+
+private def stTail : u32 -> i64 -> (Term ->{Diverge, Panic} Bool) -> Term ->{Diverge, Panic} Bool =
+  \f n clean tm. case tm of
+    { EAt(p, l, c, b) -> stTail f n clean (unbox b)
+    | EIf(c, a, b) -> clean (unbox c) && stTail f n clean (unbox a) && stTail f n clean (unbox b)
+    | ECase(x, alts) -> clean (unbox x) && all (\al. case al of { Alt(k, xs, b) -> stTail f n clean b }) (unbox alts)
+    | ELet(x, a, b) -> clean (unbox a) && stTail f n clean (unbox b)
+    | ELetPair(x, y, a, b) -> clean (unbox a) && stTail f n clean (unbox b)
+    | ESeq(a, b) -> clean (unbox a) && stTail f n clean (unbox b)
+    | _ -> let (h, args) = stSpine tm Nil in
+        (case h of
+          { EVar(g) -> if g == f && prelude.length args == n then all clean args else clean tm
+          | _ -> clean tm }) }
+
+private def stSpine : Term -> List Term ->{Diverge} (Term, List Term) =
+  \tm acc. case tm of
+    { EApp(a, b) -> stSpine (unbox a) (Cons(unbox b, box acc))
+    | EAt(p, l, c, b) -> stSpine (unbox b) acc
+    | _ -> (tm, acc) }
 
 def lookupNames : u32 -> map.Map u32 (List u32) ->{Diverge} List u32 =
   \k m. case get k m of { Some(v) -> v | None -> Nil }
@@ -3303,7 +3343,7 @@ def defsOf : List Decl ->{Diverge} List (u32, Term) =
 
 -- Effects main may leave unhandled (Keel.Check.topLevelEffects).
 def topLevelEffects : Unit ->{Diverge} List u32 =
-  \u. sFrom (Cons(sIO (), box Cons(sInput (), box Cons(sMMIO (), box Cons(sHart (), box Cons(sShared (), box Cons(sFiles (), box Cons(sNet (), box Cons(sThread (), box Cons(sPanic (), box Cons(sDiverge (), box Cons(sAlloc (), box Nil))))))))))))
+  \u. sFrom (Cons(sIO (), box Cons(sInput (), box Cons(sMMIO (), box Cons(sHart (), box Cons(sShared (), box Cons(sFiles (), box Cons(sNet (), box Cons(sThread (), box Cons(sPanic (), box Cons(sDiverge (), box Cons(sAlloc (), box Cons(sRecurse (), box Nil)))))))))))))
 
 -- A definition's type variables (↦ linear?) and effect variables, and the type under its ∀.
 def unForall : Ty ->{Diverge} (map.Map u32 Bool, (List u32, Ty)) =
@@ -3383,7 +3423,8 @@ def checkCore : SymTab -> List Decl -> Term ->{Diverge, Panic} Core =
           let defErrs = parMapList (\d. case d of
             { DDef(f, t, e) ->
                 let (tv, rest) = unForall t in let (ev, body) = rest in
-                let s2 = withVars tv ev s in
+                let grp = lookupNames f rawGroups in
+                let s2 = withGroup (if selfTailOnly f grp e then Nil else grp) (withVars tv ev s) in
                 (case wfTy s2 body of
                   { Some(m) -> Some(m)
                   | None -> case cinfer s2 (lookupNames f groups) map.Tip e of
@@ -3414,12 +3455,12 @@ def interruptErr : SymTab -> List Decl -> List u32 ->{Diverge, Panic} Option (Ar
   \tab user eff. firstErr (\d. case d of
     { DDef(f, t, e) -> if not (f == sInterrupt ()) then None else atBody tab e (case t of
         { TFun(p, row, r) ->
-            if tyEq (unbox p) (TInt(sUsize ())) && tyEq (unbox r) TUnit && not (elem (sAlloc ()) row) then
+            if tyEq (unbox p) (TInt(sUsize ())) && tyEq (unbox r) TUnit && not (elem (sAlloc ()) row) && not (elem (sRecurse ()) row) then
               (let missing = sDiff row eff in
                if isNil missing then None
                else Some(errLine "Unhandled" (string.concat "def interrupt has effects " (string.concat (showSet tab missing) " that main doesn't: an interrupt runs inside main, so main must have them too"))))
-            else Some(errLine "Mismatch" "def interrupt is the interrupt handler: its type must be usize ->{…, !Alloc} Unit")
-        | _ -> Some(errLine "Mismatch" "def interrupt is the interrupt handler: its type must be usize ->{…, !Alloc} Unit") })
+            else Some(errLine "Mismatch" "def interrupt is the interrupt handler: its type must be usize ->{…, !Alloc, !Recurse} Unit")
+        | _ -> Some(errLine "Mismatch" "def interrupt is the interrupt handler: its type must be usize ->{…, !Alloc, !Recurse} Unit") })
     | _ -> None }) user
 
 -- §4.4 (Keel.Mono.noPolyRecursion): inside a recursive group, a polymorphic definition calls

@@ -25,10 +25,10 @@ int = IntLit i64
 
 -- | An ordinary arrow: in Keel Core, Alloc is written out (the surface implies it).
 fn :: Ty -> Ty -> Ty
-fn a = TFun a (S.singleton allocE)
+fn a = TFun a (S.fromList [allocE, recurseE])
 
 fnE :: [String] -> Ty -> Ty -> Ty
-fnE es a = TFun a (S.fromList (allocE : es))
+fnE es a = TFun a (S.fromList (allocE : recurseE : es))
 
 add, mul, eq :: Term -> Term -> Term
 add = Prim (Arith Checked Add)

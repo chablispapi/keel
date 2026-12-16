@@ -15,7 +15,7 @@ module Main (main) where
 
 import Cases (Expect (..))
 import Cases qualified
-import Control.Monad (forM, unless)
+import Control.Monad (forM, unless, (<=<))
 import Data.Char (isAlphaNum)
 import Data.List (isInfixOf, isPrefixOf, isSuffixOf, sort, stripPrefix)
 import Data.Map.Strict qualified as M
@@ -33,6 +33,7 @@ import Keel.Lower qualified as L
 import Keel.Parser (parseModule)
 import Keel.Prelude (preludeSource)
 import Keel.RiscV (Board (..), compileRiscVFor, compileRiscVMonoFor)
+import Keel.Stack (Bound (..), stackBounds)
 import Keel.X86 (compileX86Mono)
 import Keel.Toolchain (RiscVTools, buildNativeAsm, buildRiscV, findRiscVTools, runQemu)
 import Keel.Mono (compileFromMono, typecheck, typecheckWithInfo)
@@ -55,10 +56,10 @@ int = IntLit i64
 
 -- | An ordinary arrow: in Keel Core, Alloc is written out (the surface implies it).
 fn :: Ty -> Ty -> Ty
-fn a = TFun a (S.singleton allocE)
+fn a = TFun a (S.fromList [allocE, recurseE])
 
 fnE :: [String] -> Ty -> Ty -> Ty
-fnE es a = TFun a (S.fromList (allocE : es))
+fnE es a = TFun a (S.fromList (allocE : recurseE : es))
 
 add, sub, mul, lt, eq :: Term -> Term -> Term
 add = Prim (Arith Checked Add)
@@ -971,7 +972,20 @@ firmware tools dir = fmap concat $ forM (zip [0 :: Int ..] firmwareExamples) $ \
           Virt xlen -> do
             (code, uart) <- runQemu tools xlen elf input
             let want = if "panic: " `isPrefixOf` expected then ExitFailure 101 else ExitSuccess
-            pure [failMsg path ("RV" ++ show xlen ++ " got " ++ show (code, uart)) | code /= want || not (expected `isPrefixOf` uart)]
+                -- Keel.Stack's bound for main plus an interrupt must cover the high-water mark
+                -- the runtime measured (spec/assurance.md, step 2).
+                -- Without Alloc, main never runs the allocator (Keel.Stack); the handler never does.
+                mainAlloc = either (const True) (\(_, _, eff) -> allocE `S.member` eff) (loaded >>= either (Left . show) Right . (typecheckWithInfo <=< inferProgram) . fst)
+                bounds = stackBounds (not mainAlloc) asm
+                irq = if "# interrupt\n" `isInfixOf` asm then M.lookup "_keel_trap" (stackBounds True asm) else Just (Bytes 0 [])
+                measured = [read (drop 6 w) :: Int | w <- words uart, "stack=" `isPrefixOf` w]
+                stack = case (measured, M.lookup "_kf_main" bounds, irq) of
+                  ([m], Just (Bytes a _), Just (Bytes b _))
+                    | m > a + b -> [failMsg path ("RV" ++ show xlen ++ ": the stack reached " ++ show m ++ " bytes, above the bound of " ++ show (a + b))]
+                    | otherwise -> []
+                  _ | path == "test/firmware/interrupt.kl" -> [failMsg path ("RV" ++ show xlen ++ ": no stack bound to check: " ++ show (measured, M.lookup "_kf_main" bounds, irq))]
+                  _ -> []
+            pure ([failMsg path ("RV" ++ show xlen ++ " got " ++ show (code, uart)) | code /= want || not (expected `isPrefixOf` uart)] ++ stack)
           Pico2 -> pure []
   where
     failMsg path e = "FAIL [riscv] " ++ path ++ ": " ++ e
@@ -1144,7 +1158,7 @@ data Stats = Stats {allocs, recycled, inplace, freed, live :: Integer}
 -- | Parse @keel-stats: allocs=… recycled=… inplace=… freed=… live=…@ from stderr.
 parseStats :: String -> Maybe Stats
 parseStats err = case [l | l <- lines err, "keel-stats:" `isInfixOf` l] of
-  l : _ -> case mapM (readNum . drop 1 . dropWhile (/= '=')) (drop 1 (words l)) of
+  l : _ -> case mapM (readNum . drop 1 . dropWhile (/= '=')) (take 5 (drop 1 (words l))) of
     Just [a, r, i, f, v] -> Just (Stats a r i f v)
     _ -> Nothing
   [] -> Nothing

@@ -1004,7 +1004,7 @@ infer env tm = case tm of
       (x', env') <- binder env x (content t')
       (b', tb, eb, _) <- infer env' b
       -- An arrow nobody wrote allows Alloc, as a written one does (implicitAlloc).
-      pure (mk x' t' b', arrow t' (S.insert allocE eb) tb, S.empty, Nothing)
+      pure (mk x' t' b', arrow t' (S.insert recurseE (S.insert allocE eb)) tb, S.empty, Nothing)
 
     -- A record's field types at the given type arguments, each with whether implicitBox put
     -- it in a Box the record's declaration doesn't show.

@@ -23,7 +23,7 @@
 -- Registers: a0 = block / result, a1 = argument; t0–t3 operands and temporaries (the allocator
 -- leaves them alone; t3 also addresses stack slots beyond 2 KB); a6/a7 for inline reference
 -- counting; s0 frame pointer.
-module Keel.RiscV (Board (..), boardXlen, compileRiscV, compileRiscVAt, compileRiscVFor, compileRiscVMonoFor, linkerScript) where
+module Keel.RiscV (Board (..), boardXlen, compileRiscV, compileRiscVAt, compileRiscVFor, compileRiscVMonoFor, linkerScript, stackBytes) where
 
 import Control.Monad (forM_, unless, when)
 import Control.Monad.Trans.State.Strict (State, execState, gets, modify')
@@ -285,7 +285,7 @@ emitProgram board decls mainTy (LProg funs statics mainF _ layouts consts wide) 
       line "_keel_nofree:"
       ins (".zero " ++ show (8 * (maxSmall + 1 + numLargeBins)))
       line "_keel_stats:"
-      ins ".zero 32"
+      ins ".zero 40" -- allocs, recycled, inplace, freed, the stack's high-water mark
       line "_keel_handlers:"
       ins ".zero 8"
       line "_keel_hi:" -- RV32: the high halves of 64-bit arguments, word k for argument k
@@ -1352,6 +1352,22 @@ emitStart enums printers t = do
   ins "sd a0, 0(sp)"
   rv32 <- (== 4) <$> wordSize
   when rv32 $ ins "sw a1, 8(sp)" -- a 64-bit result's high half
+  -- The stack's high-water mark: QEMU starts with RAM zeroed and nothing clears the stack, so
+  -- the lowest nonzero word is as deep as main and its interrupts went (a deepest frame's
+  -- words that hold 0 go unseen). Keel.Stack's bounds are checked against it.
+  w <- wordSize
+  ins "la t0, _keel_stack"
+  ins "la t1, _keel_stack_top"
+  line ".L_hw_scan:"
+  ins "bgeu t0, t1, .L_hw_done"
+  ins "ld t2, 0(t0)"
+  ins "bnez t2, .L_hw_done"
+  ins ("addi t0, t0, " ++ show w)
+  ins "j .L_hw_scan"
+  line ".L_hw_done:"
+  ins "sub t1, t1, t0"
+  ins "la t0, _keel_stats"
+  ins "sd t1, 32(t0)"
   printStr "result: "
   ins "ld a0, 0(sp)"
   when rv32 $ ins "lw a1, 8(sp)"
@@ -1374,6 +1390,10 @@ emitStart enums printers t = do
   ins "ld t2, 24(t0)"
   ins "sub a0, t1, t2"
   ins "call _keel_print_i64"
+  printStr " stack="
+  ins "la t0, _keel_stats"
+  ins "ld a0, 32(t0)"
+  ins "call _keel_print_u64"
   printStr "\n"
   ins "li a0, 0"
   ins "tail _keel_exit"

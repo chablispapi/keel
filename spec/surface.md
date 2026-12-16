@@ -111,6 +111,24 @@ first thing in the body that allocates (`def f is !Alloc, but it builds a pair`)
 `test/memory/noalloc.kl` is an example. `Alloc` may also be written out, as `keelc check`
 prints it, and means the same as leaving it out.
 
+**`Recurse` is implied** the same way (`spec/core.md` §5). A function that refers to its own
+recursive group has it, except through calls of itself with all its parameters in tail
+position, which compile to jumps; `!Recurse` forbids it. A `!Recurse` function, and everything
+it calls, has a call graph without cycles, so its stack use has a bound:
+
+```
+def sumTo : i64 -> i64 ->{Panic, Diverge, !Recurse} i64 =
+  \i acc. if i < 1 then acc else sumTo (i - 1) (acc + i)      -- a loop
+```
+
+`keelc stack FILE` prints the bounds, in bytes on RISC-V (`--target riscv32` for RV32): for
+`main`, `def interrupt` with the trap entry's frame, and each `!Recurse` definition the
+optimizer kept as a function, with its deepest path. It fails when `main` and an interrupt
+together may overflow the stack. Recursion, a loop that grows the stack (`_keel_drop` freeing nested
+blocks, so code with `Alloc` has no bound; without it the allocator never runs) or a call of a
+closure leaves a bound out, and says why. A
+handler's clauses count where its `handle` is.
+
 **Range types.** `type Altitude = u16 in 0 .. 50000` declares a new `Free` type stored as its
 base integer (`u16`), constrained to a closed interval inside that integer's range (`type` is a
 keyword only at the start of a declaration). Values enter a range type through a literal that
@@ -508,10 +526,10 @@ so only `mstatus` (0x300), `mie` (0x304), `mcause` (0x342) and `mip` (0x344) can
 any other panics. Interrupts can be taken without a trap handler: leave `mstatus.MIE` off,
 enable the sources in `mie`, sleep in `wfi` and read `mip` on waking.
 `examples/firmware/echo.kl` echoes UART input that way, with timer ticks from the CLINT.
-**Interrupt handlers.** `def interrupt : usize ->{…, !Alloc} Unit` is the trap handler: on the
+**Interrupt handlers.** `def interrupt : usize ->{…, !Alloc, !Recurse} Unit` is the trap handler: on the
 freestanding RISC-V target, an interrupt calls it with `mcause`, and it returns to the
 interrupted code with `mret`. It can't have `Alloc`, since it can run in the middle of an
-allocation, and `main` must have its other effects: an interrupt runs inside `main`, which
+allocation, nor `Recurse`, so its stack has a bound (`keelc stack`), and `main` must have its other effects: an interrupt runs inside `main`, which
 turns interrupts on. A function `main` calls may still be interrupted by a handler with
 effects that function lacks, such as `Panic`: interrupts are asynchronous. It runs with
 interrupts off (until `mret`), on the interrupted stack, and its operations reach the machine
@@ -547,7 +565,7 @@ holds up to 16 messages of the data type `Rx`, whose constructors are the messag
 data Rx = Byte(u8) | Overrun
 queue rx : [Rx; 16]
 
-def interrupt : usize ->{MMIO, Shared, !Alloc} Unit = \c. post(rx, Byte(read8(uart)))
+def interrupt : usize ->{MMIO, Shared, !Alloc, !Recurse} Unit = \c. post(rx, Byte(read8(uart)))
 
 def next : Unit ->{Shared, Panic} i64 = \u.
   case receive(rx) of
@@ -591,7 +609,7 @@ Keel Core is explicitly typed (`spec/core.md` §4.1). Inference supplies:
 - **Effect arguments** of polymorphic definitions: an effect variable gets the union of the
   effects that flow into it. `map (\n. n * 10) xs` instantiates `'e := {Panic}`.
 - **λ vs λ°**: a λ that captures a linear value is linear.
-- **`Alloc`** in every arrow that doesn't say `!Alloc`, written or inferred.
+- **`Alloc`** in every arrow that doesn't say `!Alloc`, written or inferred; **`Recurse`** likewise.
 - **Operations**: `read(4)` is `Perform read 4` when `read` is an operation, not a variable.
 - **Shadowing**: allowed; binders are renamed apart (`x~1`), since the core forbids it.
 

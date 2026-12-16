@@ -79,7 +79,10 @@ main = printInt (area (Rect(3, 4))); putc('\n'); 0
     branches may only use `{Alloc, Panic, Diverge}` (no `IO`, `Shared`, or user effects).
   - `Alloc`: building or holding a heap block. Every arrow allows it without saying so;
     `->{!Alloc}` forbids it, for code that must not touch the allocator. On RISC-V firmware,
-    `def interrupt : usize ->{MMIO, !Alloc} Unit` is the interrupt handler (`test/firmware/interrupt.kl`).
+    `def interrupt : usize ->{MMIO, !Alloc, !Recurse} Unit` is the interrupt handler (`test/firmware/interrupt.kl`).
+  - `Recurse`: recursion, other than a function calling itself in tail position (a loop). Implied
+    like `Alloc`; `->{!Recurse}` forbids it, and so the stack has a bound: `keelc stack FILE`
+    prints it. The interrupt handler and every helper it calls need `!Alloc, !Recurse`.
   - `Shared`: cells, the only mutable state outside functions. `cell n : u32 = 0` or
     `cell buf : [u8; 64]`, read with `get(n)` / `getAt(buf, i)`, written with `set(n, v)` /
     `setAt(buf, i, v)` (`test/cells/cells.kl`). They don't allocate, so an interrupt
@@ -146,6 +149,8 @@ Each of these has tripped up someone who had the spec open:
 | `case receive(rx) of { Byte(b) -> … \| _ -> … }` | `receive(rx): _ would hide a message` | an alternative for each message, plus `Lost(n)` and `Empty` |
 | `post(rx, m)` with `m` a variable, or `post` in a function `main` calls | `m is a Rx constructor written out there`, or `only def interrupt, and what it calls, posts to a queue` | `post(rx, Byte(b))`, in the handler's side only |
 | a `forall 'e` function that handles `Log` around a `'e` argument, called with a `Log`-performing function | `quiet handles Log around code with effect 'e, and here 'e has Log` | handle the argument's `Log` before passing it: `quiet (\u. handle … with Log { … })` |
+| a helper called from `def interrupt` without `!Recurse` | `def interrupt is !Recurse, but it calls a function that may recurse` | give the helper `!Recurse` too: `Unit ->{MMIO, !Alloc, !Recurse} Unit` |
+| `n * fact (n - 1)` in a `!Recurse` def | `def fact is !Recurse, but it refers to fact, in its own recursive group, other than as a self tail call` | an accumulator, so the call is the last thing: `go (n - 1) (acc * n)` |
 | `write8 p` with `p` a pair variable, in a `!Alloc` function | `… is !Alloc, but it uses p, which holds a heap block` | write the pair at the call, `write8(a, v)`: then the two words go in registers |
 | `p.x` on data | `can't tell the type before .x (got P); add a type annotation`. Ignore the hint: `.f` is for records, codata and bitdata, not data | declare it as a `record`, or match: `case p of { P(x, _) -> x }` |
 | `s.uses` on a `linear record` (or one with a linear field) | `Dropped: _ is linear but unused`: reading one field drops the others | take it apart: `case s of { Slot(t, n) -> … }`; `s { uses = 0 }` is fine when the replaced field isn't linear |

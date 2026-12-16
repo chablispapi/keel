@@ -3,6 +3,6 @@ data Rx = Byte(u8) | Stop
 
 queue rx : [Rx; 4]
 
-def interrupt : usize ->{Shared, !Alloc} Unit = \c. post(rx, c)
+def interrupt : usize ->{Shared, !Alloc, !Recurse} Unit = \c. post(rx, c)
 
 main = 0

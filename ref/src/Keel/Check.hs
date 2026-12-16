@@ -65,18 +65,19 @@ data Sig = Sig
   , sigTv :: M.Map String Kind                                 -- ^ type variables in scope
   , sigEv :: S.Set String                                      -- ^ effect variables in scope
   , sigArity :: M.Map String Int                               -- ^ λ definitions ↦ leading parameters
+  , sigGroup :: S.Set String                                   -- ^ references that are Recurse (§5)
   }
 
 -- | Effects @main@ may leave unhandled: the machine provides them (MMIO and Hart only on
 -- freestanding targets; elsewhere their unhandled operations panic at run time).
 topLevelEffects :: Eff
-topLevelEffects = S.fromList [ioE, inputE, mmioE, hartE, sharedE, filesE, netE, threadE, panicE, divergeE, allocE]
+topLevelEffects = S.fromList [ioE, inputE, mmioE, hartE, sharedE, filesE, netE, threadE, panicE, divergeE, allocE, recurseE]
 
 pureParEffects :: Eff
-pureParEffects = S.fromList [allocE, panicE, divergeE]
+pureParEffects = S.fromList [allocE, recurseE, panicE, divergeE]
 
 threadAllowedEffects :: Eff
-threadAllowedEffects = S.fromList [allocE, panicE, divergeE, threadE, ioE, inputE, filesE, netE]
+threadAllowedEffects = S.fromList [allocE, recurseE, panicE, divergeE, threadE, ioE, inputE, filesE, netE]
 
 -- | Whether values of a type live in heap blocks that are reference counted (§2.5): data with
 -- a constructor that has fields, pairs, closures, codata. A type variable might be one. Data
@@ -154,12 +155,15 @@ checkProgram :: Program -> TC (Ty, Eff)
 checkProgram (Program decls main) = do
   sig <- buildSig decls
   -- §2.4: a group that recurses only on smaller arguments terminates: no Diverge.
-  let groups = terminatingGroups decls (recursiveGroups decls)
+  let raw = recursiveGroups decls
+      groups = terminatingGroups decls raw
   forM_ [(f, t, e) | Def f t e <- decls] $ \(f, t, e) -> do
     let (vs, es, body) = case t of
           TForall vs' es' b -> (vs', es', b)
           _ -> ([], [], t)
-        sig' = sig {sigTv = M.fromList vs, sigEv = S.fromList es}
+        grp = M.findWithDefault S.empty f raw
+        -- §5: a reference to the group is Recurse, unless all of them are self tail calls.
+        sig' = sig {sigTv = M.fromList vs, sigEv = S.fromList es, sigGroup = if selfTailOnly f grp e then S.empty else grp}
     wfTy sig' body
     -- Errors about the definition as a whole point at its body.
     atPos' e $ do
@@ -169,6 +173,10 @@ checkProgram (Program decls main) = do
       unless (S.null eff) $ err Unhandled ("def " ++ f ++ " has effects " ++ prettyEff eff)
       when (not (sub t' body) && sub (eraseAlloc t') (eraseAlloc body)) $
         allocError sig' f e body
+      when (not (sub t' body) && sub (eraseRecurse (eraseAlloc t')) (eraseRecurse (eraseAlloc body))) $
+        err EffectMismatch $ case S.toList (sigGroup sig') of
+          g : _ -> "def " ++ f ++ " is !Recurse, but it refers to " ++ g ++ ", in its own recursive group, other than as a self tail call"
+          [] -> "def " ++ f ++ " is !Recurse, but it calls a function that may recurse"
       unless (sub t' body) $ case mismatch body t' of
         Left (TypeError k msg p) -> Left (TypeError k ("def " ++ f ++ ": " ++ msg) p)
         r -> r
@@ -179,11 +187,11 @@ checkProgram (Program decls main) = do
   -- two instructions, so it may not allocate. It runs inside main (main must turn interrupts
   -- on), so main's effects include its own.
   forM_ [(ty, body) | Def f ty body <- decls, f == interruptDef] $ \(ty, body) -> atPos' body $ case ty of
-    TFun (TInt it) e TUnit | it == usize, allocE `S.notMember` e -> do
+    TFun (TInt it) e TUnit | it == usize, allocE `S.notMember` e, recurseE `S.notMember` e -> do
       let missing = e S.\\ eff
       unless (S.null missing) $
         err Unhandled ("def " ++ interruptDef ++ " has effects " ++ prettyEff missing ++ " that main doesn't: an interrupt runs inside main, so main must have them too")
-    _ -> err Mismatch ("def " ++ interruptDef ++ " is the interrupt handler: its type must be usize ->{…, !Alloc} Unit; it is " ++ prettyTy ty)
+    _ -> err Mismatch ("def " ++ interruptDef ++ " is the interrupt handler: its type must be usize ->{…, !Alloc, !Recurse} Unit; it is " ++ prettyTy ty)
   pure (t, eff)
 
 -- | The type of a closed term (no free locals) in a program's signature; used by the optimizer
@@ -316,6 +324,38 @@ eraseAlloc t = case t of
   TData d as -> TData d (map eraseAlloc as)
   _ -> t
 
+eraseRecurse :: Ty -> Ty
+eraseRecurse t = case t of
+  TFun p e r -> TFun (eraseRecurse p) (S.delete recurseE e) (eraseRecurse r)
+  TLFun p e r -> TLFun (eraseRecurse p) (S.delete recurseE e) (eraseRecurse r)
+  _ -> t
+
+-- | §5: the only references to f's recursive group in its body are calls of f itself with all
+-- its parameters, in tail position. The back ends compile those as jumps, so they use no stack.
+selfTailOnly :: String -> S.Set String -> Term -> Bool
+selfTailOnly f grp e0 = top e0
+  where
+    n = arity e0
+    top tm = case tm of
+      At _ x -> top x
+      Lam _ _ b -> top b
+      LLam _ _ b -> top b
+      _ -> tailOk tm
+    tailOk tm = case tm of
+      At _ x -> tailOk x
+      If c a b -> clean c && tailOk a && tailOk b
+      Case x alts -> clean x && all (\(_, _, b) -> tailOk b) alts
+      Let _ a b -> clean a && tailOk b
+      LetPair _ _ a b -> clean a && tailOk b
+      Seq a b -> clean a && tailOk b
+      _ | (Var g, args) <- spine tm, g == f, length args == n -> all clean args
+      _ -> clean tm
+    clean tm = S.null (globalsIn grp tm `S.intersection` grp)
+    spine tm = case tm of
+      App a b -> let (h, as) = spine a in (h, as ++ [b])
+      At _ x -> spine x
+      _ -> (tm, [])
+
 -- | Attach the position of a term's outermost source location, if it has one.
 atPos' :: Term -> TC a -> TC a
 atPos' (At p _) = atPos p
@@ -357,7 +397,7 @@ buildSig userDecls = do
       defs = [(f, t) | Def f t _ <- decls]
       effs = builtinEffects ++ [(l, os) | Effect l os <- decls]
       ops = [(op, (l, a, r)) | (l, os) <- effs, (op, a, r) <- os]
-      labels = map fst effs ++ [threadE, panicE, divergeE, allocE]
+      labels = map fst effs ++ [threadE, panicE, divergeE, allocE, recurseE]
       names xs = map fst xs
       unique what ns = when (length ns /= S.size (S.fromList ns)) $ err BadDecl ("duplicate " ++ what ++ " name")
   unique "type" (names datas ++ names codatas)
@@ -368,7 +408,7 @@ buildSig userDecls = do
   forM_ codatas $ \(_, (_, os)) -> unique "observation" (names os)
   forM_ (map snd datas) $ \(_, ps, _) -> unique "type parameter" ps
   forM_ (map snd codatas) $ \(ps, _) -> unique "type parameter" ps
-  let sig = Sig (M.fromList datas) (M.fromList cons) (M.fromList codatas) (M.fromList defs) (M.fromList effs) (M.fromList ops) M.empty S.empty (M.fromList [(f, arity e) | Def f _ e <- decls, arity e > 0])
+  let sig = Sig (M.fromList datas) (M.fromList cons) (M.fromList codatas) (M.fromList defs) (M.fromList effs) (M.fromList ops) M.empty S.empty (M.fromList [(f, arity e) | Def f _ e <- decls, arity e > 0]) S.empty
       -- Parameters count as Free inside their declaration: an argument's linearity
       -- propagates to the whole type instead (kindOf).
       inDecl ps = sig {sigTv = M.fromList [(p, Free) | p <- ps]}
@@ -470,7 +510,7 @@ wfTy s t = case t of
 
 wfEff :: Sig -> Eff -> TC ()
 wfEff s e = forM_ e $ \l ->
-  unless (M.member l (sigEffs s) || l `elem` [threadE, panicE, divergeE, allocE] || l `S.member` sigEv s) $
+  unless (M.member l (sigEffs s) || l `elem` [threadE, panicE, divergeE, allocE, recurseE] || l `S.member` sigEv s) $
     err Unbound ("effect " ++ l)
 
 -- | @rec@ is the recursive group of the definition being checked: referencing one of its
@@ -482,7 +522,7 @@ infer s rec ctx tm = case tm of
     Just t -> pure (t, alloc t, if kindOf s t == Lin then S.singleton x else S.empty)
     Nothing -> case M.lookup x (sigDefs s) of
       Just TForall {} -> err Mismatch (x ++ " is polymorphic: apply it to types, " ++ x ++ "[…]")
-      Just t -> pure (t, divergeIf x <> alloc t, S.empty)
+      Just t -> pure (t, divergeIf x <> recurseIf x <> alloc t, S.empty)
       Nothing -> err Unbound x
   TyApp f tys effs -> do
     (vs, es, body) <- case M.lookup f (sigDefs s) of
@@ -497,7 +537,7 @@ infer s rec ctx tm = case tm of
         err KindMismatch (f ++ ": " ++ v ++ " must be Free, got linear " ++ prettyTy ty)
     mapM_ (wfEff s) effs
     let t = substTy (M.fromList (zip (map fst vs) tys)) (M.fromList (zip es effs)) body
-    pure (t, divergeIf f <> alloc t, S.empty)
+    pure (t, divergeIf f <> recurseIf f <> alloc t, S.empty)
   UnitLit -> pure (TUnit, S.empty, S.empty)
   IntLit it n -> do
     let (lo, hi) = intRange it
@@ -762,6 +802,7 @@ infer s rec ctx tm = case tm of
   _ -> err RefEscape ("surface construct in core (elaborate first): " ++ show tm)
   where
     divergeIf x = if x `S.member` rec then S.singleton divergeE else S.empty
+    recurseIf x = if x `S.member` sigGroup s then S.singleton recurseE else S.empty
 
     -- §2.5: building or holding a heap block (which may be dup'd or dropped) is Alloc.
     alloc t = if heapTy s t then S.singleton allocE else S.empty

@@ -12,10 +12,10 @@ cell head : u32
 cell tail : u32
 cell ring : [u32; 8]
 
-def rearm : Unit ->{MMIO, Panic, !Alloc} Unit =
+def rearm : Unit ->{MMIO, Panic, !Alloc, !Recurse} Unit =
   \u. write32(mtimecmp + 4, 0); write32(mtimecmp, read32(mtime) + 10_000)
 
-def interrupt : usize ->{MMIO, Shared, Panic, !Alloc} Unit =
+def interrupt : usize ->{MMIO, Shared, Panic, !Alloc, !Recurse} Unit =
   \cause. let h = get(head) in
     setAt(ring, h % 8, h); set(head, h + 1); rearm ()
 
