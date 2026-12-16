@@ -1,0 +1,60 @@
+-- Recursive fields need no Box: keelc boxes them, and the program reads as if they weren't.
+
+data Nat = Z | S(Nat)
+
+data Tree a = Leaf | Node(Tree a, a, Tree a)
+
+-- Mutual recursion through two types.
+data Expr = Num(i64) | Add(Expr, Expr) | Neg(Term)
+data Term = Paren(Expr) | Lit(i64)
+
+-- Recursion through a type argument (Option stores its field inline).
+data Chain = Link(i64, Option Chain)
+
+linear data Stack = Empty | Push(i64, Stack)
+
+def toInt : Nat ->{Panic} i64 = \n. case n of { Z -> 0 | S(m) -> 1 + toInt m }
+
+def insert : Tree i64 -> i64 ->{Panic} Tree i64 =
+  \t x. case t of
+    { Leaf -> Node(Leaf, x, Leaf)
+    | Node(l, v, r) -> if x < v then Node(insert l x, v, r) else Node(l, v, insert r x) }
+
+def sumTree : Tree i64 ->{Panic} i64 =
+  \t. case t of { Leaf -> 0 | Node(l, v, r) -> sumTree l + v + sumTree r }
+
+def depth : Tree i64 ->{Panic} i64 =
+  \t. case t of
+    { Leaf -> 0
+    | Node(l, _, r) -> let a = depth l in let b = depth r in 1 + (if a > b then a else b) }
+
+def eval : Expr ->{Panic} i64 =
+  \e. case e of { Num(n) -> n | Add(a, b) -> eval a + eval b | Neg(t) -> 0 - evalT t }
+
+def evalT : Term ->{Panic} i64 =
+  \t. case t of { Paren(e) -> eval e | Lit(n) -> n }
+
+def chainSum : Chain ->{Panic} i64 =
+  \c. case c of { Link(n, rest) -> case rest of { None -> n | Some(more) -> n + chainSum more } }
+
+-- Nested patterns look through the hidden box.
+def secondTop : Stack ->{Panic} (i64, Stack) =
+  \s. case s of
+    { Push(a, Push(b, rest)) -> (b, Push(a, rest))
+    | Push(a, Empty) -> (0, Push(a, Empty))
+    | Empty -> (0, Empty) }
+
+def drain : Stack ->{Panic} i64 =
+  \s. case s of { Empty -> 0 | Push(n, rest) -> n + drain rest }
+
+main =
+  let t = insert (insert (insert (insert (insert (insert Leaf 5) 3) 8) 1) 4) 9 in
+  out(toInt (S(S(S(Z)))));
+  out(sumTree t);
+  out(depth t);
+  out(eval (Add(Num(4), Neg(Paren(Add(Num(1), Num(2)))))));
+  out(chainSum (Link(1, Some(Link(2, Some(Link(3, None)))))));
+  let (b, s) = secondTop (Push(1, Push(2, Push(3, Empty)))) in
+  out(b);
+  out(drain s);
+  0

@@ -63,6 +63,7 @@ data Decl =
   | DEffect(Array u8, List Ctor) | DDef(Array u8, Ty, Term) | DBitdata(Array u8, Array u8, List Field)
   | DCell(Array u8, Array u8, Bool, u64, u64) | DQueue(Array u8, Array u8, u64)
   | DRange(Array u8, Array u8, Bool, u64, Bool, u64)
+  | DRecord(Bool, Array u8, List (Array u8), List Ctor)
 
 -- Imports (module, qualifier), declarations (private?, declaration), main.
 data Module = Module(List (Array u8, Array u8), List (Bool, Decl), Option Term)
@@ -124,6 +125,14 @@ private def qualUpper : List Token ->{Diverge, Panic} (Array u8, List Token) =
 
 -- Lists of things --------------------------------------------------------------------------
 
+-- let (a, b, c) = e: right-nested pairs, as Keel.Parser does.
+private def letTuple : Array u8 -> List (Array u8) -> Term -> Term -> Term =
+  \x ys e b. case ys of
+    { Cons(y, rest) -> case unbox rest of
+        { Nil -> ELetPair(x, y, box e, box b)
+        | more -> ELetPair(x, bs "tup%", box e, box (letTuple y more (EVar(bs "tup%")) b)) }
+    | Nil -> ELet(x, box e, box b) }
+
 private def manyOf : forall a 'e. (List Token ->{Diverge} Bool) -> (List Token ->{'e} (a, List Token)) -> List Token ->{'e, Diverge} (List a, List Token) =
   \starts p ts.
     if starts ts then (let (x, ts) = p ts in let (xs, ts) = manyOf starts p ts in (Cons(x, box xs), ts))
@@ -163,7 +172,7 @@ private def lastName : List (Array u8) ->{Diverge} Array u8 =
 private def startsDecl : List Token ->{Diverge} Bool =
   \ts. case tok ts of
     { Keyword(w) -> member w (map bytes.fromList (string.split ' ' "private linear data codata effect bitdata cell def"))
-    | Ident(w) -> eqLit w "queue" || eqLit w "type"
+    | Ident(w) -> eqLit w "queue" || eqLit w "type" || eqLit w "record"
     | _ -> false }
 
 private def declP : List Token ->{Diverge, Panic} ((Bool, Decl), List Token) =
@@ -171,7 +180,8 @@ private def declP : List Token ->{Diverge, Panic} ((Bool, Decl), List Token) =
     let priv = kwIs "private" ts in
     let ts = if priv then next ts else ts in
     let (d, ts) =
-      if kwIs "linear" ts then dataP true (expectKw "data" (next ts))
+      if kwIs "linear" ts then (if isRecord (next ts) then recordP true (next (next ts)) else dataP true (expectKw "data" (next ts)))
+      else if isRecord ts then recordP false (next ts)
       else if kwIs "data" ts then dataP false (next ts)
       else if kwIs "codata" ts then codataP (next ts)
       else if kwIs "effect" ts then effectP (next ts)
@@ -201,6 +211,18 @@ private def codataP : List Token ->{Diverge, Panic} (Decl, List Token) =
     let (ps, ts) = manyOf isIdent lower ts in
     let (os, ts) = endBy (\ts. let (o, ts) = lower ts in let (t, ts) = ty (expect ":" ts) in (Ctor(o, Cons(t, box Nil)), ts)) (expect "{" ts) in
     (DCodata(n, ps, os), ts)
+
+-- record Name a { field : type ; … }; DRecord(linear?, name, parameters, fields as (name, [type])).
+-- record is a keyword only at the start of a declaration, like queue.
+private def isRecord : List Token -> Bool =
+  \ts. case tok ts of { Ident(w) -> eqLit w "record" | _ -> false }
+
+private def recordP : Bool -> List Token ->{Diverge, Panic} (Decl, List Token) =
+  \lin ts.
+    let (n, ts) = upper ts in
+    let (ps, ts) = manyOf isIdent lower ts in
+    let (fs, ts) = endBy (\ts. let (f, ts) = lower ts in let (t, ts) = ty (expect ":" ts) in (Ctor(f, Cons(t, box Nil)), ts)) (expect "{" ts) in
+    (DRecord(lin, n, ps, fs), ts)
 
 private def effectP : List Token ->{Diverge, Panic} (Decl, List Token) =
   \ts.
@@ -398,10 +420,10 @@ private def opExpr1 : List Token ->{Diverge, Panic} (Term, List Token) =
     else if kwIs "let" ts then
       (if symIs "(" (next ts) then
          (let (x, ts) = lower (next (next ts)) in
-          let (y, ts) = lower (expect "," ts) in
+          let (ys, ts) = sepBy1 lower "," (expect "," ts) in
           let (e, ts) = expr (expect "=" (expect ")" ts)) in
           let (b, ts) = expr (expectKw "in" ts) in
-          (ELetPair(x, y, box e, box b), ts))
+          (letTuple x ys e b, ts))
        else
          (let (x, ts) = lower (next ts) in
           let (e, ts) = expr (expect "=" ts) in
@@ -573,7 +595,13 @@ private def postfixRest : Term -> List Token ->{Diverge, Panic} (Term, List Toke
   \t ts.
     if symIs "." ts && isIdent (next ts) then (let (o, ts) = lower (next ts) in postfixRest (EProj(box t, o)) ts)
     else if symIs "[" ts then (let (tys, ts) = inside ty "," "]" (next ts) in postfixRest (typeArgs t tys) ts)
+    -- e { f = v, … }: record update, as Keel.Parser writes it (BitsLit "%upd" with e first).
+    else if symIs "{" ts && isIdent (next ts) then
+      (let (fs, ts) = inside fieldValue "," "}" (next ts) in postfixRest (EBits(bs "%upd", box Cons(Alt(bs "%rec", Nil, t), box fs))) ts)
     else (t, ts)
+
+private def fieldValue : List Token ->{Diverge, Panic} (Alt, List Token) =
+  \ts. let (f, ts) = lower ts in let (e, ts) = expr (expect "=" ts) in (Alt(f, Nil, e), ts)
 
 private def typeArgs : Term -> List Ty ->{Diverge, Panic} Term =
   \t tys. case t of

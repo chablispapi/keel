@@ -31,3 +31,4 @@ data Decl =
   | DEffect(u32, List Ctor) | DDef(u32, Ty, Term) | DBitdata(u32, u32, List Field)
   | DCell(u32, u32, Bool, u64, u64) | DQueue(u32, u32, u64)
   | DRange(u32, u32, Bool, u64, Bool, u64)
+  | DRecord(Bool, u32, List u32, List Ctor)

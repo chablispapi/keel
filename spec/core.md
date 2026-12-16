@@ -408,7 +408,9 @@ must still have equal types.
   member f has a parameter position iₓ such that every reference to a member g inside a member
   f is a call `g a₀ … aₙ` (n ≥ i_g) whose argument a_{i_g} is a *part* of f's parameter i_f:
   a variable bound by a `case` on that parameter or on a part of it, possibly through `unbox`
-  and `let`. Data values are finite (no laziness, no cycles) and strict positivity rules out
+  and `let`. A one-alternative `case s of { C(x₁, …, xₙ) → xᵢ }` (or `unbox xᵢ`) on a part is a
+  part too: it is how a record field `e.f` reads after inference, and the surface checker
+  treats `e.f` itself the same way when f is a record field and no codata observation. Data values are finite (no laziness, no cycles) and strict positivity rules out
   a loop without a recursive definition, so every chain of such calls ends. `map`, `length`,
   `foldl`, `append`, std.map's tree functions and mutual recursion such as `evens`/`odds`
   pass; `f xs`, `f (Cons(x, rest))`, `f (n - 1)` on an integer and `twice f k` don't. This is

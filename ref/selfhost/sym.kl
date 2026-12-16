@@ -1,7 +1,9 @@
 -- Interned u32 symbols for the self-hosted front end, evaluator, and native backend.
 --
 -- Tag partition in the top 3 bits of a u32:
---   0x00000000 .. 0x1FFFFFFF : regular interned symbols (0..126 are fixed well-known built-ins)
+--   0x00000000 .. 0x0FFFFFFF : regular interned symbols (0..126 are fixed well-known built-ins)
+--   0x10000000 .. 0x17FFFFFF : x%box, hidden binders of implicitly boxed fields (x in low 27 bits)
+--   0x18000000 .. 0x1FFFFFFF : monomorphized names
 --   0x20000000 .. 0x2FFFFFFF : interned effect variables ('e, 'a, ...; index in low 29 bits)
 --   0x30000000 .. 0x3FFFFFFF : synthetic queue cell symbols ((q & 0x3fffff) << 6 | slot)
 --   0x40000000 .. 0x7FFFFFFF : meta / unification variables (?n)
@@ -41,6 +43,11 @@ def mkFresh : i64 -> u32 = \n. 0x80000000u32 lor (n as u32)
 def mkElab : i64 -> u32 = \n. 0xC0000000u32 lor (n as u32)
 
 def mkMono : i64 -> u32 = \n. 0x18000000u32 lor (n as u32)
+
+-- The hidden binder x%box for a pattern variable of an implicitly boxed field (implicitBox).
+def mkBoxed : u32 -> u32 = \x. 0x10000000u32 lor (x land 0x07ffffffu32)
+
+def isBoxed : u32 -> Bool = \s. (s land 0xF8000000u32) == 0x10000000u32
 
 def isMono : u32 -> Bool = \s. (s land 0xF8000000u32) == 0x18000000u32
 
@@ -284,6 +291,7 @@ def symBytes : SymTab -> u32 ->{Diverge, Panic} Array u8 =
     else if isFresh s then nApp (nb "_v") (nb (string.fromInt ((s land 0x3fffffffu32) as i64)))
     else if isElab s then nApp (nb "_e") (nb (string.fromInt ((s land 0x3fffffffu32) as i64)))
     else if isMono s then nApp (nb "_m") (nb (string.fromInt ((s land 0x07ffffffu32) as i64)))
+    else if isBoxed s then nApp (symBytes tab (s land 0x07ffffffu32)) (nb "%box")
     else if isQueueCell s then
       let q = (s lsr 6u32) land 0x003fffffu32 in
       let slot = (s land 63u32) as i64 in

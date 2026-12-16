@@ -48,7 +48,8 @@ private def declaredP : ps.Decl -> List (Array u8) =
     | ps.DBitdata(n, it, fs) -> Cons(n, box Nil)
     | ps.DCell(n, it, isArr, len, v) -> Cons(n, box Nil)
     | ps.DQueue(n, dn, len) -> Cons(n, box Nil)
-    | ps.DRange(n, it, loNeg, lo, hiNeg, hi) -> Cons(n, box Nil) }
+    | ps.DRange(n, it, loNeg, lo, hiNeg, hi) -> Cons(n, box Nil)
+    | ps.DRecord(lin, n, ps0, fs) -> Cons(n, box Nil) }
 
 -- The path before the first newline.
 def firstLine : List u8 -> List u8 =
@@ -341,7 +342,7 @@ private def term : SymTab -> Res -> map.Map (Array u8) u32 -> ps.Term ->{Diverge
         let (xid, tab1) = case mapGet x bound of { Some(id) -> (id, tab) | None -> intern tab x } in
         (ir.EBorrowMut(xid), tab1)
     | ps.EBits(b, fs) ->
-        let (bid, tab1) = nameSym tab r b in
+        let (bid, tab1) = if nEqL b "%upd" then intern tab b else nameSym tab r b in
         let (fs2, tab2) = mapTab (\tb al. case al of
           { ps.Alt(f, xs, e) ->
               let (fid, tb1) = intern tb f in
@@ -395,6 +396,11 @@ private def decl : SymTab -> Res -> ps.Decl ->{Diverge, Panic} (ir.Decl, SymTab)
         let (nid, tab1) = plainSym tab r n in
         let (did, tab2) = nameSym tab1 r dn in
         (ir.DQueue(nid, did, len), tab2)
+    | ps.DRecord(lin, n, ps0, fs) ->
+        let (nid, tab1) = plainSym tab r n in
+        let (ps2, tab2) = internList tab1 ps0 in
+        let (fs2, tab3) = ctors tab2 r false fs in
+        (ir.DRecord(lin, nid, ps2, fs2), tab3)
     | ps.DRange(n, it, loNeg, lo, hiNeg, hi) ->
         let (nid, tab1) = plainSym tab r n in
         let (itid, tab2) = intern tab1 it in

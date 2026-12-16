@@ -71,6 +71,15 @@
           "value": "identifier"
         },
         {
+          "type": "ALIAS",
+          "content": {
+            "type": "STRING",
+            "value": "record"
+          },
+          "named": true,
+          "value": "identifier"
+        },
+        {
           "type": "SYMBOL",
           "name": "operator"
         },
@@ -194,6 +203,10 @@
             {
               "type": "STRING",
               "value": "bitdata"
+            },
+            {
+              "type": "STRING",
+              "value": "record"
             }
           ]
         },
@@ -591,6 +604,10 @@
   "conflicts": [
     [
       "definition",
+      "_item"
+    ],
+    [
+      "type_definition",
       "_item"
     ]
   ],

@@ -39,6 +39,8 @@ A file is a list of declarations followed by `main = expression`. Comments are `
 
 ```
 [linear] data List a = Nil | Cons(a, Box (List a))
+[linear] data Tree a = Leaf | Node(Tree a, a, Tree a)  -- recursive fields are boxed for you
+[linear] record Point a { x : a ; y : a }              -- one constructor, named fields
 codata Ord a { lt : a -> a -> Bool }
 bitdata LineStatus : u8 { thr_empty @ 5 ; parity @ 1..2 }
 type Altitude = u16 in 0 .. 50000   -- range type over an integer base type
@@ -50,7 +52,26 @@ main = expression
 ```
 
 Capitalized names are types, constructors and effect labels; lowercase names are variables,
-type variables, operations and observations.
+type variables, operations and observations. `record` and `queue` are keywords only at the
+start of a declaration.
+
+**Recursive fields need no `Box`.** A data field that would store its own type inline (well-
+formedness rule 2, `InfiniteSize`) is put in a `Box` for you: `Node(Tree a, a, Tree a)` above
+is `Node(Box (Tree a), a, Box (Tree a))` in Core. `Node(l, v, r)` boxes the trees when it
+builds one, and a pattern `Node(l, v, r)` binds `l` and `r` to the trees, not boxes. This also
+covers mutual recursion and recursion through a type argument (`Link(i64, Option Chain)` boxes
+the whole `Option Chain`). A field that says `Box` is left alone, so `List` and other code
+written with explicit boxes means the same as before. Box is free at run time (`spec/memory.md`).
+
+**Records.** `record R a { f : τ ; … }` declares `data R a = R(τ, …)` and names its fields.
+`R { f = e, … }` builds one, with every field written once in any order and evaluated in the
+order written. `e.f` reads a field, and `e { f = v, … }` copies `e` with some fields replaced:
+`e` is evaluated first, then the values, then `e` is taken apart, so `p { x = p.x + 1 }` on a
+unique `p` updates it in place. `case p of { R(a, b) -> … }` still matches by position. A record
+with a linear field is linear (`linear record`), as for data: `e.f` would drop the other fields
+(`Dropped`), so take it apart with `case`, while `e { f = v }` works when the replaced fields
+aren't linear. `e.f` and `e { … }` need `e`'s type to be known at that point, as for codata.
+Termination sees `e.f` as a part of `e`, so recursing on `n.next` needs no `Diverge`.
 
 ## Types
 
@@ -113,7 +134,7 @@ integer before Keel Core (`test/assurance/ranges.kl`).
 |---|---|
 | `\x y. e`, `\(x : i64). e`, `\&mut x. e` | λ (parameter types are inferred when possible) |
 | `f x y`, `f(&mut x)`, `f &x`, `swap (&mut a) (&mut b)` | application, borrows (several per call; a place borrowed `&mut` can't appear elsewhere in the same call) |
-| `let x = e in e`, `let (x, y) = e in e` | let, pair destructuring |
+| `let x = e in e`, `let (x, y) = e in e`, `let (x, y, z) = e in e` | let, tuple destructuring (`(a, b, c)` is `(a, (b, c))`) |
 | `var x = e in e`, `x := e`, `e; e` | mutable local, assignment, sequencing |
 | `if c then a else b` | conditional |
 | `case e of { Nil -> a \| Cons(x, rest) -> b }` | pattern matching (a case on a `Box` is a case on its contents) |
@@ -136,6 +157,7 @@ integer before Keel Core (`test/assurance/ranges.kl`).
 | `e as Altitude` | conversion to a range type: unchecked when `e`'s interval fits, otherwise checked with `Panic` |
 | `n as f64`, `x as i32` | integer to `f64` (rounded to nearest); `f64` to integer (toward zero, saturating, NaN gives 0) |
 | `s.thr_empty`, `s.raw`, `LineStatus(x)`, `LineStatus { thr_empty = 1 }` | bitdata field, raw value, from raw, from fields |
+| `Point { x = 1, y = 2 }`, `p.x`, `p { x = 3 }` | record value, field, copy with fields replaced (`case` on `Point`, then `Point(…)`) |
 | `+ - *`, `+% -% *%`, `+\| -\| *\|`, `+? -? *?` | checked, wrapping, saturating, Option arithmetic |
 | `==`, `<`, `!=`, `>`, `<=`, `>=` | comparisons (the last four are written with `==`, `<` and `if`; operands still evaluate left to right). On `Bool`, only `==` and `!=` |
 | `a && b`, `a \|\| b`, `not a` | `if a then b else false`, `if a then true else b`, and a prelude function |
@@ -578,5 +600,6 @@ the final word on linearity, effects and references.
 
 ## Limits
 
-- `e.obs` needs `e`'s codata type to be known at that point; add an annotation if it isn't.
+- `e.obs`, `e.f` and `e { f = v }` need `e`'s codata or record type to be known at that point;
+  add an annotation if it isn't.
 - Strings are lists of bytes: simple and uniform, but each character is a heap cell.

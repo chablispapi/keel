@@ -1,0 +1,5 @@
+-- e.f on a linear record drops its other fields.
+linear data Tok = Tok(i64)
+linear record Slot { tok : Tok ; uses : i64 }
+def uses : Slot -> i64 = \s. s.uses
+main = 0

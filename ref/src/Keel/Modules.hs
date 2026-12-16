@@ -211,6 +211,7 @@ resolveModule scope self path (Module imports decls main _) = do
       RangeType n it lo hi -> Right (RangeType (r n) it lo hi)
       Cell n it len v -> Right (Cell (r n) it len v)
       Queue n dn len -> (\dn' -> Queue (r n) dn' len) <$> name top dn
+      Record lin n ps fs -> Record lin (r n) ps <$> mapM (\(f, t) -> (f,) <$> ty top t) fs
       where
         r n = own M.! n
         top = Just (path, 1, 1)
@@ -244,7 +245,7 @@ resolveModule scope self path (Module imports decls main _) = do
       Con c ts as -> Con <$> name pos c <*> mapM (ty pos) ts <*> mapM (go bound) as
       TyApp f ts es -> TyApp <$> name pos f <*> mapM (ty pos) ts <*> mapM (effs pos) es
       Cocase dn ts bs -> Cocase <$> name pos dn <*> mapM (ty pos) ts <*> mapM (\(o, b) -> (o,) <$> go bound b) bs
-      BitsLit b fs -> BitsLit <$> name pos b <*> mapM (\(f, e) -> (f,) <$> go bound e) fs
+      BitsLit b fs -> BitsLit <$> (if b == recordUpdate then pure b else name pos b) <*> mapM (\(f, e) -> (f,) <$> go bound e) fs
       ConvertRange rn e -> ConvertRange <$> name pos rn <*> go bound e
       Perform op e -> Perform <$> plain pos op <*> go bound e
       _ -> descendM (go bound) tm

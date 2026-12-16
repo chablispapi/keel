@@ -25,6 +25,7 @@ decl d = case d of
   RangeType n it lo hi -> list ["type", n, intTy it, show lo, show hi]
   Cell n it len v -> list ["cell", n, intTy it, maybe "-" show len, show v]
   Queue n dn len -> list ["queue", n, dn, show len]
+  Record lin n ps fs -> list ([if lin then "linear-record" else "record", n, list ps] ++ [list [f, ty t] | (f, t) <- fs])
 
 intTy :: IntTy -> String
 intTy it = prettyTy (TInt it)

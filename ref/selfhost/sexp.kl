@@ -46,6 +46,9 @@ def pDecl : Decl ->{IO, Diverge, Panic} Unit =
         print "(cell "; printB n; putc(' '); printB it; putc(' ');
         (if arr then printU64 len else putc('-')); putc(' '); printU64 v; putc(')')
     | DQueue(n, d, len) -> print "(queue "; printB n; putc(' '); printB d; putc(' '); printU64 len; putc(')')
+    | DRecord(lin, n, ps, fs) ->
+        print (if lin then "(linear-record " else "(record "); printB n; putc(' '); names ps;
+        items (\f. case f of { Ctor(k, ts) -> putc('('); printB k; items pTy ts }) fs
     | DRange(n, it, loNeg, lo, hiNeg, hi) ->
         print "(type "; printB n; putc(' '); printB it; putc(' '); pNum loNeg lo; putc(' '); pNum hiNeg hi; putc(')') }
 

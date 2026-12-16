@@ -41,6 +41,7 @@ data Sig = Sig
   , sRanges :: RangeInfo
   , sCells :: M.Map String (Integer, IntTy, Maybe Integer) -- ^ 'cellSlots'
   , sQueues :: M.Map String (Integer, String, [(String, [IntTy])]) -- ^ queue ↦ (capacity, message type, its constructors)
+  , sRecords :: M.Map String [(String, Ty)] -- ^ record ↦ its fields as declared ('recordData')
   }
 
 -- | bitdata name ↦ (underlying integer, fields with low bit and width).
@@ -90,7 +91,7 @@ located p m = do
 
 -- | Infer a surface program; the result is a λK₃ program for "Keel.Mono".compile.
 inferProgram :: Program -> Either TypeError Program
-inferProgram = inferCore . implicitAlloc
+inferProgram = inferCore . implicitAlloc . implicitBox . recordData
 
 inferCore :: Program -> Either TypeError Program
 inferCore (Program queueDecls main) = do
@@ -169,6 +170,7 @@ inferDecls queues userDecls main = evalStateT go (St 0 M.empty M.empty S.empty M
         , sRanges = rangeInfo
         , sCells = cellSlots userDecls
         , sQueues = queues
+        , sRecords = M.fromList [(r, fs) | Record _ r _ fs <- userDecls]
         }
     groups = terminatingGroups userDecls (recursiveGroups userDecls)
     resolve = resolveSurface bitsInfo rangeInfo
@@ -191,6 +193,7 @@ inferDecls queues userDecls main = evalStateT go (St 0 M.empty M.empty S.empty M
           when (panicE `S.member` eff) checkOverflows
           Just . Def f (resolve t) <$> finish env e'
         Bitdata {} -> pure Nothing
+        Record {} -> pure Nothing
         RangeType {} -> pure Nothing
         Queue {} -> pure Nothing -- made into cells above
         -- ponytail: a cell element is one word slot, so at most 32 bits (or usize) to fit on
@@ -906,6 +909,8 @@ infer env tm = case tm of
   Con c [] [x] | Just (it, _) <- M.lookup c (sBits sig) -> do
     (x', ex, _) <- check env x (TInt it)
     pure (x', TData c [], ex, Nothing)
+  BitsLit b ((_, e) : fs) | b == recordUpdate -> recordUpd e fs
+  BitsLit b fs | Just rfs <- M.lookup b (sRecords sig) -> recordLit b rfs fs
   BitsLit b fs -> case M.lookup b (sBits sig) of
     Nothing -> failWith Unbound ("bitdata " ++ b)
     Just (it, fields) -> do
@@ -970,6 +975,14 @@ infer env tm = case tm of
             (lo, w) : _ -> pure (Prim (Bits And) (Prim (Bits Shr) e' (IntLit it (toInteger lo))) (IntLit it (mask w)), TInt it, ee, Just (Iv 0 (mask w) False))
             [] -> failWith Unbound (b ++ " has no field " ++ o)
       TData d tys
+        | Just rfs <- M.lookup d (sRecords sig)
+        , Just j <- lookup o (zip (map fst rfs) [0 :: Int ..]) -> do
+            fts <- recordFields d tys
+            let (ft, unb) = fts !! j
+            xs <- forM (zip [0 ..] fts) $ \(i, (t, _)) -> fst <$> binder env (if i == j then '%' : o else "_") t
+            let rt = if unb then unboxed ft else ft
+            pure (Case e' [(d, xs, (if unb then Unbox else id) (Var (xs !! j)))], rt, ee, tyIv ranges rt)
+      TData d tys
         | Just (ps, obs) <- M.lookup d (sCodata sig)
         , Just t <- lookup o obs ->
             let rt = substTy (M.fromList (zip ps tys)) M.empty t
@@ -992,6 +1005,59 @@ infer env tm = case tm of
       (b', tb, eb, _) <- infer env' b
       -- An arrow nobody wrote allows Alloc, as a written one does (implicitAlloc).
       pure (mk x' t' b', arrow t' (S.insert allocE eb) tb, S.empty, Nothing)
+
+    -- A record's field types at the given type arguments, each with whether implicitBox put
+    -- it in a Box the record's declaration doesn't show.
+    recordFields r tys = do
+      (_, fields, _) <- conInfo env r tys
+      let declared = maybe [] (map snd) (M.lookup r (sRecords sig))
+      pure [(inst env r tys f, isBox f && not (isBox t)) | (f, t) <- zip fields declared]
+    isBox t = case t of TBox _ -> True; _ -> False
+    unboxed t = case t of TBox a -> a; _ -> t
+
+    -- Every field written once, and only fields of the record.
+    fieldNames r rfs fs complete = do
+      let names = map fst fs
+          known = map fst rfs
+      forM_ names $ \f -> unless (f `elem` known) $ failWith Unbound (r ++ " has no field " ++ f)
+      forM_ (zip [0 :: Int ..] names) $ \(i, f) -> when (f `elem` take i names) $ failWith Mismatch (r ++ ": field " ++ f ++ " is written twice")
+      when complete $ forM_ known $ \f -> unless (f `elem` names) $ failWith Mismatch (r ++ " { … } has no field " ++ f ++ "; write every field")
+
+    -- Field values in the order written, each let-bound to a fresh name: (binding, field index, name).
+    fieldValues rfs fts fs = forM fs $ \(f, v) -> do
+      let j = length (takeWhile ((/= f) . fst) rfs)
+          (ft, unb) = fts !! j
+      (v', ev, _) <- check env v (if unb then unboxed ft else ft)
+      (x', _) <- binder env ('%' : f) ft
+      pure ((x', v'), j, (if unb then Box else id) (Var x'), ev)
+
+    -- R { f = e, … }: the constructor R, with the values evaluated in the order written.
+    recordLit r rfs fs = do
+      fieldNames r rfs fs True
+      (_, _, tys) <- conInfo env r []
+      fts <- recordFields r tys
+      vs <- fieldValues rfs fts fs
+      let args = [a | j <- [0 .. length fts - 1], (_, j', a, _) <- vs, j' == j]
+      pure (foldr (\((x, v), _, _, _) b -> Let x v b) (Con r tys args) vs, TData r tys, S.unions [ev | (_, _, _, ev) <- vs], Nothing)
+
+    -- e { f = v, … }: take e apart and build it again, so a unique e is updated in place.
+    recordUpd e fs = do
+      (e', te, ee, _) <- infer env e
+      zt <- zonk te
+      case zt of
+        TData r tys | Just rfs <- M.lookup r (sRecords sig) -> do
+          fieldNames r rfs fs False
+          fts <- recordFields r tys
+          vs <- fieldValues rfs fts fs
+          olds <- forM (zip3 [0 :: Int ..] rfs fts) $ \(j, (f, _), (ft, _)) ->
+            fst <$> binder env (if j `elem` [j' | (_, j', _, _) <- vs] then "_" else '%' : f) ft
+          tmp <- fst <$> binder env "%rec" zt
+          -- e, then the values, then take e apart: values that read e (p { x = p.x + 1 }) are done
+          -- with it by then, so a unique e is reused in place.
+          let args = [fromMaybe (Var x) (lookup j [(j', a) | (_, j', a, _) <- vs]) | (j, x) <- zip [0 ..] olds]
+              body = foldr (\((x, v), _, _, _) k -> Let x v k) (Case (Var tmp) [(r, olds, Con r tys args)]) vs
+          pure (Let tmp e' body, TData r tys, S.unions (ee : [ev | (_, _, _, ev) <- vs]), Nothing)
+        _ -> failWith Mismatch ("can't tell the type before { " ++ unwords (map fst fs) ++ " = … } (got " ++ prettyTy zt ++ "); add a type annotation")
 
     -- A borrow argument: the parameter must be a reference to the variable's type.
     borrow refTy ctor x p = do

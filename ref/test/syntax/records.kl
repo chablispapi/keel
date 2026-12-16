@@ -1,0 +1,45 @@
+-- Records: a data type with one constructor and named fields.
+
+record Point a { x : a ; y : a }
+
+linear record Handle { fd : i64 ; tag : u32 }
+
+linear data Tok = Tok(i64)
+
+-- A record with a linear field is linear, like data.
+linear record Slot { tok : Tok ; uses : i64 }
+
+-- A recursive field needs no Box (implicitBox), in a record too.
+record Node { val : i64 ; next : Option Node }
+
+def moveX : Point i64 -> i64 ->{Panic} Point i64 =
+  \p dx. p { x = p.x + dx }
+
+def norm1 : Point i64 ->{Panic} i64 = \p. p.x + p.y
+
+-- Positional patterns still work: the constructor is named like the record.
+def swap : forall a. Point a -> Point a = \p. case p of { Point(a, b) -> Point { x = b, y = a } }
+
+def close : Handle ->{Panic} i64 = \h. case h of { Handle(fd, tag) -> fd + (tag as i64) }
+
+-- Updating a field that isn't linear keeps the linear one. (s.uses would drop s.tok.)
+def reset : Slot -> Slot = \s. s { uses = 7 }
+
+def spend : Slot ->{Panic} i64 = \s. case s of { Slot(t, n) -> case t of { Tok(v) -> v * 100 + n } }
+
+def total : Node ->{Panic} i64 =
+  \n. case n.next of { None -> n.val | Some(m) -> n.val + total m }
+
+main =
+  let p = Point { x = 3, y = 4 } in
+  let q = moveX p 10 in
+  out(norm1 q);
+  -- Fields may be written in any order; they're evaluated as written.
+  let r = Point { y = (out(1); 1), x = (out(2); 2) } in
+  out(norm1 (swap r));
+  out(close (Handle { fd = 5, tag = 7u32 }));
+  out(spend (reset (Slot { tok = Tok(9), uses = 0 })));
+  out(total (Node { val = 1, next = Some(Node { val = 2, next = None }) }));
+  let w = Point { x = 1, y = 2 } { y = 20 } in
+  out(w.y);
+  q.x

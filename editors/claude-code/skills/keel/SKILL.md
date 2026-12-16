@@ -64,7 +64,7 @@ main = printInt (area (Rect(3, 4))); putc('\n'); 0
 ```
 
 - **Functions:** `\x y. e` is a λ, `f x y` an application, `let x = e in e` a binding,
-  `let (a, b) = p in e` takes a pair apart, and `e1; e2` is sequencing. `if` always has an `else`.
+  `let (a, b, c) = t in e` takes a tuple apart, and `e1; e2` is sequencing. `if` always has an `else`.
 - **Effects:** they go in the arrow, `a ->{IO, Panic, Diverge} b`. The ones you'll use most:
   - `Panic`: checked arithmetic (`+ - *` panic on overflow), `/`, array indexing.
   - `Diverge`: recursion that isn't on a part of a parameter (a variable a `case` bound from
@@ -91,6 +91,12 @@ main = printInt (area (Rect(3, 4))); putc('\n'); 0
   `keelc check` prints the effects a definition actually has, so copy them from the error.
 - **Lists:** `Cons(x, box rest)` builds one, and `case xs of { Nil -> … | Cons(x, rest) -> … }`
   takes it apart; `rest` is a `Box (List a)`. Strings are `List u8`, and `'a'` is a `u8`.
+- **Your own recursive data needs no `Box`:** `data Tree = Leaf | Node(Tree, i64, Tree)` builds
+  with `Node(l, v, r)` and matches with `Node(l, v, r) -> sum l + v + sum r`; keelc adds the
+  boxes. Only fields written with `Box` (like the prelude's `List`) need `box`/`unbox`.
+- **Records:** `record Point { x : i64 ; y : i64 }` (fields separated by `;`), built with
+  `Point { x = 1, y = 2 }` (by `,`), read with `p.x`, copied with `p { x = 3 }`, and still
+  matched by position: `case p of { Point(a, b) -> … }`. `linear record` for resources.
 - **Printing:** `println "text"`, `printInt n` (no newline), `putc('\n')`, `out(n)` (number plus
   newline). Numbers become text with `string.fromInt n`.
 - **Integers:** widths are inferred from context, otherwise `i64`. Convert with `e as u8`, which
@@ -117,7 +123,6 @@ Each of these has tripped up someone who had the spec open:
 | a variable named `as`, `main`, `linear`, `in`, `of`, `with`, `mut`, `land` or another keyword | `parse error … unexpected reserved word "as"` | another name: `ts`, `prog`, `isLin` |
 | `def n : i64 = twice 3`, or any top-level value that isn't a λ (a list, a call) | `keelc check` accepts it, but `keelc run` can end in `<<loop>>` and `keelc build` says `not supported yet: top-level definition n that is neither a λ nor a cocase` | a function of Unit, `def n : Unit -> i64 = \u. twice 3`, called as `n ()` |
 | `Some (4)` or `Cons (x, rest)`, with a space | `Some has 1 field: write Some(…), with no space before the parenthesis`; in a pattern, a parse error | `Some(4)`: a constructor's fields follow its name with no space. With a space, `g None (Some(4))` passes `g` two arguments |
-| `(a, b, c)` | parse error at the second `,`: there are only pairs | `(a, (b, c))` |
 | `Cons('+', rest)` in a pattern | parse error: literals only work as the top-level alternatives | `Cons(c, rest) -> if c == '+' then … else …` |
 | `map.insert k v m` | type error: no type classes | pass the comparison: `map.insert compareInt k v m`, `string.compare` for strings |
 | an unused linear value | `Dropped: x is linear but unused` | consume it (pass it on, or match it to the end) |
@@ -139,7 +144,10 @@ Each of these has tripped up someone who had the spec open:
 | `post(rx, m)` with `m` a variable, or `post` in a function `main` calls | `m is a Rx constructor written out there`, or `only def interrupt, and what it calls, posts to a queue` | `post(rx, Byte(b))`, in the handler's side only |
 | a `forall 'e` function that handles `Log` around a `'e` argument, called with a `Log`-performing function | `quiet handles Log around code with effect 'e, and here 'e has Log` | handle the argument's `Log` before passing it: `quiet (\u. handle … with Log { … })` |
 | `write8 p` with `p` a pair variable, in a `!Alloc` function | `… is !Alloc, but it uses p, which holds a heap block` | write the pair at the call, `write8(a, v)`: then the two words go in registers |
-| `p.x` on data | `can't tell the type before .x (got P); add a type annotation`. Ignore the hint: `.obs` is only for codata, and data has no field access | match: `case p of { P(x, _) -> x }` |
+| `p.x` on data | `can't tell the type before .x (got P); add a type annotation`. Ignore the hint: `.f` is for records, codata and bitdata, not data | declare it as a `record`, or match: `case p of { P(x, _) -> x }` |
+| `s.uses` on a `linear record` (or one with a linear field) | `Dropped: _ is linear but unused`: reading one field drops the others | take it apart: `case s of { Slot(t, n) -> … }`; `s { uses = 0 }` is fine when the replaced field isn't linear |
+| `Point { x = 1 ; y = 2 }` | `parse error: expecting }` | a record value separates fields with `,`: `Point { x = 1, y = 2 }` (the declaration uses `;`) |
+| `Point { x = 1 }` for a record with more fields | `Point { … } has no field y; write every field` | write every field; to change some, update an existing one: `p { x = 1 }` |
 | `a + b` on range types that can overflow their base type, without `Panic` | `a + b can overflow u16: 0..50000 + 0..50000 reaches 100000; this makes the function Panic` | widen first (`(a as u32) + (b as u32)`), tighten the range, or add `Panic` |
 | `x as Altitude` from a wider integer, without `Panic` | `x as Altitude can fail: 0..65535 does not fit 0..50000; this makes the function Panic` | add `Panic` at the input boundary, or narrow `x`'s type or interval first |
 | `50001` where `Altitude` (`0 .. 50000`) is expected | `literal 50001 is out of range for Altitude (0..50000)` | use a literal inside the declared interval |

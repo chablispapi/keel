@@ -1,0 +1,3 @@
+-- A record literal gives every field.
+record P { a : i64 ; b : i64 }
+main = let p = P { a = 1 } in p.a

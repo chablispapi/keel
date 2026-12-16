@@ -373,6 +373,10 @@
     "named": false
   },
   {
+    "type": "record",
+    "named": false
+  },
+  {
     "type": "string",
     "named": true
   },

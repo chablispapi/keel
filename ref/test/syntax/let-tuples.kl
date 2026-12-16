@@ -1,0 +1,21 @@
+-- let (a, b, c, …) = e takes an n-tuple apart (right-nested pairs, like tuple expressions).
+
+linear data Tok = Tok(i64)
+
+def spend : Tok -> i64 = \t. case t of { Tok(n) -> n }
+
+def three : i64 ->{Panic} (i64, i64, i64) = \n. (n, n * 2, n * 3)
+
+-- A linear component is consumed exactly once.
+def mixed : (Tok, i64, Tok, i64) ->{Panic} i64 =
+  \q. let (a, x, b, y) = q in spend a + x + spend b + y
+
+main =
+  let (a, b, c) = three 5 in
+  let (p, q, r) = (1, (2, 3)) in
+  let (s, t, u, v, w) = (10, 20, 30, 40, 50) in
+  out(a + b + c);
+  out(p + q + r);
+  out(s + t + u + v + w);
+  out(mixed (Tok(1), 2, Tok(3), 4));
+  a + w

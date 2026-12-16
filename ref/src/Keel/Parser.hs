@@ -796,6 +796,7 @@ startsDecl = do
     TKw KwDef -> True
     TIdent "queue" -> True
     TIdent "type" -> True
+    TIdent "record" -> True
     _ -> False
 
 moduleP :: P Module
@@ -831,8 +832,13 @@ decl :: P (Decl, [(String, Pos)])
 decl = do
   t <- peek
   case tokKind t of
-    TKw KwLinear -> dataDecl
+    TKw KwLinear -> do
+      (_, t2) <- peek2
+      case tokKind t2 of
+        TIdent "record" -> advance >> recordDecl True
+        _ -> dataDecl
     TKw KwData -> dataDecl
+    TIdent "record" -> recordDecl False
     TKw KwCodata -> codataDecl
     TKw KwEffect -> effectDecl
     TKw KwBitdata -> bitdataDecl
@@ -909,6 +915,12 @@ decl = do
       expectSym SEq
       cs <- sepBy1 ctor SBar
       pure (Data lin name ps [c | (c, _) <- cs], s : map snd cs)
+    recordDecl lin = do
+      _ <- advance -- "record"
+      (name, s) <- site upper
+      ps <- manyLower
+      fs <- braces (sepEndBy ((,) <$> lower <* expectSym SColon <*> ty) SSemi SBraceR)
+      pure (Record lin name ps fs, [s])
     manyLower = do
       t <- peek
       case tokKind t of
@@ -1195,15 +1207,19 @@ opExpr = located $ do
       _ <- advance -- "let"
       t <- peek
       bind <- case tokKind t of
-        TSym SParenL -> Left <$> parens ((,) <$> lower <* expectSym SComma <*> lower)
+        TSym SParenL -> Left <$> parens ((:) <$> lower <* expectSym SComma <*> sepBy1 lower SComma)
         _ -> Right <$> lower
       expectSym SEq
       e <- expr
       expectKw KwIn
       body <- expr
       pure $ case bind of
-        Left (x, y) -> LetPair x y e body
+        Left xs -> letTuple xs e body
         Right x -> Let x e body
+    -- let (a, b, c) = e: right-nested pairs, matching tuple expressions and types.
+    letTuple [x, y] e b = LetPair x y e b
+    letTuple (x : rest) e b = LetPair x "tup%" e (letTuple rest (Var "tup%") b)
+    letTuple _ _ _ = error "unreachable: let tuple with fewer than 2 names"
     varE = do
       _ <- advance -- "var"
       x <- lower
@@ -1342,6 +1358,10 @@ postfix = atom >>= go
       (t1, t2) <- peek2
       case (tokKind t1, tokKind t2) of
         (TSym SDot, TIdent o) -> advance >> advance >> go (Proj acc o)
+        -- e { f = v, … }: record update (an expression is never followed by "{ name" otherwise).
+        (TSym SBraceL, TIdent _) -> do
+          fs <- braces (sepBy ((,) <$> lower <* expectSym SEq <*> expr) SComma SBraceR)
+          go (BitsLit recordUpdate (("%rec", acc) : fs))
         (TSym SBrackL, _) -> do
           ts <- brackets (sepBy ty SComma SBrackR)
           let acc' = case acc of

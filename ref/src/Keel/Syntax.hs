@@ -463,6 +463,7 @@ data Decl
   | RangeType String IntTy Integer Integer -- ^ name, base integer, lo, hi; front end only
   | Cell String IntTy (Maybe Integer) Integer -- ^ name, element type, array length (Nothing: one), initial value
   | Queue String String Integer -- ^ name, message data type, capacity; front end only ("Keel.Infer" makes it cells)
+  | Record Bool String [String] [(String, Ty)] -- ^ linear?, name, type parameters, fields; front end only (see 'recordData')
   deriving (Eq, Show)
 
 data Program = Program [Decl] Term
@@ -484,6 +485,68 @@ hartE = "Hart"
 panicE = "Panic"
 divergeE = "Diverge"
 allocE = "Alloc"
+
+-- | A record is a data type with one constructor, named like the type, whose fields have
+-- names (spec/surface.md). This adds that data type next to each 'Record', which stays for
+-- inference to resolve @R { f = e, … }@, @e.f@ and @e { f = e, … }@ by field name.
+recordData :: Program -> Program
+recordData (Program decls main) = Program (concatMap decl decls) main
+  where
+    decl d = case d of
+      Record lin r ps fs -> [d, Data lin r ps [(r, map snd fs)]]
+      _ -> [d]
+
+-- | Record update @e { f = v, … }@ reaches inference as this 'BitsLit' name, with @e@ as the
+-- first field (named "%rec"): the parser can't tell which record @e@ is.
+recordUpdate :: String
+recordUpdate = "%upd"
+
+-- | Recursive fields need no written Box (spec/surface.md): a data field whose type stores,
+-- inline, a type that stores the field's own type inline (well-formedness rule 2) is put in a
+-- Box. Constructor arguments for those fields are boxed, and pattern variables bound to them
+-- are unboxed, so the program reads as if the field had its declared type. Fields that already
+-- say Box are left alone, so explicit Box code means the same as before.
+implicitBox :: Program -> Program
+implicitBox (Program decls main)
+  | M.null auto = Program decls main
+  | otherwise = Program (map decl decls) (term main)
+  where
+    datas = M.fromList [(d, concatMap snd cs) | Data _ d _ cs <- builtinDataDecls ++ decls]
+    inline t = case t of
+      TData d as | M.member d datas -> d : concatMap inline as
+      TPair a b -> inline a ++ inline b
+      _ -> []
+    reach d0 = go S.empty (concatMap inline (M.findWithDefault [] d0 datas))
+      where
+        go seen [] = seen
+        go seen (d : ds)
+          | d `S.member` seen = go seen ds
+          | otherwise = go (S.insert d seen) (concatMap inline (M.findWithDefault [] d datas) ++ ds)
+    closes d f = any (\e -> e == d || d `S.member` reach e) (inline f)
+    -- constructor ↦ which fields are boxed here
+    auto =
+      M.fromList
+        [ (c, bs)
+        | Data _ d _ cs <- decls
+        , (c, fs) <- cs
+        , let bs = map (closes d) fs
+        , or bs
+        ]
+    decl dc = case dc of
+      Data lin d ps cs -> Data lin d ps [(c, maybe fs (\bs -> zipWith (\b f -> if b then TBox f else f) bs fs) (M.lookup c auto)) | (c, fs) <- cs]
+      Def f t e -> Def f t (term e)
+      _ -> dc
+    term tm = descend term $ case tm of
+      Con c tys args | Just bs <- M.lookup c auto, length bs == length args -> Con c tys (zipWith (\b a -> if b then Box a else a) bs args)
+      Case e alts -> Case e (map alt alts)
+      _ -> tm
+    alt (c, xs, b) = case M.lookup c auto of
+      Just bs | length bs == length xs ->
+        let raw x = x ++ "%box"
+            xs' = zipWith (\on x -> if on && x /= "_" then raw x else x) bs xs
+            b' = foldr (\(on, x) acc -> if on && x /= "_" then Let x (Unbox (Var (raw x))) acc else acc) b (zip bs xs)
+         in (c, xs', b')
+      _ -> (c, xs, b)
 
 -- | Surface rows imply Alloc (spec/surface.md): every arrow allows it unless it says @!Alloc@.
 -- Keel Core has no implicit labels, so the front end turns @!Alloc@ into a row without Alloc

@@ -259,7 +259,7 @@ def orErr : Option (List u8) -> Option (List u8) -> Option (List u8) =
 -- Sig(data ↦ (linear?, (params, constructors)), constructor ↦ (fields, data), def ↦ type,
 -- effect ↦ operations (Ctor(op, [argument, result])), operation ↦ (effect, (argument, result)),
 -- type variables in scope ↦ linear?, effect variables in scope, λ definition ↦ arity,
--- codata ↦ (params, observations as Ctor(o, [type]))).
+-- codata ↦ (params, observations as Ctor(o, [type])), symbols, record ↦ fields as Ctor(f, [type])).
 data Sig = Sig(
   map.Map u32 (Bool, (List u32, List Ctor)),
   map.Map u32 (List Ty, u32),
@@ -270,21 +270,27 @@ data Sig = Sig(
   List u32,
   map.Map u32 i64,
   map.Map u32 (List u32, List Ctor),
-  SymTab)
+  SymTab,
+  map.Map u32 (List Ctor))
 
-def sigData : Sig -> map.Map u32 (Bool, (List u32, List Ctor)) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb) -> d }
-def sigCons : Sig -> map.Map u32 (List Ty, u32) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb) -> c }
-def sigDefs : Sig -> map.Map u32 Ty = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb) -> f }
-def sigEffs : Sig -> map.Map u32 (List Ctor) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb) -> e }
-def sigOps : Sig -> map.Map u32 (u32, (Ty, Ty)) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb) -> o }
-def sigTv : Sig -> map.Map u32 Bool = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb) -> tv }
-def sigEv : Sig -> List u32 = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb) -> ev }
-def sigArity : Sig -> map.Map u32 i64 = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb) -> ar }
-def sigCodata : Sig -> map.Map u32 (List u32, List Ctor) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb) -> co }
-def sigTab : Sig -> SymTab = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb) -> tb }
+def sigRecords : Sig -> map.Map u32 (List Ctor) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) -> rc }
+
+def recordsOf : List Decl ->{Diverge} List (u32, List Ctor) =
+  \ds. concatMap (\d. case d of { DRecord(lin, n, ps, fs) -> Cons((n, fs), box Nil) | _ -> Nil }) ds
+
+def sigData : Sig -> map.Map u32 (Bool, (List u32, List Ctor)) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) -> d }
+def sigCons : Sig -> map.Map u32 (List Ty, u32) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) -> c }
+def sigDefs : Sig -> map.Map u32 Ty = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) -> f }
+def sigEffs : Sig -> map.Map u32 (List Ctor) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) -> e }
+def sigOps : Sig -> map.Map u32 (u32, (Ty, Ty)) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) -> o }
+def sigTv : Sig -> map.Map u32 Bool = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) -> tv }
+def sigEv : Sig -> List u32 = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) -> ev }
+def sigArity : Sig -> map.Map u32 i64 = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) -> ar }
+def sigCodata : Sig -> map.Map u32 (List u32, List Ctor) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) -> co }
+def sigTab : Sig -> SymTab = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) -> tb }
 
 def withVars : map.Map u32 Bool -> List u32 -> Sig -> Sig =
-  \tv ev s. case s of { Sig(d, c, f, e, o, tv0, ev0, ar, co, tb) -> Sig(d, c, f, e, o, tv, ev, ar, co, tb) }
+  \tv ev s. case s of { Sig(d, c, f, e, o, tv0, ev0, ar, co, tb, rc) -> Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc) }
 
 def ty1 : Ty -> List Ty = \t. Cons(t, box Nil)
 def ty2 : Ty -> Ty -> List Ty = \a b. Cons(a, box Cons(b, box Nil))
@@ -439,7 +445,7 @@ def buildSigOnly : SymTab -> List Decl ->{Diverge, Panic} Sig =
                 map (\o. case o of { Ctor(op, ar) -> (op, (l, (nth 0 ar, nth 1 ar))) }) os) effs in
     let arities = concatMap (\d. case d of { DDef(f, t, e) -> if arity e > 0 then Cons((f, arity e), box Nil) else Nil | _ -> Nil }) decls in
     let codatas = concatMap (\d. case d of { DCodata(n, ps, os) -> Cons((n, (ps, os)), box Nil) | _ -> Nil }) decls in
-    Sig(fromPairs datas, fromPairs cons, fromPairs defs, fromPairs effs, fromPairs ops, map.Tip, Nil, fromPairs arities, fromPairs codatas, tab)
+    Sig(fromPairs datas, fromPairs cons, fromPairs defs, fromPairs effs, fromPairs ops, map.Tip, Nil, fromPairs arities, fromPairs codatas, tab, fromPairs (recordsOf decls))
 
 -- Keel.Check.buildSig: the signature of the declarations (with Option and Array), and the
 -- first error in them.
@@ -455,7 +461,7 @@ def buildSig : SymTab -> List Decl ->{Diverge, Panic} (Sig, Option (List u8)) =
                 map (\o. case o of { Ctor(op, ar) -> (op, (l, (nth 0 ar, nth 1 ar))) }) os) effs in
     let arities = concatMap (\d. case d of { DDef(f, t, e) -> if arity e > 0 then Cons((f, arity e), box Nil) else Nil | _ -> Nil }) decls in
     let codatas = concatMap (\d. case d of { DCodata(n, ps, os) -> Cons((n, (ps, os)), box Nil) | _ -> Nil }) decls in
-    let s = Sig(fromPairs datas, fromPairs cons, fromPairs defs, fromPairs effs, fromPairs ops, map.Tip, Nil, fromPairs arities, fromPairs codatas, tab) in
+    let s = Sig(fromPairs datas, fromPairs cons, fromPairs defs, fromPairs effs, fromPairs ops, map.Tip, Nil, fromPairs arities, fromPairs codatas, tab, fromPairs (recordsOf decls)) in
     let types = append (map fst datas) (map fst codatas) in
     let inDecl = \ps. withVars (fromPairs (map (\p. (p, false)) ps)) Nil s in
     let err =
@@ -1042,7 +1048,9 @@ def infer : St -> Env -> Term ->{Diverge, Panic} R =
         | None -> R(tm, TUnit, Nil, failSt st "Mismatch" (append (symStr (stTab st) f) ": wrong type arguments")) })
     | EProj(e, o) -> (case infer st env (unbox e) of
         { R(e2, te, ee, st) -> case zonk st te of
-            { TData(d, tys) -> if isNil (unbox tys) && has d (envBits env) then bitsProj st env e2 ee d o else (case get d (sigCodata (envSig env)) of
+            { TData(d, tys) -> if isNil (unbox tys) && has d (envBits env) then bitsProj st env e2 ee d o
+                else if fieldIndex o (recordFieldsOf env d) 0 >= 0 then recordProj st env e2 ee d (unbox tys) (recordFieldsOf env d) o
+                else (case get d (sigCodata (envSig env)) of
                 { Some(po) -> let (ps, obs) = po in
                     (case firstOf (\c. case c of { Ctor(n, ts) -> if eq n o then Some(nth 0 ts) else None }) obs of
                       { Some(ot) -> R(EProj(box e2, o), substTy (fromPairs (zipL ps (unbox tys))) map.Tip ot, ee, st)
@@ -1055,9 +1063,13 @@ def infer : St -> Env -> Term ->{Diverge, Panic} R =
     | EBorrowMut(x) -> (case envLocal env x of
         { Some(xt) -> let (x2, t) = xt in R(EBorrowMut(x2), t, Nil, st)
         | None -> R(tm, TUnit, Nil, failSt st "NotAPlace" (append (symStr (stTab st) x) " is not a local variable")) })
-    | EBits(c, fs) -> (case get c (envBits env) of
-        { None -> R(tm, TUnit, Nil, failSt st "Unbound" (append "bitdata " (symStr (stTab st) c)))
-        | Some(info) -> let (it, fields) = info in bitsLit st env c it fields (unbox fs) }) }
+    | EBits(c, fs) ->
+        if string.equal (symStr (stTab st) c) "%upd" then recordUpd st env (unbox fs)
+        else (case get c (sigRecords (envSig env)) of
+          { Some(rfs) -> recordLit st env c rfs (unbox fs)
+          | None -> (case get c (envBits env) of
+              { None -> R(tm, TUnit, Nil, failSt st "Unbound" (append "bitdata " (symStr (stTab st) c)))
+              | Some(info) -> let (it, fields) = info in bitsLit st env c it fields (unbox fs) }) }) }
 
 -- A polymorphic definition at these types and fresh effect variables: f[τ̄; ε̄]. The core
 -- term carries the effect arguments after the types, each as the row of Unit ->ε Unit.
@@ -1669,6 +1681,127 @@ def bitsCon : St -> Env -> u32 -> u32 -> Term ->{Diverge, Panic} R =
   \st env c it x. case check st env x (TInt(it)) of { C(x2, ex, st) -> R(x2, TData(c, box Nil), ex, st) }
 
 -- Status { field = e, … }: the fields shifted into place and or-ed.
+-- Records (Keel.Infer recordLit, recordUpd and the record case of e.f) ------------------------
+
+def recordFieldsOf : Env -> u32 ->{Diverge} List Ctor =
+  \env r. case get r (sigRecords (envSig env)) of { Some(fs) -> fs | None -> Nil }
+
+def fieldIndex : u32 -> List Ctor -> i64 ->{Diverge} i64 =
+  \f rfs i. case rfs of { Nil -> 0 - 1 | Cons(c, rest) -> if ctorName c == f then i else fieldIndex f (unbox rest) (i +% 1) }
+
+private def atOr : forall (a : Free). i64 -> a -> List a ->{Diverge} a =
+  \i d xs. case xs of { Nil -> d | Cons(x, rest) -> if i == 0 then x else atOr (i -% 1) d (unbox rest) }
+
+private def isTBox : Ty -> Bool = \t. case t of { TBox(a) -> true | _ -> false }
+private def unTBox : Ty -> Ty = \t. case t of { TBox(a) -> unbox a | _ -> t }
+
+-- The record's field types at tys, each with whether implicitBox put it in a Box.
+private def recordFields : Env -> u32 -> List Ty -> List Ctor ->{Diverge, Panic} List (Ty, Bool) =
+  \env r tys rfs.
+    let fields = case get r (sigCons (envSig env)) of { Some(info) -> let (fs, d) = info in fs | None -> Nil } in
+    map (\p. let (ft, c) = p in (ft, isTBox ft && not (isTBox (nth 0 (ctorFields c))))) (zipL (instFields (envSig env) r tys fields) rfs)
+
+private def firstDup : List u32 -> List u32 ->{Diverge} Option u32 =
+  \seen xs. case xs of { Nil -> None | Cons(x, rest) -> if elem x seen then Some(x) else firstDup (Cons(x, box seen)) (unbox rest) }
+
+-- Every field written once, and only the record's fields: (error kind, message) otherwise.
+private def fieldErr : SymTab -> u32 -> List Ctor -> List Alt -> Bool ->{Diverge, Panic} Option (List u8, List u8) =
+  \tab r rfs fs complete.
+    let names = map (\a. case a of { Alt(f, xs, e) -> f }) fs in
+    let rn = symStr tab r in
+    case firstOf (\f. if fieldIndex f rfs 0 < 0 then Some(f) else None) names of
+      { Some(f) -> Some(("Unbound", append rn (append " has no field " (symStr tab f))))
+      | None -> case firstDup Nil names of
+          { Some(f) -> Some(("Mismatch", append rn (append ": field " (append (symStr tab f) " is written twice"))))
+          | None -> if not complete then None else
+              case firstOf (\c. if elem (ctorName c) names then None else Some(ctorName c)) rfs of
+                { Some(f) -> Some(("Mismatch", append rn (append " { … } has no field " (append (symStr tab f) "; write every field"))))
+                | None -> None } } }
+
+-- Field values in the order written, each checked and given a hidden name:
+-- (name, (value, (field index, constructor argument))), their effects.
+private def fieldValues : St -> Env -> List Ctor -> List (Ty, Bool) -> List Alt ->{Diverge, Panic} (List (u32, (Term, (i64, Term))), (List u32, St)) =
+  \st env rfs fts fs. case fs of
+    { Nil -> (Nil, (Nil, st))
+    | Cons(a, rest) -> case a of
+        { Alt(f, xs, v) ->
+            let j = fieldIndex f rfs 0 in
+            let (ft, unb) = atOr j (TUnit, false) fts in
+            case check st env v (if unb then unTBox ft else ft) of
+              { C(v2, ev, st) ->
+                  let (x2, es) = binder st env (mkBoxed f) ft in let (env2, st) = es in
+                  let arg = if unb then EBox(box EVar(x2)) else EVar(x2) in
+                  let (more, r) = fieldValues st env rfs fts (unbox rest) in let (eff, st) = r in
+                  (Cons((x2, (v2, (j, arg))), box more), (sUnion ev eff, st)) } } }
+
+private def letValues : List (u32, (Term, (i64, Term))) -> Term ->{Diverge} Term =
+  \vs body. case vs of
+    { Nil -> body
+    | Cons(v, rest) -> let (x, r) = v in let (e, ja) = r in ELet(x, box e, box (letValues (unbox rest) body)) }
+
+-- Constructor arguments: the written value of field j, else the old field's variable.
+private def argsFrom : i64 -> List u32 -> List (u32, (Term, (i64, Term))) ->{Diverge} List Term =
+  \j olds vs. case olds of
+    { Nil -> Nil
+    | Cons(o, rest) ->
+        let a = case firstOf (\v. let (x, r) = v in let (e, ja) = r in let (j2, arg) = ja in if j2 == j then Some(arg) else None) vs of
+          { Some(arg) -> arg | None -> EVar(o) } in
+        Cons(a, box (argsFrom (j +% 1) (unbox rest) vs)) }
+
+-- R { f = e, … }: the constructor, with the values evaluated in the order written.
+private def recordLit : St -> Env -> u32 -> List Ctor -> List Alt ->{Diverge, Panic} R =
+  \st env r rfs fs. case fieldErr (stTab st) r rfs fs true of
+    { Some(km) -> let (k, m) = km in R(EUnit, TUnit, Nil, failSt st k m)
+    | None ->
+        let (d, rest) = conInfo st env r Nil in let (fields, rest) = rest in let (tys, st) = rest in
+        let fts = recordFields env r tys rfs in
+        let (vs, rest) = fieldValues st env rfs fts fs in let (eff, st) = rest in
+        R(letValues vs (ECon(r, box tys, box (argsFrom 0 (map ctorName rfs) vs))), TData(r, box tys), eff, st) }
+
+-- e.f on a record: a case taking the field out.
+private def recordProj : St -> Env -> Term -> List u32 -> u32 -> List Ty -> List Ctor -> u32 ->{Diverge, Panic} R =
+  \st env e2 ee d tys rfs o.
+    let j = fieldIndex o rfs 0 in
+    let fts = recordFields env d tys rfs in
+    let names = map (\i. if i == j then mkBoxed o else sUnderscore ()) (range (length fts)) in
+    let (xs, es) = binders st env (zipL names (map fst fts)) in let (env2, st) = es in
+    let (ft, unb) = atOr j (TUnit, false) fts in
+    let x = atOr j (sEmpty ()) xs in
+    let rt = if unb then unTBox ft else ft in
+    R(ECase(box e2, box Cons(Alt(d, xs, if unb then EUnbox(box EVar(x)) else EVar(x)), box Nil)), rt, ee, setIv st (tyIv (envRanges env) (zonk st rt)))
+
+-- e { f = v, … }: e, then the values, then take e apart and build it again, so a unique e is
+-- reused in place.
+private def recordUpd : St -> Env -> List Alt ->{Diverge, Panic} R =
+  \st env all. case all of
+    { Nil -> R(EUnit, TUnit, Nil, st)
+    | Cons(a0, more) -> case a0 of
+        { Alt(rf, xs0, e) -> case infer st env e of
+            { R(e2, te, ee, st) ->
+                let zt = zonk st te in
+                let fs = unbox more in
+                case zt of
+                  { TData(r, tys) -> (case get r (sigRecords (envSig env)) of
+                      { Some(rfs) -> recordRebuild st env e2 ee r (unbox tys) rfs fs zt
+                      | None -> R(e2, TUnit, Nil, failSt st "Mismatch" (updMsg (stTab st) fs)) })
+                  | _ -> R(e2, TUnit, Nil, failSt st "Mismatch" (updMsg (stTab st) fs)) } } } }
+
+private def updMsg : SymTab -> List Alt ->{Diverge, Panic} List u8 =
+  \tab fs. append "can't tell the type before { " (append (string.join " " (map (\a. case a of { Alt(f, xs, e) -> symStr tab f }) fs)) " = … }; add a type annotation")
+
+private def recordRebuild : St -> Env -> Term -> List u32 -> u32 -> List Ty -> List Ctor -> List Alt -> Ty ->{Diverge, Panic} R =
+  \st env e2 ee r tys rfs fs zt. case fieldErr (stTab st) r rfs fs false of
+    { Some(km) -> let (k, m) = km in R(EUnit, TUnit, Nil, failSt st k m)
+    | None ->
+        let fts = recordFields env r tys rfs in
+        let (vs, rest) = fieldValues st env rfs fts fs in let (eff, st) = rest in
+        let (tmp, es) = binder st env (mkBoxed r) zt in let (env2, st) = es in
+        let written = map (\v. let (x, rr) = v in let (e, ja) = rr in let (j, arg) = ja in j) vs in
+        let names = map (\i. if any (\w. w == i) written then sUnderscore () else mkBoxed (ctorName (atOr i (Ctor(sEmpty (), Nil)) rfs))) (range (length fts)) in
+        let (olds, es) = binders st env (zipL names (map fst fts)) in let (env3, st) = es in
+        let rebuilt = ECase(box EVar(tmp), box Cons(Alt(r, olds, ECon(r, box tys, box (argsFrom 0 olds vs))), box Nil)) in
+        R(ELet(tmp, box e2, box (letValues vs rebuilt)), TData(r, box tys), sUnion ee eff, st) }
+
 def bitsLit : St -> Env -> u32 -> u32 -> List Field -> List Alt ->{Diverge, Panic} R =
   \st env b it fields fs.
     let step = \acc al. let (parts, rest) = acc in let (eff, st) = rest in case al of
@@ -2804,27 +2937,28 @@ def params : Term -> (List u32, Term) =
 -- What a local is: VPart(part?, k) for parameter k or a part of it, else VNone.
 data V = VNone | VPart(Bool, i64)
 
--- TEnv(locals ↦ what they are, other names for group members, assigned variables).
-data TEnv = TEnv(map.Map u32 V, map.Map u32 u32, List u32)
+-- TEnv(locals ↦ what they are, other names for group members, assigned variables, record
+-- field names no codata observation shares).
+data TEnv = TEnv(map.Map u32 V, map.Map u32 u32, List u32, List u32)
 
 -- The recursive groups, with every group that provably terminates made empty.
-def terminatingGroups : List (u32, Term) -> map.Map u32 (List u32) ->{Diverge, Panic} map.Map u32 (List u32) =
-  \defs groups.
+def terminatingGroups : List u32 -> List (u32, Term) -> map.Map u32 (List u32) ->{Diverge, Panic} map.Map u32 (List u32) =
+  \fields defs groups.
     let gs = foldl (\acc fg. let (f, g) = fg in if isNil g || any (\h. namesEq h g) acc then acc else Cons(g, box acc)) Nil (map.toList groups) in
     let bodies = fromPairs defs in
-    let checked = parMapList (\g. (g, terminates bodies g)) gs in
+    let checked = parMapList (\g. (g, terminates fields bodies g)) gs in
     let total = concatMap (\gb. let (g, ok) = gb in if ok then Cons(g, box Nil) else Nil) checked in
     fromPairs (map (\fg. let (f, g) = fg in (f, if any (\t. namesEq t g) total then Nil else g)) (map.toList groups))
 
 def defBody : map.Map u32 Term -> u32 ->{Diverge} Term =
   \defs f. case get f defs of { Some(e) -> e | None -> EUnit }
 
-def terminates : map.Map u32 Term -> List u32 ->{Diverge, Panic} Bool =
-  \defs g.
+def terminates : List u32 -> map.Map u32 Term -> List u32 ->{Diverge, Panic} Bool =
+  \fields defs g.
     let arityOf = \f. let (ps, b) = params (defBody defs f) in length ps in
     -- ponytail: tries every choice of positions; a group with more than 4096 stays diverging.
     if foldl (\acc f. acc *| arityOf f) 1 g > 4096 then false
-    else any (\c. all (\f. decreases defs g c f) g) (choices (map (\f. (f, range (arityOf f))) g))
+    else any (\c. all (\f. decreases fields defs g c f) g) (choices (map (\f. (f, range (arityOf f))) g))
 
 def range : i64 ->{Diverge, Panic} List i64 = \n. rangeFrom 0 n
 def rangeFrom : i64 -> i64 ->{Diverge, Panic} List i64 = \i n. if i < n then Cons(i, box (rangeFrom (i + 1) n)) else Nil
@@ -2839,11 +2973,11 @@ def choices : List (u32, List i64) ->{Diverge} List (map.Map u32 i64) =
 
 def idxOf : map.Map u32 i64 -> u32 ->{Diverge} i64 = \m f. case get f m of { Some(i) -> i | None -> 0 }
 
-def decreases : map.Map u32 Term -> List u32 -> map.Map u32 i64 -> u32 ->{Diverge, Panic} Bool =
-  \defs g idx f.
+def decreases : List u32 -> map.Map u32 Term -> List u32 -> map.Map u32 i64 -> u32 ->{Diverge, Panic} Bool =
+  \fields defs g idx f.
     let (ps, body) = params (defBody defs f) in
     let vals = fromPairs (zipL ps (map (\k. VPart(false, k)) (range (length ps)))) in
-    walk g idx (idxOf idx f) (TEnv(vals, map.Tip, Nil)) body
+    walk g idx (idxOf idx f) (TEnv(vals, map.Tip, Nil, fields)) body
 
 def walk : List u32 -> map.Map u32 i64 -> i64 -> TEnv -> Term ->{Diverge, Panic} Bool =
   \g idx self env tm. case tm of
@@ -2877,7 +3011,7 @@ def dropL : forall (a : Free). i64 -> List a ->{Diverge} List a =
 def memberOf : List u32 -> TEnv -> Term ->{Diverge} Option u32 =
   \g env h. case h of
     { EAt(f, l, c, b) -> memberOf g env (unbox b)
-    | EVar(x) -> (case env of { TEnv(vals, funs, assigned) ->
+    | EVar(x) -> (case env of { TEnv(vals, funs, assigned, rf) ->
         if elem x g && not (has x vals) then Some(x) else get x funs })
     | ETyApp(f, tys) -> if elem f g then Some(f) else None
     | _ -> None }
@@ -2887,18 +3021,36 @@ def valueOf : TEnv -> Term ->{Diverge} V =
   \env e. case e of
     { EAt(f, l, c, b) -> valueOf env (unbox b)
     | EUnbox(x) -> valueOf env (unbox x)
-    | EVar(x) -> (case env of { TEnv(vals, funs, assigned) -> case get x vals of { Some(v) -> v | None -> VNone } })
+    | EVar(x) -> (case env of { TEnv(vals, funs, assigned, rf) -> case get x vals of { Some(v) -> v | None -> VNone } })
+    -- A record field (e.f before inference, a one-alternative case returning a field after).
+    | EProj(e, o) -> (case env of { TEnv(vals, funs, assigned, rf) -> if elem o rf then asPart (valueOf env (unbox e)) else VNone })
+    | ECase(s, alts) -> (case unbox alts of
+        { Cons(al, more) -> (case al of
+            { Alt(c, xs, b) -> case fieldVar b of
+                { Some(x) -> if isNil (unbox more) && elem x xs then asPart (valueOf env (unbox s)) else VNone
+                | None -> VNone } })
+        | Nil -> VNone })
     | _ -> VNone }
+
+-- Record field names that no codata observation shares (Keel.Termination's eFields).
+def recordFieldNames : List Decl ->{Diverge} List u32 =
+  \ds. let obs = concatMap (\d. case d of { DCodata(n, ps, os) -> map ctorName os | _ -> Nil }) ds in
+    filterL (\f. not (elem f obs)) (concatMap (\d. case d of { DRecord(lin, n, ps, fs) -> map ctorName fs | _ -> Nil }) ds)
+
+def asPart : V -> V = \v. case v of { VPart(p, k) -> VPart(true, k) | VNone -> VNone }
+
+def fieldVar : Term ->{Diverge} Option u32 =
+  \b. case b of { EAt(f, l, c, e) -> fieldVar (unbox e) | EUnbox(e) -> fieldVar (unbox e) | EVar(x) -> Some(x) | _ -> None }
 
 def partOf : TEnv -> i64 -> Term ->{Diverge} Bool =
   \env self a. case valueOf env a of { VPart(p, k) -> p && k == self | VNone -> false }
 
 def bindV : u32 -> V -> TEnv ->{Diverge} TEnv =
-  \x v env. case env of { TEnv(vals, funs, assigned) ->
-    TEnv(put x (if elem x assigned then VNone else v) vals, map.delete symCmp x funs, assigned) }
+  \x v env. case env of { TEnv(vals, funs, assigned, rf) ->
+    TEnv(put x (if elem x assigned then VNone else v) vals, map.delete symCmp x funs, assigned, rf) }
 
 def bindFun : u32 -> u32 -> TEnv ->{Diverge} TEnv =
-  \x f env. case bindV x (VNone) env of { TEnv(vals, funs, assigned) -> TEnv(vals, put x f funs, assigned) }
+  \x f env. case bindV x (VNone) env of { TEnv(vals, funs, assigned, rf) -> TEnv(vals, put x f funs, assigned, rf) }
 
 -- The program ---------------------------------------------------------------------------------
 
@@ -2912,7 +3064,8 @@ def declared : Decl ->{Diverge} List u32 =
     | DBitdata(n, it, fs) -> one n
     | DCell(n, it, isArr, len, v) -> one n
     | DQueue(n, dn, len) -> one n
-    | DRange(n, it, ln, lv, hn, hv) -> one n }
+    | DRange(n, it, ln, lv, hn, hv) -> one n
+    | DRecord(lin, n, ps, fs) -> one n }
 
 def tyNames : Ty ->{Diverge} List u32 =
   \t. case t of
@@ -2939,6 +3092,7 @@ def mentions : Decl ->{Diverge} List u32 =
     | DCodata(n, ps, os) -> unions (map (\c. unions (map tyNames (ctorFields c))) os)
     | DEffect(l, ops) -> unions (map (\c. unions (map tyNames (ctorFields c))) ops)
     | DQueue(n, dn, len) -> one dn
+    | DRecord(lin, n, ps, fs) -> unions (map (\c. unions (map tyNames (ctorFields c))) fs)
     | _ -> Nil }
 
 -- The prelude declarations the program doesn't replace: not redeclaring a user name, not
@@ -2954,6 +3108,107 @@ def dropFix : List Decl -> List u32 -> List u32 ->{Diverge} List u32 =
   \lib userNames out.
     let out2 = unions (map (\d. if not (isNil (sInter (declared d) userNames)) || not (isNil (sInter (mentions d) (sUnion userNames out))) then declared d else Nil) lib) in
     if sEqual out2 out then out else dropFix lib userNames out2
+
+-- Recursive fields need no written Box (Keel.Syntax.implicitBox): a field whose type stores,
+-- inline, a type that stores the field's own data type inline is boxed; constructor arguments
+-- for it are boxed and pattern variables bound to it unboxed.
+private def closesCycle : Sig -> u32 -> Ty ->{Diverge} Bool =
+  \s d f. any (\e. e == d || elem d (reachUnboxed s e)) (unboxedData s f)
+
+private def boxFlags : Sig -> List Decl ->{Diverge} List (u32, List Bool) =
+  \s ds. concatMap (\d. case d of
+    { DData(lin, n, ps, cs) -> concatMap (\c. case c of
+        { Ctor(k, fs) ->
+            let bs = map (\f. closesCycle s n f) fs in
+            if any (\b. b) bs then Cons((k, bs), box Nil) else Nil }) cs
+    | _ -> Nil }) ds
+
+private def boxFields : List Bool -> List Ty ->{Diverge} List Ty =
+  \bs fs. case (bs, fs) of
+    { (Cons(b, br), Cons(f, fr)) -> Cons(if b then TBox(box f) else f, box (boxFields (unbox br) (unbox fr)))
+    | _ -> fs }
+
+private def boxArgs : List Bool -> List Term ->{Diverge} List Term =
+  \bs args. case (bs, args) of
+    { (Cons(b, br), Cons(a, ar)) -> Cons(if b then EBox(box a) else a, box (boxArgs (unbox br) (unbox ar)))
+    | _ -> args }
+
+private def boxBinders : List Bool -> List u32 ->{Diverge} List u32 =
+  \bs xs. case (bs, xs) of
+    { (Cons(b, br), Cons(x, xr)) -> Cons(if b && x != sUnderscore () then mkBoxed x else x, box (boxBinders (unbox br) (unbox xr)))
+    | _ -> xs }
+
+private def unboxBinders : List Bool -> List u32 -> Term ->{Diverge} Term =
+  \bs xs body. case (bs, xs) of
+    { (Cons(b, br), Cons(x, xr)) ->
+        let rest = unboxBinders (unbox br) (unbox xr) body in
+        if b && x != sUnderscore () then ELet(x, box EUnbox(box EVar(mkBoxed x)), box rest) else rest
+    | _ -> body }
+
+private def flagsOf : forall (a : Free). map.Map u32 (List Bool) -> u32 -> List a ->{Panic} Option (List Bool) =
+  \auto c xs. case get c auto of
+    { Some(bs) -> if length bs == length xs then Some(bs) else None
+    | None -> None }
+
+private def boxAlt : map.Map u32 (List Bool) -> Alt ->{Diverge, Panic} Alt =
+  \auto a. case a of
+    { Alt(c, xs, b) ->
+        let b2 = boxTerm auto b in
+        case flagsOf auto c xs of
+          { Some(bs) -> Alt(c, boxBinders bs xs, unboxBinders bs xs b2)
+          | None -> Alt(c, xs, b2) } }
+
+private def boxRaw : map.Map u32 (List Bool) -> Alt ->{Diverge, Panic} Alt =
+  \auto a. case a of { Alt(c, xs, b) -> Alt(c, xs, boxTerm auto b) }
+
+def boxTerm : map.Map u32 (List Bool) -> Term ->{Diverge, Panic} Term =
+  \auto tm. let go = \t. boxTerm auto t in
+  case tm of
+    { EAt(f, l, c, e) -> EAt(f, l, c, box (go (unbox e)))
+    | EConvert(t, e) -> EConvert(t, box (go (unbox e)))
+    | EPrim(op, a, b) -> EPrim(op, box (go (unbox a)), box (go (unbox b)))
+    | EIf(c, a, b) -> EIf(box (go (unbox c)), box (go (unbox a)), box (go (unbox b)))
+    | ELam(x, t, b) -> ELam(x, t, box (go (unbox b)))
+    | EApp(f, a) -> EApp(box (go (unbox f)), box (go (unbox a)))
+    | ELet(x, e, b) -> ELet(x, box (go (unbox e)), box (go (unbox b)))
+    | ELetPair(x, y, e, b) -> ELetPair(x, y, box (go (unbox e)), box (go (unbox b)))
+    | EVarIn(x, e, b) -> EVarIn(x, box (go (unbox e)), box (go (unbox b)))
+    | EAssign(x, e) -> EAssign(x, box (go (unbox e)))
+    | ESeq(a, b) -> ESeq(box (go (unbox a)), box (go (unbox b)))
+    | ECon(c, tys, args) ->
+        let xs = map go (unbox args) in
+        (case flagsOf auto c xs of
+          { Some(bs) -> ECon(c, tys, box (boxArgs bs xs))
+          | None -> ECon(c, tys, box xs) })
+    | ECase(e, alts) -> ECase(box (go (unbox e)), box (map (\a. boxAlt auto a) (unbox alts)))
+    | EBox(e) -> EBox(box (go (unbox e)))
+    | EUnbox(e) -> EUnbox(box (go (unbox e)))
+    | EPair(a, b) -> EPair(box (go (unbox a)), box (go (unbox b)))
+    | EHandle(l, e, cs) -> EHandle(l, box (go (unbox e)), box (map (\a. boxRaw auto a) (unbox cs)))
+    | ECocase(d, tys, bs) -> ECocase(d, tys, box (map (\a. boxRaw auto a) (unbox bs)))
+    | EProj(e, o) -> EProj(box (go (unbox e)), o)
+    | EBits(c, fs) -> EBits(c, box (map (\a. boxRaw auto a) (unbox fs)))
+    | _ -> tm }
+
+private def boxDecl : map.Map u32 (List Bool) -> Decl ->{Diverge, Panic} Decl =
+  \auto d. case d of
+    { DData(lin, n, ps, cs) -> DData(lin, n, ps, map (\c. case c of
+        { Ctor(k, fs) -> case flagsOf auto k fs of { Some(bs) -> Ctor(k, boxFields bs fs) | None -> c } }) cs)
+    | DDef(f, t, e) -> DDef(f, t, boxTerm auto e)
+    | other -> other }
+
+-- A record is also a data type with one constructor named like it (Keel.Syntax.recordData).
+def recordData : List Decl ->{Diverge} List Decl =
+  \ds. concatMap (\d. case d of
+    { DRecord(lin, n, ps, fs) -> Cons(d, box Cons(DData(lin, n, ps, Cons(Ctor(n, concatMap ctorFields fs), box Nil)), box Nil))
+    | _ -> Cons(d, box Nil) }) ds
+
+-- The declarations and main with implicit boxes made explicit.
+def implicitBox : SymTab -> List Decl -> Term ->{Diverge, Panic} (List Decl, Term) =
+  \tab ds prog.
+    let flags = boxFlags (buildSigOnly tab ds) ds in
+    if isNil flags then (ds, prog)
+    else let auto = fromPairs flags in (map (\d. boxDecl auto d) ds, boxTerm auto prog)
 
 -- Types with Alloc made explicit (Keel.Syntax.implicitAlloc).
 private def lamCount : Term ->{Diverge} i64 =
@@ -3076,7 +3331,7 @@ def parMapList : forall (a : Free) (b : Free). (a ->{Diverge, Panic} b) -> List 
 -- Pass 1 on every user definition, then main: the core program, or the first error.
 def inferAll : Sig -> List Decl -> Term ->{Diverge, Panic} (List Decl, (Term, Option (List u8))) =
   \s user prog.
-    let groups = terminatingGroups (defsOf user) (recursiveGroups (defsOf user)) in
+    let groups = terminatingGroups (recordFieldNames user) (defsOf user) (recursiveGroups (defsOf user)) in
     let defNames = fromPairs (map (\fe. let (f, e) = fe in (f, true)) (map.toList (sigDefs s))) in
     let xs = xsOf s user in
     let bm = bitMap user in
@@ -3091,6 +3346,7 @@ def inferAll : Sig -> List Decl -> Term ->{Diverge, Panic} (List Decl, (Term, Op
              let st = if elem (sPanic ()) eff then withErr st (stOv st) else st in
              let (e3, st) = finish st e2 in (Cons(DDef(f, resolveSurface bm rm t, e3), box Nil), stErr st) })
       | DBitdata(n, it, fs) -> (Nil, None)
+      | DRecord(lin, n, ps, fs) -> (Nil, None)
       | DRange(n, it, ln, lv, hn, hv) -> (Nil, rangeErr tab d)
       | DQueue(n, dn, len) -> (cellDecls s (Cons(d, box Nil)), None)
       | DCell(n, it, arr, len, v) -> (Cons(d, box Nil), cellErr tab n it arr len v)
@@ -3121,7 +3377,7 @@ def checkCore : SymTab -> List Decl -> Term ->{Diverge, Panic} Core =
       | None ->
           let ds = defsOf user in
           let rawGroups = recursiveGroups ds in
-          let groups = terminatingGroups ds rawGroups in
+          let groups = terminatingGroups Nil ds rawGroups in
           let defErrs = parMapList (\d. case d of
             { DDef(f, t, e) ->
                 let (tv, rest) = unForall t in let (ev, body) = rest in
@@ -3773,7 +4029,8 @@ def elabMain : Term ->{Diverge, Panic} Term = \prog. fst (expr map.Tip prog 0 id
 def program : SymTab -> List Decl -> List (Bool, Decl) -> Term ->{Diverge, Panic} Core =
   \tab prelude decls prog.
     let user = map (\pd. let (p, d) = pd in d) decls in
-    let all = linearizeDecls (map allocDecl (append (withPrelude prelude user) user)) in
+    let (boxed, prog) = implicitBox tab (recordData (append (withPrelude prelude user) user)) prog in
+    let all = linearizeDecls (map allocDecl boxed) in
     let s = buildSigOnly tab all in
     let (core, rest) = inferAll s all prog in let (main2, err) = rest in
     case err of
