@@ -229,6 +229,9 @@ constructor of `D`; of function type, a closure) give progress. Big-step semanti
 describe divergence; recursion may diverge in this stage. Stage 2's `Diverge` effect makes
 that visible in types.
 
+*Machine-checked:* `proofs/Keel/Theorems.agda` (preservation; a fuel-indexed evaluator never
+gets stuck and agrees with `⇓`).
+
 **Theorem 2 (linearity: no duplication, no loss).** Give each value of a `Lin` type created
 during evaluation a unique identity. In the evaluation of a well-typed program, every such
 identity is consumed (matched by `case`, called as a λ° closure, or passed on into exactly one
@@ -244,6 +247,12 @@ one-to-one correspondence with the linear bindings in the current context.
 **Theorem 3 (finite layout).** For every well-formed data type `D`, the size of an unboxed `D`
 value is bounded: the largest constructor's fields, with each `Box` counted as one pointer.
 This follows directly from rule 2.
+
+*Machine-checked:* Theorem 2 in `proofs/Keel/Linearity.agda`, on `⇓` instrumented with
+identities (erasing them gives `⇓`): for each identity, what the environment owns plus what
+evaluation creates equals what it consumes plus what the result owns. Theorem 3 in
+`proofs/Keel/Layout.agda`, with rule 2 stated as a ranking of data types in which a type held
+unboxed ranks below its holder.
 
 ### 1.6 Examples
 

@@ -8,6 +8,7 @@ open import Data.Integer using (ℤ)
 open import Data.Maybe using (Maybe)
 open import Data.Nat using (ℕ; suc; _+_)
 open import Data.Vec using (Vec)
+open import Relation.Binary.Definitions using (DecidableEquality)
 
 infixr 7 _⇒_ _⊸_
 
@@ -30,6 +31,7 @@ record Sig : Set₁ where
     ncon   : Data → ℕ
     arity  : (d : Data) → Fin (ncon d) → ℕ
     fields : (d : Data) (c : Fin (ncon d)) → Vec (Ty Data) (arity d c)
+    _≟ᴰ_   : DecidableEquality Data     -- data types have names
     Glob   : Set
     gty    : Glob → Ty Data
 

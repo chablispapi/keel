@@ -9,10 +9,13 @@ open import Data.Bool using (Bool; true; false)
 open import Data.Fin using (Fin)
 open import Data.Integer using (ℤ; _+_; _-_; _*_; _≟_; _<?_)
 open import Data.Maybe using (just; nothing)
-open import Data.Nat using (ℕ; suc)
+open import Data.Nat using (ℕ; zero; suc)
+import Data.Nat as ℕ
 open import Data.Vec using (Vec; []; _∷_; _++_; lookup)
 open import Relation.Binary.PropositionalEquality using (_≡_)
-open import Relation.Nullary.Decidable using (does)
+open import Relation.Nullary.Decidable using (does; yes; no)
+open import Data.Maybe using (Maybe)
+open import Relation.Binary.PropositionalEquality using (refl)
 
 Tm′ = Tm Σ
 
@@ -69,3 +72,68 @@ module _ (body : Glob → Tm′ 0) where
   data _⊢_⇓*_ {n} ρ where
     []  : ρ ⊢ [] ⇓* []
     arg : ∀ {k e v} {es : Vec _ k} {vs} → ρ ⊢ e ⇓ v → ρ ⊢ es ⇓* vs → ρ ⊢ (e ∷ es) ⇓* (v ∷ vs)
+
+-- A fuel-indexed evaluator. It tells a stuck term (a rule's premise about a value's shape
+-- fails) from one that ran out of fuel, which the big-step relation can't.
+data Res (A : Set) : Set where
+  timeout stuck : Res A
+  done          : A → Res A
+
+infixl 1 _>>=_
+_>>=_ : ∀ {A B : Set} → Res A → (A → Res B) → Res B
+timeout >>= f = timeout
+stuck   >>= f = stuck
+done a  >>= f = f a
+
+arith : Op Σ → Val → Val → Res Val
+arith o (int a) (int b) = done (δ o a b)
+arith o _ _ = stuck
+
+unbox′ : Val → Res Val
+unbox′ (box v) = done v
+unbox′ _ = stuck
+
+module Fuel (body : Glob → Tm′ 0) where
+
+  eval   : ∀ {n} → ℕ → Env n → Tm′ n → Res Val
+  evals  : ∀ {n k} → ℕ → Env n → Vec (Tm′ n) k → Res (Vec Val k)
+  apply  : ℕ → Val → Val → Res Val
+  choose : ∀ {n} → ℕ → Env n → Tm′ n → Tm′ n → Val → Res Val
+  match  : ∀ {n} → ℕ → Env n → (d : Data) → ((c : Fin (ncon d)) → Maybe (Tm′ (arity d c ℕ.+ n)))
+         → Maybe (Tm′ n) → Val → Res Val
+
+  eval zero    ρ e                   = timeout
+  eval (suc k) ρ (var i)             = done (lookup ρ i)
+  eval (suc k) ρ (glob f)            = eval k [] (body f)
+  eval (suc k) ρ (lit m)             = done (int m)
+  eval (suc k) ρ tt                  = done (bool true)
+  eval (suc k) ρ ff                  = done (bool false)
+  eval (suc k) ρ (op o e₁ e₂)        = eval k ρ e₁ >>= λ v₁ → eval k ρ e₂ >>= λ v₂ → arith o v₁ v₂
+  eval (suc k) ρ (if′ e e₁ e₂)       = eval k ρ e >>= choose k ρ e₁ e₂
+  eval (suc k) ρ (lam τ e)           = done (clo ρ e)
+  eval (suc k) ρ (llam τ e)          = done (clo ρ e)
+  eval (suc k) ρ (app e₁ e₂)         = eval k ρ e₁ >>= λ f → eval k ρ e₂ >>= apply k f
+  eval (suc k) ρ (let′ e₁ e₂)        = eval k ρ e₁ >>= λ v → eval k (v ∷ ρ) e₂
+  eval (suc k) ρ (con d c es)        = evals k ρ es >>= λ vs → done (con d c vs)
+  eval (suc k) ρ (case e d alts def) = eval k ρ e >>= match k ρ d alts def
+  eval (suc k) ρ (box′ e)            = eval k ρ e >>= λ v → done (box v)
+  eval (suc k) ρ (unbox e)           = eval k ρ e >>= unbox′
+
+  evals k ρ []       = done []
+  evals k ρ (e ∷ es) = eval k ρ e >>= λ v → evals k ρ es >>= λ vs → done (v ∷ vs)
+
+  apply k (clo ρ e) v = eval k (v ∷ ρ) e
+  apply k _ v = stuck
+
+  choose k ρ e₁ e₂ (bool true)  = eval k ρ e₁
+  choose k ρ e₁ e₂ (bool false) = eval k ρ e₂
+  choose k ρ e₁ e₂ _ = stuck
+
+  match k ρ d alts def (con d′ c vs) with d′ ≟ᴰ d
+  ... | no _ = stuck
+  ... | yes refl with alts c
+  ...   | just b = eval k (vs ++ ρ) b
+  ...   | nothing with def
+  ...     | just e₀ = eval k ρ e₀
+  ...     | nothing = stuck
+  match k ρ d alts def _ = stuck
