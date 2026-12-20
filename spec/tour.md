@@ -147,7 +147,7 @@ and `x := e` binds a new version. After this the core is pure, and linearity of 
 linearity (spec/core.md §3).
 
 **Check.** `checkProgram` (ref/src/Keel/Check.hs:146) is the algorithmic checker of
-spec/core.md §1–4. The Agda development in `proofs/` proves Theorems 1–3 of §1.5 for the
+spec/core.md §1–4. The Lean development in `proofs/` proves Theorems 1–3 of §1.5 for the
 declarative rules of λK₁ (§1), not for this code, which is tested against them. `infer`
 (ref/src/Keel/Check.hs:467) returns a type, an effect and the set of linear variables used.
 Linearity is checked by comparing those sets: a linear variable used twice is `Duplicate`, one

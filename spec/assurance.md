@@ -11,8 +11,8 @@ need, and proves them in types, where SPARK needs separate contracts:
 - An effect missing from a function's type (`MMIO`, `Hart`, `Shared`): the function never touches
   that resource (Theorem 4).
 - Linear values are released exactly once (§1.5). For λK₁, the first-order core with data,
-  `case`, λ, λ° and `Box`, Agda checks Theorems 1–3 in `proofs/` with no postulates: type
-  soundness (preservation, and a fuel-indexed evaluator never gets stuck), linearity (each
+  `case`, λ, λ° and `Box`, Lean checks Theorems 1–3 in `proofs/` with no `sorry` and no
+  axioms of its own: type soundness (preservation, and a fuel-indexed evaluator never gets stuck), linearity (each
   linear value is consumed exactly once) and finite layout. Effects, regions, borrows and the
   algorithmic checker in `ref/` are not formalized: the checker is tested against the rules.
 
@@ -32,7 +32,7 @@ Four things are still missing, and each blocks a real use:
 
 The steps below are ordered by value per effort. Each fits the existing pattern: a label that is
 implied and forbidden with `!`, or a check the elaborator removes before Keel Core, so the
-metatheory and the Agda proofs need little or no change.
+metatheory and the Lean proofs need little or no change.
 
 ## Steps
 
@@ -66,7 +66,7 @@ type Index    = usize in 0 .. 63
     the wrapping forms already have effect `{}` in λK₂.
   - A checked `as R` becomes `if lo <= x && x <= hi then x else panic`.
 
-  Core, the checker and the Agda development are unchanged.
+  Core, the checker and the Lean development are unchanged.
 - **Arrays.** `getAt`/`setAt` on a cell `[τ; n]` with an index of type `usize in 0 .. n−1`
   drop their bounds check and their `Panic`. Growable `Array a` has no static length, so it keeps
   its check; that case is left to refinements (Deferred).
@@ -201,7 +201,7 @@ def descend : Fuel -> i64 ->{!Alloc, !Recurse} i64 = \d x.
   skill's table.
 - **Files:** `Termination.hs` (the shape, beside `walk`), inference (the guarded interval and
   the recorded bound), `keelc stack`, `spec/core.md` §2.4 (the second terminating shape, which
-  needs a short Agda lemma: a guarded decreasing integer is well-founded), `spec/surface.md`.
+  needs a short Lean lemma: a guarded decreasing integer is well-founded), `spec/surface.md`.
 
 **Done when:** `test/assurance/fuel.kl` (`descend` above, plus a bounded tree search that
 threads `Fuel`) type-checks as `!Alloc, !Recurse` with no `Panic` or `Diverge`; `keelc stack`
@@ -290,4 +290,4 @@ Each step adds its own `test/assurance/` or `test/firmware/` cases to `cabal tes
 syntax change goes into both parsers. Steps 1 and 2 also add their wrong-program cases (an
 overflow the checker must find, a recursive interrupt handler) with the compiler's exact
 messages to the skill's mistakes table. `spec/core.md` changes only in §5 (the `Recurse`
-label). It needs no new Agda proof, since `Recurse`, like `Alloc`, is a label with no operations.
+label). It needs no new Lean proof, since `Recurse`, like `Alloc`, is a label with no operations.

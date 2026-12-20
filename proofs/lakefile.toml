@@ -1,0 +1,5 @@
+name = "keel-proofs"
+defaultTargets = ["Keel"]
+
+[[lean_lib]]
+name = "Keel"
