@@ -13,8 +13,10 @@ need, and proves them in types, where SPARK needs separate contracts:
 - Linear values are released exactly once (§1.5). For λK₁, the first-order core with data,
   `case`, λ, λ° and `Box`, Lean checks Theorems 1–3 in `proofs/` with no `sorry` and no
   axioms of its own: type soundness (preservation, and a fuel-indexed evaluator never gets stuck), linearity (each
-  linear value is consumed exactly once) and finite layout. Effects, regions, borrows and the
-  algorithmic checker in `ref/` are not formalized: the checker is tested against the rules.
+  linear value is consumed exactly once) and finite layout. For λK₂ (effects, `op`, `handle`,
+  `Panic`, subsumption) it checks type soundness and effect soundness (Theorem 4), over a
+  fuel-indexed evaluator. Regions, borrows and the algorithmic checker in `ref/` are not
+  formalized: the checker is tested against the rules.
 
 Four things are still missing, and each blocks a real use:
 1. **Value constraints.** Ada's `range 0 .. 50_000` states what a value may be. With such

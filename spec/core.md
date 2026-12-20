@@ -478,6 +478,14 @@ them by exhaustiveness) and adds the clauses' effects, which run under the outer
 closure's body effects are latent in its arrow type and are released by (App). Subsumption
 only enlarges ε.
 
+*Machine-checked* (Theorems 1 and 4): `proofs/Keel/K2/Soundness.lean`, for λK₂ without integer
+widths, `Diverge` and `==` on `Bool`, over a fuel-indexed evaluator rather than the rules above.
+Evaluation records a trace: an operation caught by a frame (with what its clause did), an
+unhandled `out`, a panic. `effectSoundness`: under handlers that cover `ε`, the label of
+everything a well-typed `e` lets escape is in `ε`, `Panic` for a panic. `typeSoundness₂`: a
+well-typed `main` whose effect is within `{IO, Panic}` never gets stuck, ends in a value of its
+type or a panic with `Panic ∈ ε`, and lets only `out` escape.
+
 **Theorem 5 (termination).** If `⊢ program`, `· ⊢ main : τ ! ε` and `Diverge ∉ ε`, then
 evaluation of `main` terminates (with a value or a panic).
 
