@@ -83,6 +83,9 @@ main = printInt (area (Rect(3, 4))); putc('\n'); 0
   - `Recurse`: recursion, other than a function calling itself in tail position (a loop). Implied
     like `Alloc`; `->{!Recurse}` forbids it, and so the stack has a bound: `keelc stack FILE`
     prints it. The interrupt handler and every helper it calls need `!Alloc, !Recurse`.
+  - Tasks (QEMU virt): `task rx priority 1 on irq 10` after `def rx : Unit ->{…, !Alloc,
+    !Recurse} Unit`. A cell a higher-priority task uses is read and written only inside
+    `lock c in …` at lower priorities, `main` included (`test/firmware/tasks.kl`).
   - `Shared`: cells, the only mutable state outside functions. `cell n : u32 = 0` or
     `cell buf : [u8; 64]`, read with `get(n)` / `getAt(buf, i)`, written with `set(n, v)` /
     `setAt(buf, i, v)` (`test/cells/cells.kl`). They don't allocate, so an interrupt
@@ -151,6 +154,8 @@ Each of these has tripped up someone who had the spec open:
 | a `forall 'e` function that handles `Log` around a `'e` argument, called with a `Log`-performing function | `quiet handles Log around code with effect 'e, and here 'e has Log` | handle the argument's `Log` before passing it: `quiet (\u. handle … with Log { … })` |
 | a helper called from `def interrupt` without `!Recurse` | `def interrupt is !Recurse, but it calls a function that may recurse` | give the helper `!Recurse` too: `Unit ->{MMIO, !Alloc, !Recurse} Unit` |
 | `n * fact (n - 1)` in a `!Recurse` def | `def fact is !Recurse, but it refers to fact, in its own recursive group, other than as a self tail call` | an accumulator, so the call is the last thing: `go (n - 1) (acc * n)` |
+| `get(count)` in `main` or a lower-priority task when a task of priority 2 uses `count` | `get(count) in main runs at priority 0, but task high (priority 2) uses count too: write lock count in …` | `lock count in get(count)`; parenthesize it before `;`: `(lock count in set(count, 1)); …` |
+| `lock c (\u. …)` | `parse error: expecting keyword KwIn` | `lock c in …`: no λ, since tasks are `!Alloc` |
 | `write8 p` with `p` a pair variable, in a `!Alloc` function | `… is !Alloc, but it uses p, which holds a heap block` | write the pair at the call, `write8(a, v)`: then the two words go in registers |
 | `p.x` on data | `can't tell the type before .x (got P); add a type annotation`. Ignore the hint: `.f` is for records, codata and bitdata, not data | declare it as a `record`, or match: `case p of { P(x, _) -> x }` |
 | `s.uses` on a `linear record` (or one with a linear field) | `Dropped: _ is linear but unused`: reading one field drops the others | take it apart: `case s of { Slot(t, n) -> … }`; `s { uses = 0 }` is fine when the replaced field isn't linear |

@@ -105,6 +105,7 @@ declared d = case d of
   Cell n _ _ _ -> S.singleton n
   Queue n _ _ -> S.singleton n
   Record _ n _ _ -> S.singleton n
+  Task {} -> S.empty
 
 -- | Names a declaration refers to: free variables, constructors and types. (A parameter that
 -- happens to share a user definition's name is not a mention.)
@@ -118,6 +119,7 @@ mentions d = case d of
   RangeType {} -> S.empty
   Cell {} -> S.empty
   Queue _ dn _ -> S.singleton dn
+  Task f _ _ -> S.singleton f
   Record _ _ _ fs -> S.unions (map (tyNames . snd) fs)
   where
     termNames tm = case tm of

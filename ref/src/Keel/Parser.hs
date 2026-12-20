@@ -795,6 +795,7 @@ startsDecl = do
     TKw KwCell -> True
     TKw KwDef -> True
     TIdent "queue" -> True
+    TIdent "task" -> True
     TIdent "type" -> True
     TIdent "record" -> True
     _ -> False
@@ -844,6 +845,7 @@ decl = do
     TKw KwBitdata -> bitdataDecl
     TKw KwCell -> cellDecl
     TIdent "queue" -> queueDecl
+    TIdent "task" -> taskDecl
     TIdent "type" -> rangeDecl
     TKw KwDef -> defDecl
     _ -> failAt ("expecting declaration, got " ++ showTok (tokKind t))
@@ -897,6 +899,20 @@ decl = do
       expectSym SColon
       (d, n) <- brackets ((,) <$> qualUpper <* expectSym SSemi <*> natural)
       pure (Queue name d n, [s])
+    -- task t priority 2 on irq 10
+    taskDecl = do
+      _ <- advance -- "task"
+      (name, s) <- site lower
+      mapM_ word ["priority"]
+      p <- natural
+      mapM_ word ["on", "irq"]
+      m <- natural
+      pure (Task name p m, [s])
+    word w = do
+      t <- peek
+      case tokKind t of
+        TIdent x | x == w -> () <$ advance
+        k -> failAt ("expecting " ++ w ++ ", got " ++ showTok k)
     rangeDecl = do
       _ <- advance -- "type"
       (name, s) <- site upper
@@ -1169,6 +1185,7 @@ opExpr = located $ do
     (TKw KwIf, _) -> ifE
     (TKw KwHandle, _) -> handleE
     (TIdent x, TSym SAssign) -> advance >> advance >> Assign x <$> opExpr
+    (TIdent "lock", TIdent c) -> advance >> advance >> expectKw KwIn >> Lock c <$> expr
     _ -> orE
   where
     lambda = do
@@ -1386,7 +1403,8 @@ startsAtom = do
     TKw KwCase -> True
     TKw KwCocase -> True
     TUpper _ -> True
-    TIdent _ -> True
+    -- A declaration word at the start of a line begins the next declaration.
+    TIdent x -> not (tokCol t == 1 && x `elem` ["task", "queue", "type", "record"])
     _ -> False
 
 atom :: P Term

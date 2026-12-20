@@ -1,0 +1,9 @@
+-- count's ceiling is 2 (task high uses it), so main, at priority 0, reads it only under
+-- lock count in …: high could preempt it halfway through an update.
+cell count : u32
+
+def high : Unit ->{Shared, Panic, !Alloc, !Recurse} Unit = \u. set(count, get(count) + 1)
+
+task high priority 2 on irq 10
+
+main = get(count)

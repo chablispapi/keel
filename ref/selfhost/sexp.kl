@@ -46,6 +46,7 @@ def pDecl : Decl ->{IO, Diverge, Panic} Unit =
         print "(cell "; printB n; putc(' '); printB it; putc(' ');
         (if arr then printU64 len else putc('-')); putc(' '); printU64 v; putc(')')
     | DQueue(n, d, len) -> print "(queue "; printB n; putc(' '); printB d; putc(' '); printU64 len; putc(')')
+    | DTask(f, p, m) -> print "(task "; printB f; putc(' '); printU64 p; putc(' '); printU64 m; putc(')')
     | DRecord(lin, n, ps, fs) ->
         print (if lin then "(linear-record " else "(record "); printB n; putc(' '); names ps;
         items (\f. case f of { Ctor(k, ts) -> putc('('); printB k; items pTy ts }) fs
@@ -96,6 +97,7 @@ def pTerm : Term ->{IO, Diverge, Panic} Unit =
     | ESeq(a, b) -> print "(seq"; terms (Cons(unbox a, box Cons(unbox b, box Nil)))
     | EAt(f, l, c, b) -> pTerm (unbox b)
     | EStr(bs) -> print "(string"; pBytes bs 0; putc(')')
+    | ELock(c, e) -> print "(lock "; printB c; terms (Cons(unbox e, box Nil))
     | ECon(c, ts, xs) -> print "(con "; printB c; putc(' '); plist pTy (unbox ts); terms (unbox xs)
     | ECase(a, alts) ->
         print "(case "; pTerm (unbox a);

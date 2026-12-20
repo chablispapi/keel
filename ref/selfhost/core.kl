@@ -63,7 +63,8 @@ private def termToP : SymTab -> ir.Term ->{Diverge, Panic} ps.Term =
     | ir.EBorrowMut(x) -> ps.EBorrowMut(symBytes tab x)
     | ir.EBits(b, fs) -> ps.EBits(symBytes tab b, box (map (\a. altToP tab a) (unbox fs)))
     | ir.EAt(f, l, c, b) -> ps.EAt(symBytes tab f, l, c, box (termToP tab (unbox b)))
-    | ir.EStr(bs) -> ps.EStr(bs) }
+    | ir.EStr(bs) -> ps.EStr(bs)
+    | ir.ELock(c, e) -> ps.ELock(symBytes tab c, box (termToP tab (unbox e))) }
 
 private def ctorToP : SymTab -> ir.Ctor ->{Diverge, Panic} ps.Ctor =
   \tab c. case c of { ir.Ctor(n, ts) -> ps.Ctor(symBytes tab n, map (\t. tyToP tab t) ts) }
@@ -80,6 +81,7 @@ private def declToP : SymTab -> ir.Decl ->{Diverge, Panic} ps.Decl =
     | ir.DBitdata(n, it, fs) -> ps.DBitdata(symBytes tab n, symBytes tab it, map (\f. fieldToP tab f) fs)
     | ir.DCell(n, it, arr, len, v) -> ps.DCell(symBytes tab n, symBytes tab it, arr, len, v)
     | ir.DQueue(n, dn, len) -> ps.DQueue(symBytes tab n, symBytes tab dn, len)
+    | ir.DTask(f, p, m) -> ps.DTask(symBytes tab f, p, m)
     | ir.DRange(n, it, ln, lv, hn, hv) -> ps.DRange(symBytes tab n, symBytes tab it, ln, lv, hn, hv)
     | ir.DRecord(lin, n, ps0, fs) -> ps.DRecord(lin, symBytes tab n, map (\s. symBytes tab s) ps0, map (\c. ctorToP tab c) fs) }
 

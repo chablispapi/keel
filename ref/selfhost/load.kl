@@ -49,7 +49,8 @@ private def declaredP : ps.Decl -> List (Array u8) =
     | ps.DCell(n, it, isArr, len, v) -> Cons(n, box Nil)
     | ps.DQueue(n, dn, len) -> Cons(n, box Nil)
     | ps.DRange(n, it, loNeg, lo, hiNeg, hi) -> Cons(n, box Nil)
-    | ps.DRecord(lin, n, ps0, fs) -> Cons(n, box Nil) }
+    | ps.DRecord(lin, n, ps0, fs) -> Cons(n, box Nil)
+    | ps.DTask(f, p, m) -> Nil }
 
 -- The path before the first newline.
 def firstLine : Array u8 ->{Diverge, Panic} Array u8 = \s. nTakeTo '\n' s
@@ -236,6 +237,10 @@ private def term : SymTab -> Res -> map.Map (Array u8) u32 -> ps.Term ->{Diverge
             let (oid, tab2) = intern tab1 o in
             (ir.EProj(box e3, oid), tab2) })
     | ps.EStr(bs) -> (ir.EStr(bs), tab)
+    | ps.ELock(c, e) ->
+        let (cid, tab1) = nameSym tab r c in
+        let (e2, tab2) = term tab1 r bound (unbox e) in
+        (ir.ELock(cid, box e2), tab2)
     | ps.EAt(f, l, c, b) -> (case r of
         { Res(sc, plainMap, quals, file) ->
             let (b2, tab1) = term tab r bound (unbox b) in
@@ -392,6 +397,9 @@ private def decl : SymTab -> Res -> ps.Decl ->{Diverge, Panic} (ir.Decl, SymTab)
         let (nid, tab1) = plainSym tab r n in
         let (did, tab2) = nameSym tab1 r dn in
         (ir.DQueue(nid, did, len), tab2)
+    | ps.DTask(f, p, m) ->
+        let (fid, tab1) = plainSym tab r f in
+        (ir.DTask(fid, p, m), tab1)
     | ps.DRecord(lin, n, ps0, fs) ->
         let (nid, tab1) = plainSym tab r n in
         let (ps2, tab2) = internList tab1 ps0 in

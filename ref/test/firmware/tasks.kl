@@ -1,0 +1,35 @@
+-- Two tasks on QEMU virt's PLIC. low (priority 1) runs when the UART receives a byte; it arms
+-- the RTC's alarm for time 0, which raises source 11 at once, so high (priority 2) preempts it
+-- right there. low then sees fired = 1, and both tasks' additions to count survive: count's
+-- ceiling is 2, so low adds under lock count, and main (priority 0) reads under locks too.
+
+def uart : usize = 0x1000_0000
+def rtc : usize = 0x0010_1000
+def mstatus : usize = 0x300
+
+cell fired : u32
+cell seen : u32
+cell count : u32
+cell done : u32
+
+-- Clear the RTC's interrupt, then record that high ran.
+def high : Unit ->{MMIO, Shared, Panic, !Alloc, !Recurse} Unit =
+  \u. write32(rtc + 0x1c, 1); set(fired, 1); set(count, get(count) + 10)
+
+-- Take the byte (which clears the UART's interrupt), add 1, raise high's source, look.
+def low : Unit ->{MMIO, Shared, Panic, !Alloc, !Recurse} Unit =
+  \u. let c = read8(uart) in
+    (lock count in set(count, get(count) + 1));
+    write32(rtc + 0x10, 1); write32(rtc + 0x0c, 0); write32(rtc + 0x08, 0);
+    (lock fired in set(seen, get(fired)));
+    set(done, 1)
+
+task low priority 1 on irq 10
+task high priority 2 on irq 11
+
+def wait : Unit ->{MMIO, Shared, Panic, Diverge} Unit =
+  \u. if (lock done in get(done)) == 1 then () else wait ()
+
+-- 100 if high preempted low, plus 11 if both additions survived.
+main = write8(uart + 1, 1); csrSet(mstatus, 0x8); wait ();
+       (lock seen in get(seen)) * 100 + (lock count in get(count))

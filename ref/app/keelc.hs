@@ -45,7 +45,7 @@ import Keel.X86 (compileX86Mono, linkCommand)
 import System.Info qualified as Info
 import Keel.RiscV (Board (..), compileRiscVMonoFor, stackBytes)
 import Keel.Stack (Bound (..), labelNames, stackBounds)
-import Keel.Syntax (Decl (..), Eff, Program (..), Ty (..), allocE, interruptDef, prettyEff, prettyTy, recurseE)
+import Keel.Syntax (Decl (..), Eff, Program (..), Ty (..), allocE, interruptDef, prettyEff, prettyTy, recurseE, taskOf)
 import Data.Set qualified as S
 import Keel.Toolchain (buildNative, buildNativeObj, buildRiscV, findRiscVTools, qemuArgs, qemuFor, RiscVTools)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, findExecutable, makeAbsolute)
@@ -276,7 +276,7 @@ stackReport job = do
       labels = labelNames asm
       byLabel = M.fromList [(l, n) | (n, l) <- M.toList labels]
       named l = M.findWithDefault l l byLabel
-      noRecurse = [(f, lastRow ty) | Def f ty _ <- decls, f /= interruptDef, recurseE `S.notMember` lastRow ty]
+      noRecurse = [(f, lastRow ty) | Def f ty _ <- decls, f /= interruptDef, taskOf f == Nothing, recurseE `S.notMember` lastRow ty]
       shown b = case b of
         Bytes n p -> show n ++ "  " ++ foldr1 (\a c -> a ++ " → " ++ c) (map named p)
         Unbounded why -> "unbounded: " ++ why
@@ -286,14 +286,18 @@ stackReport job = do
   forM_ noRecurse $ \(f, e) -> forM_ (M.lookup f labels) $ \l -> putStrLn ("  " ++ f ++ ": " ++ shown (at' (boundsFor e) l))
   let mainB = at' (boundsFor eff0) "_kf_main"
   putStrLn ("  main: " ++ shown mainB)
-  irq <- case M.lookup interruptDef labels of
-    Nothing -> pure (Just 0)
-    Just _ -> do
-      let b = at' noAlloc "_keel_trap"
-      putStrLn ("  interrupt, with the trap entry: " ++ shown b)
-      pure (case b of Bytes n _ -> Just n; _ -> Nothing)
+  -- Each task priority, and def interrupt, can nest once on the stack: a task is preempted
+  -- only by a higher priority (or the interrupt), and the interrupt by nothing.
+  let levels = length (S.fromList [p | Def f _ _ <- decls, Just (p, _, _) <- [taskOf f]]) + (if M.member interruptDef labels then 1 else 0)
+  irq <-
+    if levels == 0
+      then pure (Just 0)
+      else do
+        let b = at' noAlloc "_keel_trap"
+        putStrLn ("  a trap, with the handler it calls: " ++ shown b ++ (if levels > 1 then "; nested " ++ show levels ++ " deep" else ""))
+        pure (case b of Bytes n _ -> Just (n * levels); _ -> Nothing)
   case (mainB, irq) of
-    (_, Nothing) -> die "def interrupt has no stack bound"
+    (_, Nothing) -> die "an interrupt or a task has no stack bound"
     (Bytes m _, Just i)
       | toInteger (m + i) > stack -> die ("main and an interrupt may use " ++ show (m + i) ++ " bytes, more than the " ++ show stack ++ "-byte stack")
       | otherwise -> putStrLn ("main and an interrupt: " ++ show (m + i) ++ " of " ++ show stack ++ " bytes")

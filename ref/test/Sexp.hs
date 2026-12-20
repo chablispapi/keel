@@ -25,6 +25,7 @@ decl d = case d of
   RangeType n it lo hi -> list ["type", n, intTy it, show lo, show hi]
   Cell n it len v -> list ["cell", n, intTy it, maybe "-" show len, show v]
   Queue n dn len -> list ["queue", n, dn, show len]
+  Task f p m -> list ["task", f, show p, show m]
   Record lin n ps fs -> list ([if lin then "linear-record" else "record", n, list ps] ++ [list [f, ty t] | (f, t) <- fs])
 
 intTy :: IntTy -> String
@@ -81,6 +82,7 @@ term tm = case tm of
   Proj e o -> list ["proj", term e, o]
   Assign x e -> list [":=", x, term e]
   Seq a b -> list ["seq", term a, term b]
+  Lock c e -> list ["lock", c, term e]
   LetVar x e b -> list ["var", x, term e, term b]
   Borrow x -> list ["&", x]
   BorrowMut x -> list ["&mut", x]

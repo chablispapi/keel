@@ -75,8 +75,11 @@ emitRiscVChecked board decls t lp =
     [] ->
       case [() | fun <- lMain lp : M.elems (lFuns lp), Bind _ r _ <- subExprs (funBody fun), isThreadRhs r] of
         _ : _ -> Left "not supported on this target: Thread operations need a hosted target"
-        [] -> emitProgram board decls t lp
+        []
+          | board == Pico2, any (isHandlerTask . funName) (M.elems (lFuns lp)) -> Left "not supported on this target: tasks need a PLIC (QEMU's virt board)"
+          | otherwise -> emitProgram board decls t lp
   where
+    isHandlerTask f = taskOf f /= Nothing
     isThreadRhs r = case r of
       RThreadSpawn {} -> True
       RThreadJoin {} -> True
@@ -240,13 +243,15 @@ emitProgram board decls mainTy (LProg funs statics mainF _ layouts consts wide) 
     w = boardXlen board `div` 8
     final = execState gen (GS 0 [] M.empty S.empty layouts lIdx w board (if w == 4 then wide else S.empty))
     printers = printerTypes decls mainTy
+    -- (function, priority, PLIC source) of each task ("Keel.Syntax".taskDef).
+    tasks = [(i, p, m) | (i, f) <- M.toList funs, Just (p, m, _) <- [taskOf (funName f)]]
     gen = do
       line "\t.section .text.start, \"ax\""
-      if board == Pico2 then emitBoot else emitStart (enumsOf decls) printers mainTy
+      if board == Pico2 then emitBoot else emitStart (enumsOf decls) printers mainTy tasks
       line "\t.text"
       forM_ (M.toList funs) $ \(i, f) -> emitFun ("_kf_" ++ show i) f
       emitFun "_kf_main" mainF
-      emitTrap [i | (i, f) <- M.toList funs, funName f == interruptDef]
+      emitTrap [i | (i, f) <- M.toList funs, funName f == interruptDef] tasks
       forM_ (M.toList printers) $ \(_, (t, lbl)) -> emitPrinter decls printers lbl t
       line runtimeBegin
       emitRuntime
@@ -1304,18 +1309,26 @@ emitBoot = do
 -- The handler runs on the interrupted stack, with no handler frames (its operations reach the
 -- machine), and interrupts stay off until mret (the hart clears mstatus.MIE on entry).
 -- ponytail: one handler for every interrupt, not nested; vectored mode when latency matters.
-emitTrap :: [Int] -> G ()
-emitTrap handler = do
+-- | The trap entry. An interrupt saves the caller-saved registers and the runtime's globals,
+-- then: a machine external interrupt (mcause 11) is a task's, by the PLIC source it claims;
+-- any other goes to def interrupt. A task runs with the PLIC threshold at its priority and
+-- interrupts on, so only a higher priority (or def interrupt) preempts it: each level of
+-- nesting saves mepc and mstatus in its own frame. Then the threshold goes back and the
+-- source is completed. Exceptions, and interrupts nothing takes, are fatal.
+emitTrap :: [Int] -> [(Int, Integer, Integer)] -> G ()
+emitTrap handler tasks = do
   w <- wordSize
   line "\t.p2align 2"
   line "_keel_trap:"
-  case handler of
-    [i] -> do
+  if null handler && null tasks
+    then ins "j _keel_trap_fatal"
+    else do
       let regs = "ra" : ["t" ++ show k | k <- [0 .. 6 :: Int]] ++ ["a" ++ show k | k <- [0 .. 7 :: Int]]
           hiWords = 32 `div` w -- _keel_hi's size
           fregs = if w == 8 then ["ft0", "ft1"] else [] -- f64 operands (RV64 only, with the FPU on)
           fat k = show ((length regs + 1 + hiWords + k) * w) ++ "(sp)"
-          frame = 16 * (((length regs + 1 + hiWords + length fregs) * w + 15) `div` 16)
+          extra = length regs + 1 + hiWords + length fregs -- mepc, mstatus, old threshold, source
+          frame = 16 * (((extra + 4) * w + 15) `div` 16)
           at k = show (k * w) ++ "(sp)"
       ins ("addi sp, sp, -" ++ show frame)
       forM_ (zip [0 ..] regs) $ \(k, r) -> ins ("sd " ++ r ++ ", " ++ at k)
@@ -1326,18 +1339,66 @@ emitTrap handler = do
       forM_ globals $ \(k, g) -> ins ("la t0, " ++ g) >> ins "ld t1, 0(t0)" >> ins ("sd t1, " ++ at k)
       ins "la t0, _keel_handlers"
       ins "sd zero, 0(t0)"
-      ins ("call _kf_" ++ show i)
+      unless (null tasks) $ do
+        ins "andi t1, a1, 63"
+        ins "li t2, 11"
+        ins "beq t1, t2, .L_trap_task"
+      case handler of
+        [i] -> ins ("call _kf_" ++ show i)
+        _ -> ins "j _keel_trap_fatal"
+      line ".L_trap_out:"
       forM_ globals $ \(k, g) -> ins ("ld t1, " ++ at k) >> ins ("la t0, " ++ g) >> ins "sd t1, 0(t0)"
       forM_ (zip [0 ..] regs) $ \(k, r) -> ins ("ld " ++ r ++ ", " ++ at k)
       forM_ (zip [0 ..] fregs) $ \(k, r) -> ins ("fld " ++ r ++ ", " ++ fat k)
       ins ("addi sp, sp, " ++ show frame)
       ins "mret"
-    _ -> ins "j _keel_trap_fatal"
+      unless (null tasks) $ do
+        line ".L_trap_task:"
+        ins "csrr t0, mepc"
+        ins ("sd t0, " ++ at extra)
+        ins "csrr t0, mstatus"
+        ins ("sd t0, " ++ at (extra + 1))
+        li "t0" plicClaim
+        ins "lw a0, 0(t0)" -- claim the source
+        ins ("sd a0, " ++ at (extra + 3))
+        li "t0" plicThreshold
+        ins "lw t1, 0(t0)"
+        ins ("sd t1, " ++ at (extra + 2))
+        forM_ (zip [0 :: Int ..] tasks) $ \(k, (_, _, m)) -> li "t2" m >> ins ("beq a0, t2, .L_trap_task" ++ show k)
+        ins "j .L_trap_task_done" -- 0: nothing pending any more
+        forM_ (zip [0 :: Int ..] tasks) $ \(k, (i, p, _)) -> do
+          line (".L_trap_task" ++ show k ++ ":")
+          li "t1" p
+          ins "sw t1, 0(t0)" -- threshold := the task's priority
+          ins "csrsi mstatus, 8" -- MIE: a higher priority may preempt
+          ins ("call _kf_" ++ show i)
+          ins "csrci mstatus, 8"
+          ins "j .L_trap_task_end"
+        line ".L_trap_task_end:"
+        li "t0" plicThreshold
+        ins ("ld t1, " ++ at (extra + 2))
+        ins "sw t1, 0(t0)"
+        li "t0" plicClaim
+        ins ("ld t1, " ++ at (extra + 3))
+        ins "sw t1, 0(t0)" -- complete
+        line ".L_trap_task_done:"
+        ins ("ld t0, " ++ at extra)
+        ins "csrw mepc, t0"
+        ins ("ld t0, " ++ at (extra + 1))
+        ins "csrw mstatus, t0"
+        ins "j .L_trap_out"
+
+-- | QEMU virt's PLIC (hart 0, M mode): source priorities, enable bits, threshold, claim.
+plicPriority, plicEnable, plicThreshold, plicClaim :: Integer
+plicPriority = 0x0C00_0000
+plicEnable = 0x0C00_2000
+plicThreshold = 0x0C20_0000
+plicClaim = 0x0C20_0004
 
 -- | Entry point: set up the stack, run main, print the result and the allocator counters
 -- (always: there is no environment to ask), then exit through the test device.
-emitStart :: S.Set String -> M.Map String (Ty, String) -> Ty -> G ()
-emitStart enums printers t = do
+emitStart :: S.Set String -> M.Map String (Ty, String) -> Ty -> [(Int, Integer, Integer)] -> G ()
+emitStart enums printers t tasks = do
   line "\t.globl _start"
   line "\t.p2align 2"
   line "_start:"
@@ -1346,6 +1407,16 @@ emitStart enums printers t = do
   ins "csrw mtvec, t0"
   rv64 <- (== 8) <$> wordSize
   when rv64 $ ins "li t0, 0x2000" >> ins "csrs mstatus, t0" -- mstatus.FS = Initial: the FPU on
+  -- Tasks: each source's priority and enable bit, threshold 0, and machine external
+  -- interrupts on in mie; main still turns interrupts on (mstatus.MIE).
+  unless (null tasks) $ do
+    forM_ tasks $ \(_, p, m) -> li "t0" (plicPriority + 4 * m) >> li "t1" p >> ins "sw t1, 0(t0)"
+    forM_ (M.toList (M.fromListWith (.|.) [(m `div` 32, 2 ^ (m `mod` 32) :: Integer) | (_, _, m) <- tasks])) $ \(k, bits') ->
+      li "t0" (plicEnable + 4 * k) >> li "t1" bits' >> ins "sw t1, 0(t0)"
+    li "t0" plicThreshold
+    ins "sw zero, 0(t0)"
+    ins "li t0, 0x800"
+    ins "csrs mie, t0"
   ins "li a0, 0"
   ins "call _kf_main"
   ins "addi sp, sp, -16"

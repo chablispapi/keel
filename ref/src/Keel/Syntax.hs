@@ -208,6 +208,7 @@ data Term
   | Borrow String                           -- ^ &x, surface: only as a function argument
   | BorrowMut String                        -- ^ &mut x, surface: only as a function argument
   | BitsLit String [(String, Term)]         -- ^ Status { field = e, … }, bitdata value, front end only
+  | Lock String Term                        -- ^ lock c in e, surface
   | At Pos Term                             -- ^ source position of the term; stripped before optimization
   deriving (Eq, Show)
 
@@ -251,6 +252,7 @@ children tm = case tm of
   ConvertRange _ e -> [e]
   Assign _ e -> [e]
   Seq a b -> [a, b]
+  Lock _ e -> [e]
   LetVar _ e b -> [e, b]
   At _ e -> [e]
   _ -> []
@@ -281,6 +283,7 @@ descend f tm = case tm of
   ConvertRange r e -> ConvertRange r (f e)
   Assign x e -> Assign x (f e)
   Seq a b -> Seq (f a) (f b)
+  Lock c e -> Lock c (f e)
   LetVar x e b -> LetVar x (f e) (f b)
   At p e -> At p (f e)
   _ -> tm
@@ -311,6 +314,7 @@ descendM f tm = case tm of
   ConvertRange r e -> ConvertRange r <$> f e
   Assign x e -> Assign x <$> f e
   Seq a b -> Seq <$> f a <*> f b
+  Lock c e -> Lock c <$> f e
   LetVar x e b -> LetVar x <$> f e <*> f b
   At p e -> At p <$> f e
   _ -> pure tm
@@ -466,6 +470,7 @@ data Decl
   | Cell String IntTy (Maybe Integer) Integer -- ^ name, element type, array length (Nothing: one), initial value
   | Queue String String Integer -- ^ name, message data type, capacity; front end only ("Keel.Infer" makes it cells)
   | Record Bool String [String] [(String, Ty)] -- ^ linear?, name, type parameters, fields; front end only (see 'recordData')
+  | Task String Integer Integer -- ^ definition, priority, PLIC source; front end only ("Keel.Infer" makes it a 'taskDef')
   deriving (Eq, Show)
 
 data Program = Program [Decl] Term
@@ -677,6 +682,21 @@ builtinEffects =
 -- mret. Kept alive like main.
 interruptDef :: String
 interruptDef = "interrupt"
+
+-- | The definition "Keel.Infer" makes for @task t priority p on irq m@: @%task:p:m:t@, a
+-- λ calling t. The RISC-V runtime calls it when the PLIC raises source m. Kept alive like main.
+taskDef :: String -> Integer -> Integer -> String
+taskDef t p m = "%task:" ++ show p ++ ":" ++ show m ++ ":" ++ t
+
+-- | Priority, PLIC source and task of a 'taskDef' name.
+taskOf :: String -> Maybe (Integer, Integer, String)
+taskOf f = case (take 6 f, break (== ':') (drop 6 f)) of
+  ("%task:", (p, _ : rest)) | (m, _ : t) <- break (== ':') rest -> Just (read p, read m, t)
+  _ -> Nothing
+
+-- | Definitions the runtime calls: def interrupt and the tasks' definitions.
+isHandler :: String -> Bool
+isHandler f = f == interruptDef || take 6 f == "%task:"
 
 -- | Operations whose argument is a pair of words that a call writes out, @write8(a, v)@:
 -- they take it in two registers, with no heap pair, unless a handler takes the operation.

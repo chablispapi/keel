@@ -593,6 +593,35 @@ def next : Unit ->{Shared, Panic} i64 = \u.
   (`test/firmware/queue.kl`, where the timer always comes again). Waiting without that gap
   needs interrupts off around the check, and Hart has no `csrClear` yet.
 
+**Tasks** (QEMU's virt board) are handlers at priorities, on the PLIC's interrupt sources:
+
+```
+cell count : u32
+
+def rx : Unit ->{MMIO, Shared, Panic, !Alloc, !Recurse} Unit =
+  \u. let c = read8(uart) in lock count in set(count, get(count) + 1)
+
+task rx priority 1 on irq 10      -- the UART
+task alarm priority 2 on irq 11   -- the RTC
+```
+
+- A task names a def of type `Unit ->{…, !Alloc, !Recurse} Unit` without `Diverge`, whose
+  effects `main` has too. Priorities are 1 to 7, sources 1 to 1023, one task per source;
+  `task` is a keyword only at the start of a declaration.
+- The runtime sets each source's priority and enable bit, and turns machine external
+  interrupts on in `mie`; `main` still sets `mstatus.MIE`. On an interrupt it claims the
+  source, raises the PLIC threshold to the task's priority and runs the task with interrupts
+  on, so only a higher priority preempts it; then it puts the threshold back and completes the
+  source. `def interrupt` takes every other interrupt, with interrupts off.
+- A cell's **ceiling** is the highest priority of the tasks that use it, through what they
+  call. Code that runs at a lower priority (`main` runs at 0) may use the cell only inside
+  `lock c in e`, which raises the threshold to the ceiling while `e` runs (it is `MMIO`).
+  Otherwise: `get(count) in main runs at priority 0, but task high (priority 2) uses count too:
+  write lock count in …`. This is the Stack Resource Policy: no data race on a cell, and no
+  deadlock. Cells no task uses have no ceiling.
+- `test/firmware/tasks.kl` shows preemption and a shared counter; `keelc stack` counts one trap
+  per priority level.
+
 **bitdata** declares a register layout over an integer type: fields are a bit (`@ 5`) or an
 inclusive range (`@ 1..2`). A bitdata type is distinct from its integer while type checking
 (a `LineStatus` can't be passed where a `u8` is expected) and is the plain integer at run time:

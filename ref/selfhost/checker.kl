@@ -963,6 +963,7 @@ def infer : St -> Env -> Term ->{Diverge, Panic} R =
         else R(tm, TInt(suffix), Nil, setIv st (numIv neg mag))
     | EFloat(neg, m, e) -> R(tm, TInt(sF64 ()), Nil, setIv st None)
     | EStr(bs) -> R(tm, tBytes (), Nil, setIv st None)
+    | ELock(c, e) -> R(tm, TUnit, Nil, withErr st (Some(errLine "Mismatch" "lock outside taskPass")))
     | EConvert(to, e) -> inferConvert st env tm to (unbox e)
     | EIf(c, a, b) -> (case notLess (unbox c) of
         { Some(ge) -> if isNotLess (unbox a) (unbox b) then infer st env ge else inferIf st env c a b
@@ -2099,6 +2100,140 @@ def queueCells : u32 -> u64 -> i64 ->{Diverge, Panic} List Decl =
     Cons(mk 0 (sU32 ()) false, box Cons(mk 1 (sU32 ()) false, box Cons(mk 2 (sU32 ()) false, box Cons(mk 3 (sU32 ()) false, box
       Cons(mk 4 (sU32 ()) true, box (map (\i. mk (5 +% i) (sUsize ()) true) (range k)))))))
 
+-- Keel.Infer.taskPass: check each task, give every cell its ceiling (the highest priority of
+-- the tasks that use it), reject a use below the ceiling outside lock, and make each lock a
+-- raise and restore of the PLIC threshold. DTask stays, for checkCore's effect check.
+def taskPass : SymTab -> List Decl -> Term ->{Diverge, Panic} (List Decl, (Term, Option (Array u8))) =
+  \tab ds prog.
+    let tasks = concatMap (\d. case d of { DTask(f, p, m) -> Cons((f, (p, m)), box Nil) | _ -> Nil }) ds in
+    if isNil tasks then (ds, (prog, None)) else
+    let defs = fromPairs (concatMap (\d. case d of { DDef(f, t, e) -> Cons((f, (t, e)), box Nil) | _ -> Nil }) ds) in
+    let cells = sFrom (concatMap (\d. case d of { DCell(n, it, arr, len, v) -> one n | _ -> Nil }) ds) in
+    let bad = \msg. Some(errLine "Mismatch" msg) in
+    let checkTask = \fpm. let (f, pm) = fpm in let (p, m) = pm in
+      case get f defs of
+        { None -> bad "task: there is no such def"
+        | Some(te) ->
+            let (t, e) = te in
+            if f == sInterrupt () then bad "task interrupt: def interrupt is the trap handler, not a task"
+            else if p < 1 || p > 7 then bad "task: the priority must be 1 to 7"
+            else if m < 1 || m > 1023 then bad "task: the interrupt source must be 1 to 1023"
+            else (case t of
+              { TFun(a, row, r) ->
+                  if tyEq (unbox a) TUnit && tyEq (unbox r) TUnit && not (elem (sAlloc ()) row) && not (elem (sRecurse ()) row) && not (elem (sDiverge ()) row) then None
+                  else bad "task: its type must be Unit ->{…, !Alloc, !Recurse} Unit, without Diverge"
+              | _ -> bad "task: its type must be Unit ->{…, !Alloc, !Recurse} Unit, without Diverge" }) } in
+    let irqs = map (\fpm. let (f, pm) = fpm in let (p, m) = pm in m) tasks in
+    let dupIrq = if dupU64 irqs then bad "two tasks are on the same irq" else None in
+    let ctxs = Cons((0u64, prog), box (map (\fpm. let (f, pm) = fpm in let (p, m) = pm in (p, EVar(f))) tasks)) in
+    let usesOf = \root. lockUses defs cells root in
+    let taskUses = concatMap (\pr. let (p, root) = pr in map (\u. let (c, ls) = u in (c, p)) (usesOf root)) (drop1 ctxs) in
+    let ceiling = \c. foldl (\k cp. let (c2, p) = cp in if c2 == c && p > k then p else k) 0u64 taskUses in
+    let lockErr = if any (\pr. let (p, root) = pr in any (\u. let (c, ls) = u in p < ceiling c && not (elem c ls)) (usesOf root)) ctxs
+      then bad "a cell is used below its ceiling outside lock" else None in
+    let err = orErr (firstErr checkTask tasks) (orErr dupIrq lockErr) in
+    let ds2 = map (\d. case d of { DDef(f, t, e) -> DDef(f, t, lowerLocks ceiling e) | other -> other }) ds in
+    (ds2, (lowerLocks ceiling prog, err))
+
+private def drop1 : forall (a : Free). List a -> List a = \xs. case xs of { Nil -> Nil | Cons(x, rest) -> unbox rest }
+
+private def dupU64 : List u64 ->{Diverge} Bool =
+  \xs. case xs of { Nil -> false | Cons(x, rest) -> elemU64 x (unbox rest) || dupU64 (unbox rest) }
+
+private def elemU64 : u64 -> List u64 ->{Diverge} Bool =
+  \x xs. case xs of { Nil -> false | Cons(y, rest) -> x == y || elemU64 x (unbox rest) }
+
+-- Every cell use (cell, locks held) reachable from a root, through the definitions it refers to.
+private def lockUses : map.Map u32 (Ty, Term) -> List u32 -> Term ->{Diverge, Panic} List (u32, List u32) =
+  \defs cells root.
+    let (direct, refs) = lockWalk defs cells Nil root in
+    let (seen, uses) = lockReach defs cells Nil Nil refs in
+    append direct uses
+
+private def lockReach : map.Map u32 (Ty, Term) -> List u32 -> List (u32, List u32) -> List (u32, List u32) -> List (u32, List u32) ->{Diverge, Panic} (List (u32, List u32), List (u32, List u32)) =
+  \defs cells seen acc todo. case todo of
+    { Nil -> (seen, acc)
+    | Cons(fl, rest) ->
+        let (f, ls) = fl in
+        if any (\sl. let (g, l2) = sl in g == f && sameSet l2 ls) seen then lockReach defs cells seen acc (unbox rest)
+        else (case get f defs of
+          { Some(te) ->
+              let (t, e) = te in
+              let (us, rs) = lockWalk defs cells Nil e in
+              lockReach defs cells (Cons(fl, box seen)) (append (map (\u. let (c, l) = u in (c, sUnion l ls)) us) acc)
+                (append (map (\r. let (g, l) = r in (g, sUnion l ls)) rs) (unbox rest))
+          | None -> lockReach defs cells seen acc (unbox rest) }) }
+
+private def sameSet : List u32 -> List u32 ->{Diverge} Bool =
+  \a b. isNil (sDiff a b) && isNil (sDiff b a)
+
+-- (cell uses, definitions referred to), each with the locks held, in a term.
+private def lockWalk : map.Map u32 (Ty, Term) -> List u32 -> List u32 -> Term ->{Diverge, Panic} (List (u32, List u32), List (u32, List u32)) =
+  \defs cells ls tm. case tm of
+    { ELock(c, e) -> lockWalk defs cells (sInsert c ls) (unbox e)
+    | EVar(x) -> if has x defs then (Nil, Cons((x, ls), box Nil)) else (Nil, Nil)
+    | EApp(f, a) ->
+        let (us, rs) = lockWalkAll defs cells ls (children tm) in
+        (case unbox f of
+          { EVar(op) ->
+              if (op == sGet ()) || (op == sSet ()) || (op == sGetAt ()) || (op == sSetAt ()) then
+                (case cellOfArg (unAt (unbox a)) of
+                  { Some(c) -> if elem c cells then (Cons((c, ls), box us), rs) else (us, rs)
+                  | None -> (us, rs) })
+              else (us, rs)
+          | _ -> (us, rs) })
+    | _ -> lockWalkAll defs cells ls (children tm) }
+
+private def lockWalkAll : map.Map u32 (Ty, Term) -> List u32 -> List u32 -> List Term ->{Diverge, Panic} (List (u32, List u32), List (u32, List u32)) =
+  \defs cells ls ts. case ts of
+    { Nil -> (Nil, Nil)
+    | Cons(t, rest) ->
+        let (u1, r1) = lockWalk defs cells ls t in
+        let (u2, r2) = lockWalkAll defs cells ls (unbox rest) in
+        (append u1 u2, append r1 r2) }
+
+private def cellOfArg : Term -> Option u32 =
+  \a. case a of
+    { EVar(c) -> Some(c)
+    | EPair(x, y) -> (case unAt (unbox x) of { EVar(c) -> Some(c) | _ -> None })
+    | _ -> None }
+
+-- lock c in e: raise the PLIC threshold (hart 0, M mode) to c's ceiling unless it is higher
+-- already, run e, put the threshold back (Keel.Infer.taskPass).
+private def lowerLocks : (u32 ->{Diverge, Panic} u64) -> Term ->{Diverge, Panic} Term =
+  \ceil tm. let go = \t. lowerLocks ceil t in case tm of
+    { ELock(c, e) ->
+        let e2 = go (unbox e) in
+        let k = ceil c in
+        if k == 0 then e2 else
+        let thr = ENum(false, 0x0C200000, sEmpty ()) in
+        let old = symTemp 900001 in
+        let r = symTemp 900002 in
+        ELet(old, box EApp(box EVar(sRead32 ()), box thr),
+          box ESeq(box EIf(box EPrim(sLt (), box EVar(old), box ENum(false, k, sEmpty ())), box EApp(box EVar(sWrite32 ()), box EPair(box thr, box ENum(false, k, sEmpty ()))), box EUnit),
+            box ELet(r, box e2, box ESeq(box EApp(box EVar(sWrite32 ()), box EPair(box thr, box EVar(old))), box EVar(r)))))
+    | EAt(f, l, c, e) -> EAt(f, l, c, box (go (unbox e)))
+    | EConvert(t, e) -> EConvert(t, box (go (unbox e)))
+    | EPrim(op, a, b) -> EPrim(op, box (go (unbox a)), box (go (unbox b)))
+    | EIf(c, a, b) -> EIf(box (go (unbox c)), box (go (unbox a)), box (go (unbox b)))
+    | ELam(x, t, b) -> ELam(x, t, box (go (unbox b)))
+    | EApp(f, a) -> EApp(box (go (unbox f)), box (go (unbox a)))
+    | ELet(x, e, b) -> ELet(x, box (go (unbox e)), box (go (unbox b)))
+    | ELetPair(x, y, e, b) -> ELetPair(x, y, box (go (unbox e)), box (go (unbox b)))
+    | EVarIn(x, e, b) -> EVarIn(x, box (go (unbox e)), box (go (unbox b)))
+    | EAssign(x, e) -> EAssign(x, box (go (unbox e)))
+    | ESeq(a, b) -> ESeq(box (go (unbox a)), box (go (unbox b)))
+    | ECon(c, tys, args) -> ECon(c, tys, box (map go (unbox args)))
+    | ECase(e, alts) -> ECase(box (go (unbox e)), box (map (\al. case al of { Alt(k, xs, b) -> Alt(k, xs, go b) }) (unbox alts)))
+    | EBox(e) -> EBox(box (go (unbox e)))
+    | EUnbox(e) -> EUnbox(box (go (unbox e)))
+    | EPair(a, b) -> EPair(box (go (unbox a)), box (go (unbox b)))
+    | EHandle(l, e, cs) -> EHandle(l, box (go (unbox e)), box (map (\al. case al of { Alt(k, xs, b) -> Alt(k, xs, go b) }) (unbox cs)))
+    | ECocase(d, tys, bs) -> ECocase(d, tys, box (map (\al. case al of { Alt(k, xs, b) -> Alt(k, xs, go b) }) (unbox bs)))
+    | EProj(e, o) -> EProj(box (go (unbox e)), o)
+    | EBits(c, fs) -> EBits(c, box (map (\al. case al of { Alt(k, xs, b) -> Alt(k, xs, go b) }) (unbox fs)))
+    | other -> other }
+
 -- Keel.Infer.queueSides: only def interrupt, and what it calls, posts to a queue; only main's
 -- side (what main calls, without going through def interrupt) receives.
 def sidesErr : map.Map u32 (u64, (u32, List (u32, List u32))) -> List Decl -> Term ->{Diverge, Panic} Option (Array u8) =
@@ -2280,6 +2415,7 @@ def cinfer : Sig -> List u32 -> map.Map u32 Ty -> Term ->{Diverge, Panic} Q =
         else qErr "Mismatch" (string.concat (string.fromInt (mag as i64)) (string.concat " does not fit " (symStr (sigTab s) n)))
     | EFloat(neg, m, e) -> Q(TInt(sF64 ()), Nil, Nil, None)
     | EStr(bs) -> Q(tBytes (), one (sAlloc ()), Nil, None)
+    | ELock(c, e) -> qErr "Mismatch" "lock outside taskPass"
     | ETyApp(x, tys) -> if has x (sigDefs s) then ctyapp s rec x (unbox tys) else carray s rec ctx x (unbox tys) Nil
     | EConvert(to, e) -> (case cinfer s rec ctx (unbox e) of
         { Q(te, ee, ue, er) -> case er of
@@ -2796,6 +2932,7 @@ def children : Term -> List Term =
     | ECocase(d, tys, bs) -> map altBody (unbox bs)
     | EProj(e, o) -> ty1T (unbox e)
     | EBits(c, fs) -> map altBody (unbox fs)
+    | ELock(c, e) -> ty1T (unbox e)
     | _ -> Nil }
 
 def ty1T : Term -> List Term = \t. Cons(t, box Nil)
@@ -3107,7 +3244,8 @@ def declared : Decl ->{Diverge} List u32 =
     | DCell(n, it, isArr, len, v) -> one n
     | DQueue(n, dn, len) -> one n
     | DRange(n, it, ln, lv, hn, hv) -> one n
-    | DRecord(lin, n, ps, fs) -> one n }
+    | DRecord(lin, n, ps, fs) -> one n
+    | DTask(f, p, m) -> Nil }
 
 def tyNames : Ty ->{Diverge} List u32 =
   \t. case t of
@@ -3134,6 +3272,7 @@ def mentions : Decl ->{Diverge} List u32 =
     | DCodata(n, ps, os) -> unions (map (\c. unions (map tyNames (ctorFields c))) os)
     | DEffect(l, ops) -> unions (map (\c. unions (map tyNames (ctorFields c))) ops)
     | DQueue(n, dn, len) -> one dn
+    | DTask(f, p, m) -> one f
     | DRecord(lin, n, ps, fs) -> unions (map (\c. unions (map tyNames (ctorFields c))) fs)
     | _ -> Nil }
 
@@ -3391,6 +3530,7 @@ def inferAll : Sig -> List Decl -> Term ->{Diverge, Panic} (List Decl, (Term, Op
       | DRecord(lin, n, ps, fs) -> (Nil, None)
       | DRange(n, it, ln, lv, hn, hv) -> (Nil, rangeErr tab d)
       | DQueue(n, dn, len) -> (cellDecls s (Cons(d, box Nil)), None)
+      | DTask(f, p, m) -> (Cons(d, box Nil), None)
       | DCell(n, it, arr, len, v) -> (Cons(d, box Nil), cellErr tab n it arr len v)
       | DData(lin, n, ps, cs) -> (Cons(DData(lin, n, ps, map (\c. resolveCtor bm rm c) cs), box Nil), None)
       | DCodata(n, ps, os) -> (Cons(DCodata(n, ps, map (\c. resolveCtor bm rm c) os), box Nil), None)
@@ -3445,9 +3585,24 @@ def checkCore : SymTab -> List Decl -> Term ->{Diverge, Panic} Core =
                     | None ->
                         let extra = sDiff eff (topLevelEffects ()) in
                         if not (isNil extra) then Rejected(errLine "Unhandled" (string.concat "main performs " (showSet tab extra)))
-                        else case interruptErr tab user eff of { Some(m) -> Rejected(m) | None -> case polyRecursionWith tab rawGroups user of
+                        else case orErr (interruptErr tab user eff) (taskEffErr tab user eff) of { Some(m) -> Rejected(m) | None -> case polyRecursionWith tab rawGroups user of
                           { Some(m) -> Rejected(m)
                           | None -> Core(user, prog, t, eff) } } } } } }
+
+-- A task runs inside main too: main must have its effects (Keel.Check.checkProgram).
+def taskEffErr : SymTab -> List Decl -> List u32 ->{Diverge, Panic} Option (Array u8) =
+  \tab user eff.
+    let types = fromPairs (concatMap (\d. case d of { DDef(f, t, e) -> Cons((f, t), box Nil) | _ -> Nil }) user) in
+    firstErr (\d. case d of
+      { DTask(f, p, m) -> (case get f types of
+          { Some(t) -> (case t of
+              { TFun(a, row, r) ->
+                  let missing = sDiff row eff in
+                  if isNil missing then None
+                  else Some(errLine "Unhandled" (string.concat "task " (string.concat (symStr tab f) (string.concat " has effects " (string.concat (showSet tab missing) " that main doesn't: a task runs inside main, so main must have them too")))))
+              | _ -> None })
+          | None -> None })
+      | _ -> None }) user
 
 -- The trap handler: def interrupt takes the cause, may not allocate, and its effects are main's
 -- as well, since it runs inside main.
@@ -4073,9 +4228,11 @@ def program : SymTab -> List Decl -> List (Bool, Decl) -> Term ->{Diverge, Panic
   \tab prelude decls prog.
     let user = map (\pd. let (p, d) = pd in d) decls in
     let (boxed, prog) = implicitBox tab (recordData (append (withPrelude prelude user) user)) prog in
-    let all = linearizeDecls (map allocDecl boxed) in
+    let all0 = linearizeDecls (map allocDecl boxed) in
+    let (all, tp) = taskPass tab all0 prog in let (prog, terr) = tp in
     let s = buildSigOnly tab all in
-    let (core, rest) = inferAll s all prog in let (main2, err) = rest in
+    let (core, rest) = inferAll s all prog in let (main2, err0) = rest in
+    let err = orErr terr err0 in
     case err of
       { Some(m) -> Rejected(m)
       | None -> case checkRefs tab core main2 of

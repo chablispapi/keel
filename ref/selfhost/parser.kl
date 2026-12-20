@@ -44,7 +44,7 @@ data Term =
   | EHandle(Array u8, Box Term, Box (List Alt)) | ECocase(Array u8, Box (List Ty), Box (List Alt))
   | ETyApp(Array u8, Box (List Ty)) | EProj(Box Term, Array u8)
   | EBorrow(Array u8) | EBorrowMut(Array u8) | EBits(Array u8, Box (List Alt))
-  | EAt(Array u8, i64, i64, Box Term) | EStr(Array u8)
+  | EAt(Array u8, i64, i64, Box Term) | EStr(Array u8) | ELock(Array u8, Box Term)
 
 -- A case alternative (constructor, variables, body). Handler clauses (operation, [x], body),
 -- cocase branches (observation, [], body) and bitdata fields (field, [], value) reuse it.
@@ -61,7 +61,7 @@ data Decl =
   | DEffect(Array u8, List Ctor) | DDef(Array u8, Ty, Term) | DBitdata(Array u8, Array u8, List Field)
   | DCell(Array u8, Array u8, Bool, u64, u64) | DQueue(Array u8, Array u8, u64)
   | DRange(Array u8, Array u8, Bool, u64, Bool, u64)
-  | DRecord(Bool, Array u8, List (Array u8), List Ctor)
+  | DRecord(Bool, Array u8, List (Array u8), List Ctor) | DTask(Array u8, u64, u64)
 
 -- Imports (module, qualifier), declarations (private?, declaration), main.
 data Module = Module(List (Array u8, Array u8), List (Bool, Decl), Option Term)
@@ -76,6 +76,8 @@ def parse : List Token ->{Diverge, Panic} (Module, List Token) =
 -- Tokens -----------------------------------------------------------------------------------
 
 def tok : List Token -> Tok = \ts. case ts of { Nil -> End | Cons(t, rest) -> case t of { At(l, c, k) -> k } }
+
+private def column : List Token -> i64 = \ts. case ts of { Nil -> 0 | Cons(t, rest) -> case t of { At(l, c, k) -> c } }
 
 -- The tokens after the first; an error or the end stays.
 private def next : List Token -> List Token =
@@ -170,7 +172,7 @@ private def lastName : List (Array u8) ->{Diverge} Array u8 =
 private def startsDecl : List Token ->{Diverge, Panic} Bool =
   \ts. case tok ts of
     { Keyword(w) -> member w (string.split ' ' "private linear data codata effect bitdata cell def")
-    | Ident(w) -> eqLit w "queue" || eqLit w "type" || eqLit w "record"
+    | Ident(w) -> eqLit w "queue" || eqLit w "type" || eqLit w "record" || eqLit w "task"
     | _ -> false }
 
 private def declP : List Token ->{Diverge, Panic} ((Bool, Decl), List Token) =
@@ -186,6 +188,7 @@ private def declP : List Token ->{Diverge, Panic} ((Bool, Decl), List Token) =
       else if kwIs "bitdata" ts then bitdataP (next ts)
       else if kwIs "cell" ts then cellP (next ts)
       else if isQueue ts then queueP (next ts)
+      else if isWord "task" ts then taskP (next ts)
       else if isType ts then rangeP (next ts)
       else defP (expectKw "def" ts) in
     ((priv, d), ts)
@@ -274,6 +277,20 @@ private def queueP : List Token ->{Diverge, Panic} (Decl, List Token) =
     let (d, ts) = qualUpper (expect "[" (expect ":" ts)) in
     let (len, ts) = natural (expect ";" ts) in
     (DQueue(n, d, len), expect "]" ts)
+
+private def isWord : Array u8 -> List Token -> Bool =
+  \w ts. case tok ts of { Ident(x) -> bytes.equal x w | _ -> false }
+
+private def expectWord : Array u8 -> List Token ->{Diverge, Panic} List Token =
+  \w ts. if isWord w ts then next ts else fail (string.concat "expecting " w) ts
+
+-- task name priority 2 on irq 10; DTask(definition, priority, PLIC source)
+private def taskP : List Token ->{Diverge, Panic} (Decl, List Token) =
+  \ts.
+    let (n, ts) = lower ts in
+    let (p, ts) = natural (expectWord "priority" ts) in
+    let (m, ts) = natural (expectWord "irq" (expectWord "on" ts)) in
+    (DTask(n, p, m), ts)
 
 -- type Altitude = u16 in 0 .. 50000; type is a keyword only at the start of a declaration
 private def isType : List Token -> Bool =
@@ -427,6 +444,10 @@ private def opExpr1 : List Token ->{Diverge, Panic} (Term, List Token) =
           let (e, ts) = expr (expect "=" ts) in
           let (b, ts) = expr (expectKw "in" ts) in
           (ELet(x, box e, box b), ts)))
+    else if isWord "lock" ts && isIdent (next ts) then
+      (let (c, ts) = lower (next ts) in
+       let (e, ts) = expr (expectKw "in" ts) in
+       (ELock(c, box e), ts))
     else if kwIs "var" ts then
       (let (x, ts) = lower (next ts) in
        let (e, ts) = expr (expect "=" ts) in
@@ -580,7 +601,9 @@ private def borrow : List Token ->{Diverge} (Term, List Token) =
 
 private def startsAtom : List Token ->{Diverge, Panic} Bool =
   \ts. case tok ts of
-    { Str(s) -> true | Char(c) -> true | Num(v, w) -> true | Flt(v, x) -> true | Ident(x) -> true | Upper(x) -> true
+    { Str(s) -> true | Char(c) -> true | Num(v, w) -> true | Flt(v, x) -> true | Upper(x) -> true
+    -- A declaration word at the start of a line begins the next declaration.
+    | Ident(x) -> not (column ts == 1 && member x (string.split ' ' "task queue type record"))
     | Keyword(w) -> member w (string.split ' ' "true false case cocase")
     | Sym(s) -> eqLit s "("
     | _ -> false }

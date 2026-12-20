@@ -517,7 +517,7 @@ pruneIR ::
 pruneIR funs statics mainF consts = (funs', statics', mainF', consts')
   where
     staticMap = M.fromList [(i, fs) | (i, _, fs) <- statics]
-    irqRoots = [i | (i, fn) <- M.toList funs, funName fn == interruptDef]
+    irqRoots = [i | (i, fn) <- M.toList funs, isHandler (funName fn)]
     (liveFuns, liveStatics) = walkFuns S.empty S.empty (irqRoots ++ directOf mainF) (globalsOf mainF)
     directOf fn =
       [j | RCallKnown j _ <- rhss (funBody fn)]
@@ -1328,7 +1328,7 @@ borrowSigs blockWords ptrs funs statics mainF = fixpoint start
 
 -- | The functions main (or an interrupt handler) can reach, by calls or through closures and static blocks.
 reachableFuns :: M.Map Int Fun -> [(Int, String, [Int])] -> Fun -> S.Set Int
-reachableFuns funs statics mainF = go S.empty ([i | (i, fn) <- M.toList funs, funName fn == interruptDef] ++ calls mainF)
+reachableFuns funs statics mainF = go S.empty ([i | (i, fn) <- M.toList funs, isHandler (funName fn)] ++ calls mainF)
   where
     staticFuns = M.fromList [(i, fs) | (i, _, fs) <- statics]
     go seen [] = seen

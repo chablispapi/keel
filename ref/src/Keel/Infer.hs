@@ -94,13 +94,14 @@ inferProgram :: Program -> Either TypeError Program
 inferProgram = inferCore . implicitAlloc . implicitBox . recordData
 
 inferCore :: Program -> Either TypeError Program
-inferCore (Program queueDecls main) = do
+inferCore (Program decls0 main0) = do
+  (queueDecls, main) <- taskPass decls0 main0
   queues <- M.fromList <$> sequence [(,) q <$> queueInfo q d n | Queue q d n <- queueDecls]
   queueSides queues queueDecls main
   let userDecls = concat [maybe [d] (\(n, _, cs) -> queueCells q n (maximum (0 : map (length . snd) cs))) (M.lookup q queues) | d <- queueDecls, let q = case d of Queue n _ _ -> n; _ -> ""]
   inferDecls queues userDecls main
   where
-    queueInfo q d n = case [(lin, ps, cs) | Data lin d' ps cs <- queueDecls, d' == d] of
+    queueInfo q d n = case [(lin, ps, cs) | Data lin d' ps cs <- decls0, d' == d] of
       [] -> qErr ("queue " ++ q ++ ": " ++ d ++ " is not a data type")
       (lin, ps, cs) : _
         | lin -> qErr ("queue " ++ q ++ ": a message is copied out of the queue, so " ++ d ++ " can't be linear")
@@ -142,6 +143,93 @@ queueSides queues decls main = case [msg | (f, e) <- ("main", main) : M.toList d
            , Var q <- [unAt a]
            , M.member q queues
            ]
+
+-- | Tasks (spec/surface.md): check each one, give every cell its ceiling (the highest priority
+-- of the tasks that use it, through what they call), reject a use of a cell at a priority
+-- below its ceiling outside @lock c in …@ (main runs at 0), then make each lock a raise and
+-- restore of the PLIC threshold, and each task a 'taskDef'. Cells no task uses have no
+-- ceiling: def interrupt and main share them one writer per word, as before.
+taskPass :: [Decl] -> Term -> Either TypeError ([Decl], Term)
+taskPass decls main = do
+  mapM_ checkTask tasks
+  case [m | (m, n) <- M.toList (M.fromListWith (+) [(m, 1 :: Int) | (_, _, m) <- tasks]), n > 1] of
+    m : _ -> qErr ("two tasks are on irq " ++ show m)
+    [] -> pure ()
+  case lockErrs of
+    msg : _ -> qErr msg
+    [] -> pure ()
+  pure (concatMap out decls, lower main)
+  where
+    tasks = [(f, p, m) | Task f p m <- decls]
+    defs = M.fromList [(f, (t, e)) | Def f t e <- decls]
+    cells = S.fromList [c | Cell c _ _ _ <- decls]
+    qErr msg = Left (TypeError Mismatch msg Nothing)
+    checkTask (f, p, m) = case M.lookup f defs of
+      Nothing -> qErr ("task " ++ f ++ ": there is no def " ++ f)
+      Just (t, _)
+        | f == interruptDef -> qErr "task interrupt: def interrupt is the trap handler, not a task"
+        | p < 1 || p > 7 -> qErr ("task " ++ f ++ ": the priority " ++ show p ++ " must be 1 to 7")
+        | m < 1 || m > 1023 -> qErr ("task " ++ f ++ ": the interrupt source " ++ show m ++ " must be 1 to 1023")
+        | TFun TUnit e TUnit <- t, all (`S.notMember` e) [allocE, recurseE, divergeE] -> Right ()
+        | otherwise -> qErr ("task " ++ f ++ ": its type must be Unit ->{…, !Alloc, !Recurse} Unit, without Diverge; it is " ++ prettyTy t)
+    -- Cell uses (operation, cell, locks held) and definitions referred to (with the locks
+    -- held there) in a term. ponytail: a local that shadows a definition counts as a call.
+    walk ls tm = case tm of
+      Lock c e -> walk (S.insert c ls) e
+      App (Var op) a
+        | op `elem` ["get", "set", "getAt", "setAt"]
+        , Just c <- cellOf (unAt a)
+        , c `S.member` cells ->
+            ([(op, c, ls)], []) <> walk ls a
+      Var x | M.member x defs -> ([], [(x, ls)])
+      _ -> foldMap (walk ls) (children tm)
+    cellOf a = case a of
+      Var c -> Just c
+      Pair x _ | Var c <- unAt x -> Just c
+      _ -> Nothing
+    -- Every cell use reachable from a root, with the locks held and where it is.
+    usesFrom root =
+      let (direct, refs) = walk S.empty root
+          go seen [] = seen
+          go seen ((f, ls) : rest)
+            | (f, ls) `S.member` seen = go seen rest
+            | otherwise = go (S.insert (f, ls) seen) ([(g, ls <> l) | (g, l) <- snd (body f)] ++ rest)
+          body f = walk S.empty (snd (defs M.! f))
+       in [(op, c, ls, "it") | (op, c, ls) <- direct]
+            ++ [(op, c, ls <> l, f) | (f, ls) <- S.toList (go S.empty refs), (op, c, l) <- fst (body f)]
+    ctxs = ("main", 0, main) : [("task " ++ f, p, Var f) | (f, p, _) <- tasks]
+    ceilings = M.fromListWith max [(c, (p, who)) | (who, p, root) <- drop 1 ctxs, (_, c, _, _) <- usesFrom root]
+    lockErrs =
+      [ op ++ "(" ++ c ++ (if op == "get" then ")" else ", …)") ++ " in " ++ (if at == "it" then who else at ++ ", which " ++ who ++ " calls,")
+          ++ " runs at priority " ++ show p ++ ", but " ++ owner ++ " (priority " ++ show k ++ ") uses " ++ c
+          ++ " too: write lock " ++ c ++ " in …"
+      | (who, p, root) <- ctxs
+      , (op, c, ls, at) <- usesFrom root
+      , Just (k, owner) <- [M.lookup c ceilings]
+      , p < k
+      , c `S.notMember` ls
+      ]
+    out d = case d of
+      Task f p m | Just (t, _) <- M.lookup f defs -> [Def (taskDef f p m) t (Lam "u" TUnit (App (Var f) (Var "u")))]
+      Def f t e -> [Def f t (lower e)]
+      _ -> [d]
+    -- lock c in e: raise the PLIC threshold (hart 0, M mode) to c's ceiling, unless it is
+    -- higher already, run e, and put the threshold back.
+    lower tm = case tm of
+      Lock c e0 -> let e = lower e0 in case M.lookup c ceilings of
+        Nothing -> e
+        Just (k, _) ->
+          let thr = NumLit Nothing plicThreshold
+              old = "lock%old"
+              r = "lock%r"
+           in Let old (App (Var "read32") thr) $
+                Seq (If (Prim Lt (Var old) (NumLit Nothing k)) (App (Var "write32") (Pair thr (NumLit Nothing k))) UnitLit) $
+                  Let r e (Seq (App (Var "write32") (Pair thr (Var old))) (Var r))
+      _ -> descend lower tm
+
+-- | QEMU virt's PLIC: the threshold of hart 0's M-mode context.
+plicThreshold :: Integer
+plicThreshold = 0x0C20_0000
 
 -- | A term without the positions around it (but keeping those inside).
 unAt :: Term -> Term

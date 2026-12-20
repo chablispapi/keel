@@ -7,7 +7,7 @@ import Data.IntMap.Strict qualified as IM
 import Data.Map.Strict qualified as M
 import Data.Set qualified as S
 import Keel.Lower
-import Keel.Syntax (ArrayOp (..), ArithOp (..), BitOp (..), FloatOp (..), IntTy, Overflow (..), Prim (..), interruptDef)
+import Keel.Syntax (ArrayOp (..), ArithOp (..), BitOp (..), FloatOp (..), IntTy, Overflow (..), Prim (..), isHandler)
 
 type VarKey = (Int, Bool)
 
@@ -255,7 +255,7 @@ fold lp
     wide = lWide lp
 
     prepared =
-      [ if funName f == interruptDef
+      [ if isHandler (funName f)
           then (fid, Left fid, [])
           else let (kf, refs) = normFun wide f in (fid, Right kf, refs)
       | (fid, f) <- funList

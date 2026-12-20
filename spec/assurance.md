@@ -10,7 +10,11 @@ need, and proves them in types, where SPARK needs separate contracts:
 - No `Panic`: nothing aborts.
 - An effect missing from a function's type (`MMIO`, `Hart`, `Shared`): the function never touches
   that resource (Theorem 4).
-- Linear values are released exactly once (§1.5, proved in `proofs/`).
+- Linear values are released exactly once (§1.5). For λK₁, the first-order core with data,
+  `case`, λ, λ° and `Box`, Agda checks Theorems 1–3 in `proofs/` with no postulates: type
+  soundness (preservation, and a fuel-indexed evaluator never gets stuck), linearity (each
+  linear value is consumed exactly once) and finite layout. Effects, regions, borrows and the
+  algorithmic checker in `ref/` are not formalized: the checker is tested against the rules.
 
 Four things are still missing, and each blocks a real use:
 1. **Value constraints.** Ada's `range 0 .. 50_000` states what a value may be. With such
@@ -232,6 +236,26 @@ cell level : u32 = 0
 **Done when:** `test/firmware/tasks.kl` runs two timers at different priorities that share a
 counter. QEMU shows that preemption happens and that no update is lost, and a variant without
 `lock` is rejected.
+
+**Status:** Implemented in `ref/src/Keel/{Syntax,Parser,Modules,Prelude,Infer,Check,RiscV}.hs`
+and `ref/selfhost/{parser,sexp,ast,load,core,checker}.kl`. Differences from the plan above:
+- **A task names a typed def:** `task uart priority 2 on irq 10`, after
+  `def uart : Unit ->{…, !Alloc, !Recurse} Unit`, since every Keel definition declares its type.
+- **`lock c in e`** is an expression form, not `lock c (\u. …)`: a task is `!Alloc`, and a λ
+  allocates. It becomes reads and writes of the PLIC threshold register (so `MMIO`), raising it
+  to the ceiling only if it is lower; a cell no task uses has no ceiling, and locking it does
+  nothing.
+- **`def interrupt` stays as it was**, not a priority-1 task: it takes every interrupt but the
+  PLIC's (the CLINT timer, say) with interrupts off, and the cells it shares with `main` keep
+  the one-writer-per-word rule. Ceilings come from tasks only, so `test/firmware/cells.kl` and
+  queues are unchanged.
+- **The test** uses two sources QEMU's virt board has: the UART (irq 10) for the low task, and
+  the RTC's alarm (irq 11), which the low task arms for time 0, so the high task preempts it
+  at once. Both add to a shared counter, the low one under `lock`. `result: 111` on RV64 and
+  RV32 shows preemption (100) and no lost update (11); with equal priorities it is 11.
+  `selfhost/reject/task-unlocked.kl` is the rejected variant.
+- **Stack:** each task priority, and `def interrupt`, can be on the stack once, so `keelc stack`
+  counts the trap bound once per level.
 
 ### Step 4: a Thumb-2 back end for Cortex-M
 

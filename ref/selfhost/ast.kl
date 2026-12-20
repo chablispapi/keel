@@ -18,7 +18,7 @@ data Term =
   | EHandle(u32, Box Term, Box (List Alt)) | ECocase(u32, Box (List Ty), Box (List Alt))
   | ETyApp(u32, Box (List Ty)) | EProj(Box Term, u32)
   | EBorrow(u32) | EBorrowMut(u32) | EBits(u32, Box (List Alt))
-  | EAt(u32, i64, i64, Box Term) | EStr(Array u8)
+  | EAt(u32, i64, i64, Box Term) | EStr(Array u8) | ELock(u32, Box Term)
 
 data Alt = Alt(u32, List u32, Term)
 
@@ -32,3 +32,4 @@ data Decl =
   | DCell(u32, u32, Bool, u64, u64) | DQueue(u32, u32, u64)
   | DRange(u32, u32, Bool, u64, Bool, u64)
   | DRecord(Bool, u32, List u32, List Ctor)
+  | DTask(u32, u64, u64)

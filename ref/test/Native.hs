@@ -977,7 +977,8 @@ firmware tools dir = fmap concat $ forM (zip [0 :: Int ..] firmwareExamples) $ \
                 -- Without Alloc, main never runs the allocator (Keel.Stack); the handler never does.
                 mainAlloc = either (const True) (\(_, _, eff) -> allocE `S.member` eff) (loaded >>= either (Left . show) Right . (typecheckWithInfo <=< inferProgram) . fst)
                 bounds = stackBounds (not mainAlloc) asm
-                irq = if "# interrupt\n" `isInfixOf` asm then M.lookup "_keel_trap" (stackBounds True asm) else Just (Bytes 0 [])
+                levels = length (S.fromList [p | l <- lines asm, Just (p, _, _) <- [taskOf (drop 2 (dropWhile (/= '#') l))], "_kf_" `isPrefixOf` l]) + (if "# interrupt\n" `isInfixOf` asm then 1 else 0)
+                irq = if levels > 0 then (\b -> case b of Bytes n p -> Bytes (n * levels) p; u -> u) <$> M.lookup "_keel_trap" (stackBounds True asm) else Just (Bytes 0 [])
                 measured = [read (drop 6 w) :: Int | w <- words uart, "stack=" `isPrefixOf` w]
                 stack = case (measured, M.lookup "_kf_main" bounds, irq) of
                   ([m], Just (Bytes a _), Just (Bytes b _))
@@ -1008,6 +1009,8 @@ firmwareExamples =
   , ("test/firmware/cells.kl", Virt 32, "", "result: 190\n")
   , ("test/firmware/queue.kl", Virt 64, "", "result: 190\n")
   , ("test/firmware/queue.kl", Virt 32, "", "result: 190\n")
+  , ("test/firmware/tasks.kl", Virt 64, "x", "result: 111\n")
+  , ("test/firmware/tasks.kl", Virt 32, "x", "result: 111\n")
   , ("examples/firmware/pico/blink.kl", Pico2, "", "")
   ]
 

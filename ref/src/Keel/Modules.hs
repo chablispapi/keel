@@ -211,6 +211,7 @@ resolveModule scope self path (Module imports decls main _) = do
       RangeType n it lo hi -> Right (RangeType (r n) it lo hi)
       Cell n it len v -> Right (Cell (r n) it len v)
       Queue n dn len -> (\dn' -> Queue (r n) dn' len) <$> name top dn
+      Task f p m -> (\f' -> Task f' p m) <$> plain top f
       Record lin n ps fs -> Record lin (r n) ps <$> mapM (\(f, t) -> (f,) <$> ty top t) fs
       where
         r n = own M.! n
@@ -248,6 +249,7 @@ resolveModule scope self path (Module imports decls main _) = do
       BitsLit b fs -> BitsLit <$> (if b == recordUpdate then pure b else name pos b) <*> mapM (\(f, e) -> (f,) <$> go bound e) fs
       ConvertRange rn e -> ConvertRange <$> name pos rn <*> go bound e
       Perform op e -> Perform <$> plain pos op <*> go bound e
+      Lock c e -> Lock <$> name pos c <*> go bound e
       _ -> descendM (go bound) tm
       where
         go = term pos

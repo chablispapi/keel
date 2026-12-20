@@ -139,6 +139,7 @@ checkRefs (Program decls main) = do
     RangeType {} -> pure () -- removed by inference
     Cell {} -> pure ()
     Queue {} -> pure () -- removed by inference
+    Task {} -> pure () -- removed by inference
   places defRefArities M.empty main
   where
     defRefArities =
@@ -267,6 +268,7 @@ elaborate (Program decls main) = evalState (Program <$> mapM decl decls <*> top 
       RangeType {} -> pure d
       Cell {} -> pure d
       Queue {} -> pure d
+      Task {} -> pure d
     top e = expr M.empty e (\_ v -> pure v)
 
 -- | Multi-ref arrow translation: @p₁ → … → pₙ →ε σ@ with reference parameters @τ₁, …, τₖ@

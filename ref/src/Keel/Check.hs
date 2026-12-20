@@ -192,6 +192,11 @@ checkProgram (Program decls main) = do
       unless (S.null missing) $
         err Unhandled ("def " ++ interruptDef ++ " has effects " ++ prettyEff missing ++ " that main doesn't: an interrupt runs inside main, so main must have them too")
     _ -> err Mismatch ("def " ++ interruptDef ++ " is the interrupt handler: its type must be usize ->{…, !Alloc, !Recurse} Unit; it is " ++ prettyTy ty)
+  -- A task runs inside main too (Keel.Infer.taskPass checked its type).
+  forM_ [(t, ty) | Def f ty _ <- decls, Just (_, _, t) <- [taskOf f]] $ \(t, ty) -> case ty of
+    TFun _ e _ | missing <- e S.\\ eff, not (S.null missing) ->
+      err Unhandled ("task " ++ t ++ " has effects " ++ prettyEff missing ++ " that main doesn't: a task runs inside main, so main must have them too")
+    _ -> pure ()
   pure (t, eff)
 
 -- | The type of a closed term (no free locals) in a program's signature; used by the optimizer
