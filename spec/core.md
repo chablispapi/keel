@@ -412,6 +412,12 @@ must still have equal types.
 - **Strict positivity (well-formedness rule 4).** A data type may not occur to the left of an
   arrow inside its own definition, following other data types transitively. Otherwise
   `data T = MkT(T → i64)` would allow self-application and a loop with no recursive definition.
+- **Effects don't pass themselves (well-formedness rule 5).** An effect's operation types may
+  not mention an arrow that performs the same effect, following data types, codata types and
+  other effects' operations transitively. Otherwise `effect Knot { fetch : Unit ⇒ Rec }` with
+  `data Rec = R(Unit →{Knot} i64)` ties a loop with no recursive definition: `go` performs
+  `fetch`, whose clause returns `go` (Landin's knot, through the handler). Like rule 4, breaking
+  it is `NonPositive`. It rejects argument types too, though only results are known to loop.
 
 - **Structural recursion terminates** (`Termination.hs`). A group loses `Diverge` when each
   member f has a parameter position iₓ such that every reference to a member g inside a member
@@ -493,7 +499,8 @@ evaluation of `main` terminates (with a value or a panic).
 only through references outside its own group, and a definition's body can't re-enter its
 group without a `Diverge` reference, which would put `Diverge` into the effect of the call
 that reaches it. What remains is simply typed λ-calculus with strictly positive data,
-non-recursive `case`, and handlers whose clauses run under strictly smaller stacks. It
+non-recursive `case`, effects ordered so that an operation passes only functions performing
+smaller ones (rule 5), and handlers whose clauses run under strictly smaller stacks. It
 normalizes by a standard reducibility argument (Tait's method), with handler clauses
 interpreted as functions of the outer stack.
 
@@ -546,6 +553,7 @@ All stage 1 examples still hold. Their types now record effects: `inc : i64 →{
 | `def loop : i64 → i64 = λn. loop n` | `EffectMismatch` (Diverge missing) |
 | `def f : i64 → i64 = λk. twice f k` | `EffectMismatch` (recursion through an argument) |
 | `data T = MkT(T → i64)` | `NonPositive` |
+| `data Rec = R(Unit →{Knot} i64)`, `effect Knot { fetch : Unit ⇒ Rec }` | `NonPositive` |
 | `let t = Token in handle out(1) with IO { out x → let r = consume t in () }` | `LinearCapture` |
 | `handle read(4) with MMIO { read a → 1 }` | `NonExhaustive` |
 | `handle 1 with Panic {}` | `Unbound` |

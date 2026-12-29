@@ -1,0 +1,8 @@
+-- An effect whose operation returns a function performing that effect: go would get itself back
+-- from the handler and loop, with no recursive definition and no Diverge.
+data Rec = R(Unit ->{Knot} i64)
+effect Knot { fetch : Unit => Rec }
+
+def go : Unit ->{Knot} i64 = \u. case fetch(()) of { R(f) -> f () }
+
+main = handle go () with Knot { fetch v -> R(go) }

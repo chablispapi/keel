@@ -1,0 +1,5 @@
+-- Two effects whose operations return functions performing each other.
+effect Ping { ping : Unit => (Unit ->{Pong} i64) }
+effect Pong { pong : Unit => (Unit ->{Ping} i64) }
+
+main = 0

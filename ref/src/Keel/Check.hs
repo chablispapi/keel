@@ -428,6 +428,9 @@ buildSig userDecls = do
     when (d `S.member` reachUnboxed sig d) $ err InfiniteSize (d ++ " contains itself without Box")
   forM_ (names datas ++ names codatas) $ \d ->
     when (occursNegatively sig vm d) $ err NonPositive (d ++ " occurs to the left of an arrow in its own definition")
+  let refs = effectRefs sig
+  forM_ (names effs) $ \l ->
+    when (('!' : l) `S.member` reachable refs ('!' : l)) $ err NonPositive (l ++ "'s operations pass a function that may perform " ++ l)
   pure sig
 
 -- | Field types of a data type, or observation types of a codata type, mentioning its parameters.
@@ -496,6 +499,23 @@ occursNegatively s vm d = any (neg True) (fieldsOf s d)
         (d' == d && not pos)
           || or [neg (if q then pos else not pos) a | (a, qs) <- zip as (M.findWithDefault [] d' vm), q <- S.toList qs]
       _ -> False
+
+-- | What each effect's operations and each type's fields mention: types by name, effects as
+-- @!l@. An effect that reaches itself could loop with no recursive definition, by handing a
+-- function that performs it back to itself (well-formedness rule 5, §2.4).
+effectRefs :: Sig -> M.Map String (S.Set String)
+effectRefs s =
+  M.fromList $
+    [('!' : l, S.fromList (concat [mentions a ++ mentions r | (_, a, r) <- os])) | (l, os) <- M.toList (sigEffs s)]
+      ++ [(d, S.fromList (concatMap mentions (fieldsOf s d))) | d <- M.keys (sigData s) ++ M.keys (sigCodata s)]
+  where
+    mentions t = case t of
+      TFun a e b -> map ('!' :) (S.toList e) ++ mentions a ++ mentions b
+      TLFun a e b -> map ('!' :) (S.toList e) ++ mentions a ++ mentions b
+      TBox a -> mentions a
+      TPair a b -> mentions a ++ mentions b
+      TData d as -> d : concatMap mentions as
+      _ -> []
 
 wfTy :: Sig -> Ty -> TC ()
 wfTy s t = case t of

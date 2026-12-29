@@ -535,6 +535,28 @@ cases =
     , Program [Data False "Wrap" ["a"] [("W", [tA])], Data False "L2" [] [("C2", [tI, TData "Wrap" [TData "L2" []]])]] (int 0)
     , Rejects InfiniteSize
     )
+  , ( "effect passes a function performing itself, through data"
+    , Program
+        [ Data False "Rec" [] [("R", [fnE ["Knot"] TUnit tI])]
+        , Effect "Knot" [("fetch", TUnit, TData "Rec" [])]
+        , Def "go" (fnE ["Knot"] TUnit tI) (Lam "u" TUnit (Case (Perform "fetch" UnitLit) [("R", ["f"], App (Var "f") UnitLit)]))
+        ]
+        (Handle "Knot" (App (Var "go") UnitLit) [("fetch", "v", Con "R" [] [Var "go"])])
+    , Rejects NonPositive
+    )
+  , ( "effects pass functions performing each other"
+    , Program [Effect "A" [("a", TUnit, fnE ["B"] TUnit tI)], Effect "B" [("b", TUnit, fnE ["A"] TUnit tI)]] (int 0)
+    , Rejects NonPositive
+    )
+  , ( "effect passes itself through a type argument"
+    , Program [Data False "Wrap" ["a"] [("W", [tA])], Effect "A" [("a", TData "Wrap" [fnE ["A"] TUnit tI], TUnit)]] (int 0)
+    , Rejects NonPositive
+    )
+  , ( "effect passes a function performing another effect"
+    , Program [Effect "A" [("a", TUnit, fnE [ioE] TUnit TUnit)]]
+        (Handle "A" (App (Perform "a" UnitLit) UnitLit) [("a", "v", Lam "u" TUnit (Perform "out" (int 7)))])
+    , Gives VUnit [7]
+    )
   , ("unbound effect variable", Program [Def "g" (fnE ["'q"] tI tI) (Lam "n" tI (Var "n"))] (int 0), Rejects Unbound)
   -- Arrays (M5) -----------------------------------------------------------------------------
   , ( "array: set copies a shared array"

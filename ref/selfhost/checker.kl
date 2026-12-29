@@ -491,8 +491,11 @@ def buildSig : SymTab -> List Decl ->{Diverge, Panic} (Sig, Option (Array u8)) =
       (orErr (firstErr (\d. let (n, po) = d in let (ps, os) = po in firstErr (\o. firstErr (\t. wfTy (inDecl ps) t) (ctorFields o)) os) codatas)
       (orErr (firstErr (\d. let (n, info) = d in
                   if elem n (reachUnboxed s n) then Some(errLine "InfiniteSize" (string.concat (symStr tab n) " contains itself without Box")) else None) datas)
-      (let vm = variances s types in
-       firstErr (\d. if any (\f. negative vm d true f) (fieldsOf s d) then Some(errLine "NonPositive" (string.concat (symStr tab d) " occurs to the left of an arrow in its own definition")) else None) types)))))))))))) in
+      (orErr (let vm = variances s types in
+       firstErr (\d. if any (\f. negative vm d true f) (fieldsOf s d) then Some(errLine "NonPositive" (string.concat (symStr tab d) " occurs to the left of an arrow in its own definition")) else None) types)
+      (firstErr (\le. let (l, os) = le in
+                  if reachesEff s l Nil (concatMap tyRefs (concatMap ctorFields os))
+                  then Some(errLine "NonPositive" (string.concat (symStr tab l) (string.concat "'s operations pass a function that may perform " (symStr tab l)))) else None) effs))))))))))))) in
     (s, err)
 
 def fst : forall (a : Free) (b : Free). (a, b) -> a = \p. let (a, b) = p in a
@@ -567,6 +570,28 @@ def negative : map.Map u32 (List (Bool, Bool)) -> u32 -> Bool -> Ty ->{Diverge} 
     | TData(d2, ts) -> (eq d2 d && not pos)
         || any (\aq. let (a, q) = aq in let (qp, qn) = q in (qp && negative vm d pos a) || (qn && negative vm d (not pos) a)) (zipL (unbox ts) (polsOf d2 vm))
     | _ -> false }
+
+-- The effects (true, label) and types (false, name) a type mentions.
+def tyRefs : Ty ->{Diverge} List (Bool, u32) =
+  \t. case t of
+    { TFun(a, e, b) -> append (map (\l. (true, l)) e) (append (tyRefs (unbox a)) (tyRefs (unbox b)))
+    | TLFun(a, e, b) -> append (map (\l. (true, l)) e) (append (tyRefs (unbox a)) (tyRefs (unbox b)))
+    | TBox(a) -> tyRefs (unbox a)
+    | TPair(a, b) -> append (tyRefs (unbox a)) (tyRefs (unbox b))
+    | TData(d, ts) -> Cons((false, d), box (concatMap tyRefs (unbox ts)))
+    | _ -> Nil }
+
+-- Does effect l come up in todo, or in the operations and fields of what is there? Then it
+-- could loop with no recursive definition (Keel.Check.effectRefs, spec/core.md §2.4 rule 5).
+def reachesEff : Sig -> u32 -> List (Bool, u32) -> List (Bool, u32) ->{Diverge} Bool =
+  \s l seen todo. case todo of
+    { Nil -> false
+    | Cons(n, rest) -> let (isEff, x) = n in
+        if isEff && eq x l then true
+        else if any (\m. let (k, y) = m in k == isEff && eq x y) seen then reachesEff s l seen (unbox rest)
+        else
+          let ts = if isEff then (case get x (sigEffs s) of { Some(os) -> concatMap ctorFields os | None -> Nil }) else fieldsOf s x in
+          reachesEff s l (Cons(n, box seen)) (append (concatMap tyRefs ts) (unbox rest)) }
 
 -- Data types reachable from d through unboxed fields.
 def reachUnboxed : Sig -> u32 ->{Diverge} List u32 =
