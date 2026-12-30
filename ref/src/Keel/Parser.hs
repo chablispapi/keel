@@ -15,6 +15,7 @@
 -- > main = ...
 module Keel.Parser (parseProgram, parseModule, parseModuleBS, parseLibrary) where
 
+import Control.Monad (unless)
 import Data.Bits ((.&.))
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
@@ -63,8 +64,8 @@ data Kw
   deriving (Eq, Show)
 
 data Sym
-  = SParenL | SParenR | SBraceL | SBraceR | SBrackL | SBrackR
-  | SComma | SSemi | SColon | SDot | SDotDot | SBackslash | SBar
+  = SParenL | SParenR | SBraceL | SBraceR | SBrackL | SBrackT | SBrackR
+  | SComma | SSemi | SColon | SCons | SDot | SDotDot | SBackslash | SBar
   | SEq | SEqEq | SBangEq | SLt | SLtEq | SGt | SGtEq
   | SArrow | SFatArrow | SAssign | SAmp | SAmpAmp | SBarBar | SBang | SAt
   | SPlus | SPlusWrap | SPlusSat | SPlusOpt
@@ -215,6 +216,7 @@ lookupIntTy s = case s of
 classifyOp :: B.ByteString -> Sym
 classifyOp s = case s of
   ":" -> SColon
+  "::" -> SCons
   "=" -> SEq
   "|" -> SBar
   "&" -> SAmp
@@ -244,7 +246,7 @@ classifyOp s = case s of
   _ -> SOther (BC.unpack s)
 
 lexBS :: B.ByteString -> [Tok]
-lexBS bs = go 0 1 1
+lexBS bs = tightBrackets (go 0 1 1)
   where
     !len = B.length bs
     {-# INLINE at #-}
@@ -657,7 +659,7 @@ upper = do
 parens, braces, brackets :: P a -> P a
 parens p = expectSym SParenL *> p <* expectSym SParenR
 braces p = expectSym SBraceL *> p <* expectSym SBraceR
-brackets p = expectSym SBrackL *> p <* expectSym SBrackR
+brackets p = (optSym SBrackT >>= \tight -> unless tight (expectSym SBrackL)) *> p <* expectSym SBrackR
 
 sepBy1 :: P a -> Sym -> P [a]
 sepBy1 p sep = do
@@ -709,10 +711,12 @@ showSym SParenR = ")"
 showSym SBraceL = "{"
 showSym SBraceR = "}"
 showSym SBrackL = "["
+showSym SBrackT = "["
 showSym SBrackR = "]"
 showSym SComma = ","
 showSym SSemi = ";"
 showSym SColon = ":"
+showSym SCons = "::"
 showSym SDot = "."
 showSym SDotDot = ".."
 showSym SBackslash = "\\"
@@ -754,6 +758,16 @@ hole = TMeta (-1)
 
 isTight :: Tok -> Tok -> Bool
 isTight t1 t2 = tokLine t1 == tokLine t2 && tokEndCol t1 == tokCol t2
+
+-- | A @[@ right after a name starts type arguments (@f[i64]@, 'SBrackT'); any other starts a
+-- list, so @f [1, 2]@ passes one.
+tightBrackets :: [Tok] -> [Tok]
+tightBrackets (a : b : ts)
+  | TSym SBrackL <- tokKind b, isName (tokKind a), isTight a b = a : tightBrackets (b {tokKind = TSym SBrackT} : ts)
+  | otherwise = a : tightBrackets (b : ts)
+  where
+    isName k = case k of TIdent _ -> True; TUpper _ -> True; _ -> False
+tightBrackets ts = ts
 
 -- | Does the current token stream begin with a qualified or unqualified Upper name?
 startsQualUpper :: P Bool
@@ -988,6 +1002,12 @@ data Pat = PVar String | PCon String [Pat] | PPair Pat Pat
 
 patternP :: P Pat
 patternP = do
+  p <- patternAtom
+  more <- optSym SCons
+  if more then (\q -> PCon "Cons" [p, q]) <$> patternP else pure p
+
+patternAtom :: P Pat
+patternAtom = do
   isQU <- startsQualUpper
   if isQU
     then do
@@ -1002,7 +1022,8 @@ patternP = do
       t <- peek
       case tokKind t of
         TIdent x -> PVar x <$ advance
-        TSym SParenL -> parens (PPair <$> patternP <* expectSym SComma <*> rest)
+        TSym SParenL -> parens rest
+        TSym SBrackL -> foldr (\a b -> PCon "Cons" [a, b]) (PCon "Nil" []) <$> brackets (sepBy patternP SComma SBrackR)
         _ -> failAt "expecting pattern"
   where
     rest = do
@@ -1296,15 +1317,15 @@ andE = do
 
 cmpE :: P Term
 cmpE = do
-  a <- addE
+  a <- consE
   t <- peek
   case tokKind t of
-    TSym SEqEq -> advance >> Prim Eq a <$> addE
-    TSym SBangEq -> advance >> (\b -> notE (Prim Eq a b)) <$> addE
-    TSym SLtEq -> advance >> (\b -> notE (swapped a b)) <$> addE
-    TSym SGtEq -> advance >> (\b -> notE (Prim Lt a b)) <$> addE
-    TSym SLt -> advance >> Prim Lt a <$> addE
-    TSym SGt -> advance >> swapped a <$> addE
+    TSym SEqEq -> advance >> Prim Eq a <$> consE
+    TSym SBangEq -> advance >> (\b -> notE (Prim Eq a b)) <$> consE
+    TSym SLtEq -> advance >> (\b -> notE (swapped a b)) <$> consE
+    TSym SGtEq -> advance >> (\b -> notE (Prim Lt a b)) <$> consE
+    TSym SLt -> advance >> Prim Lt a <$> consE
+    TSym SGt -> advance >> swapped a <$> consE
     _ -> pure a
   where
     notE c = If c (BoolLit False) (BoolLit True)
@@ -1312,6 +1333,13 @@ cmpE = do
       | plain x && plain y = Prim Lt y x
       | otherwise = Let "l%" x (Let "r%" y (Prim Lt (Var "r%") (Var "l%")))
     plain e = case stripAt e of Var _ -> True; IntLit _ _ -> True; NumLit _ _ -> True; FloatLit _ _ -> True; _ -> False
+
+-- | @x :: xs@ is @Cons(x, xs)@, to the right.
+consE :: P Term
+consE = do
+  a <- addE
+  more <- optSym SCons
+  if more then (\b -> Con "Cons" [] [a, b]) <$> consE else pure a
 
 addE :: P Term
 addE = mulE >>= go
@@ -1403,7 +1431,7 @@ postfix = atom >>= go
         (TSym SBraceL, TIdent _) -> do
           fs <- braces (sepBy ((,) <$> lower <* expectSym SEq <*> expr) SComma SBraceR)
           go (BitsLit recordUpdate (("%rec", acc) : fs))
-        (TSym SBrackL, _) -> do
+        (TSym SBrackT, _) -> do
           ts <- brackets (sepBy ty SComma SBrackR)
           let acc' = case acc of
                 Var f -> TyApp f ts []
@@ -1424,6 +1452,7 @@ startsAtom = do
     TKw KwTrue -> True
     TKw KwFalse -> True
     TSym SParenL -> True
+    TSym SBrackL -> True
     TKw KwCase -> True
     TKw KwCocase -> True
     TUpper _ -> True
@@ -1445,6 +1474,7 @@ atom = do
       _ <- advance
       isUnit <- optSym SParenR
       if isUnit then pure UnitLit else tuple <* expectSym SParenR
+    TSym SBrackL -> foldr (\a b -> Con "Cons" [] [a, b]) (Con "Nil" [] []) <$> brackets (sepBy expr SComma SBrackR)
     TKw KwCase -> caseE
     TKw KwCocase -> cocaseE
     _ -> do
@@ -1468,7 +1498,7 @@ atom = do
           BitsLit c <$> braces (sepBy ((,) <$> lower <* expectSym SEq <*> expr) SComma SBraceR)
         _ -> do
           (ts, tight') <-
-            if tight && tokKind t == TSym SBrackL
+            if tokKind t == TSym SBrackT
               then do
                 _ <- advance -- '['
                 tys <- sepBy ty SComma SBrackR
@@ -1544,6 +1574,6 @@ atom = do
       d <- qualUpper
       t <- peek
       ts <- case tokKind t of
-        TSym SBrackL -> brackets (sepBy ty SComma SBrackR)
+        TSym b | b `elem` [SBrackL, SBrackT] -> brackets (sepBy ty SComma SBrackR)
         _ -> pure []
       Cocase d ts <$> braces (sepBy1 ((,) <$> lower <* expectSym SArrow <*> expr) SBar)

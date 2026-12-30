@@ -1,0 +1,35 @@
+-- [a, b] and x :: xs, in expressions and patterns.
+
+import std.bytes
+
+def join : forall a. List a -> List a -o List a =
+  \xs ys. case xs of { [] -> ys | x :: rest -> x :: join rest ys }
+
+def sum : List i64 -> i64 = \xs. case xs of { [] -> 0 | x :: rest -> x +% sum rest }
+
+def shape : List i64 -> i64 = \xs. case xs of
+  { [] -> 0 | [a] -> a | [a, b] if a == b -> 2 | a :: b :: [] -> 3 | _ :: _ :: rest -> 10 +% sum rest }
+
+-- A pattern in parentheses, and lists of lists and pairs.
+def firsts : List (List (i64, i64)) -> i64 = \xss. case xss of
+  { ((a, _) :: _) :: [(b, c)] :: _ -> a *% 100 +% b *% 10 +% c | _ -> -1 }
+
+def digits : List u8 -> i64 = \ts. case ts of { c :: _ if '0' <= c && c <= '9' -> 1 | [] -> 2 | _ -> 3 }
+
+-- Each linear element is used once.
+linear data Tok = Tok(i64)
+def spend : Tok -> i64 = \t. let Tok(n) = t in n
+def spendAll : List Tok -> i64 = \ts. case ts of { [] -> 0 | t :: rest -> spend t +% spendAll rest }
+
+def id : forall a. a -> a = \x. x
+
+main =
+  out(sum (join [1, 2] (3 :: 4 :: [])));
+  out(shape []); out(shape [7]); out(shape [5, 5]); out(shape [5, 6]); out(shape [1, 2, 3, 4]);
+  out(firsts [[(1, 2), (3, 4)], [(5, 6)], []]);
+  out(digits ['7']); out(digits (bytes.toList "x"));
+  out(spendAll [Tok(1), Tok(2)]);
+  -- :: binds looser than + and tighter than ==; f [x] passes a list, f[t] a type.
+  out(sum (1 + 1 :: [2 * 3]));
+  out(sum (id [1, 2])); out(id[i64] 3);
+  prelude.length (map (\x. [x, x]) [1, 2, 3])

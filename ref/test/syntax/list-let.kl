@@ -1,0 +1,1 @@
+main = let x :: rest = [1, 2] in x

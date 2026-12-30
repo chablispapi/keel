@@ -102,8 +102,8 @@ main = printInt (area (Rect(3, 4))); putc('\n'); 0
     (`test/cells/queue.kl`).
   - User effects: `effect E { op : A => B }`.
   `keelc check` prints the effects a definition actually has, so copy them from the error.
-- **Lists:** `Cons(x, rest)` builds one, and `case xs of { Nil -> … | Cons(x, rest) -> … }`
-  takes it apart; `rest` is a `List a`. `'a'` is a `u8`.
+- **Lists:** `[1, 2]`, `[]` and `x :: rest` build one, and `case xs of { [] -> … | x :: rest -> … }`
+  takes it apart. They are short for the constructors `Cons(x, rest)` and `Nil`. `'a'` is a `u8`.
 - **Strings** are `Array u8`: a literal `"text"` is a static byte array. `string.concat a b`,
   `string.equal`, `string.compare`, `string.split`; `bytes.length s` or `arrayGet s i` to read
   one; `bytes.toList s` gives a `List u8` to take apart with `case` (`bytes.fromList` back).
@@ -139,7 +139,8 @@ Each of these has tripped up someone who had the spec open:
 | a variable named `as`, `main`, `linear`, `in`, `of`, `with`, `mut`, `land` or another keyword | `parse error … unexpected reserved word "as"` | another name: `ts`, `prog`, `isLin` |
 | `def n : i64 = twice 3`, or any top-level value that isn't a λ (a list, a call) | `keelc check` accepts it, but `keelc run` can end in `<<loop>>` and `keelc build` says `not supported yet: top-level definition n that is neither a λ nor a cocase` | a function of Unit, `def n : Unit -> i64 = \u. twice 3`, called as `n ()` |
 | `Some (4)` or `Cons (x, rest)`, with a space | `Some has 1 field: write Some(…), with no space before the parenthesis`; in a pattern, a parse error | `Some(4)`: a constructor's fields follow its name with no space. With a space, `g None (Some(4))` passes `g` two arguments |
-| `Cons('+', rest)` in a pattern | parse error: literals only work as the top-level alternatives | a guard: `Cons(c, rest) if c == '+' -> …` |
+| `'+' :: rest` or `Cons('+', rest)` in a pattern | parse error: literals only work as the top-level alternatives | a guard: `c :: rest if c == '+' -> …` |
+| `f [i64] x`, a type argument after a space | `Unbound: i64`: `[` after a space starts a list | `f[i64] x` |
 | `map.insert k v m` | type error: no type classes | pass the comparison: `map.insert compareInt k v m`, `string.compare` for strings |
 | an unused linear value | `Dropped: x is linear but unused` | consume it (pass it on, or match it to the end) |
 | `_ -> …` covering constructors with linear fields | `Dropped: _ drops Full's linear field of type Tok; list Full to use it` | list those constructors and consume their fields |
@@ -188,10 +189,10 @@ Each of these has tripped up someone who had the spec open:
 
 ## Idioms
 
-- **Nested patterns** are fine and preferred: `case xs of { Cons(a, Cons(b, _)) -> … | _ -> … }`
+- **Nested patterns** are fine and preferred: `case xs of { a :: b :: _ -> … | _ -> … }`
   and `case (a, b) of { (Some(x), Some(y)) -> … | _ -> … }`. A pattern inside a `Box` field
   looks through the box, and a `case` on a boxed value matches its contents.
-- **Guards** test what a pattern bound: `Cons(c, rest) if isDigit c -> …`. When the test is false,
+- **Guards** test what a pattern bound: `c :: rest if isDigit c -> …`. When the test is false,
   matching goes on with the next alternative, so prefer them to an `if` that repeats a later one.
 - **State is threaded:** a parser takes the input and returns `(result, rest)`. A counter or an
   environment is an extra parameter, returned with the result. Write this out; don't reach for

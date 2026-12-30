@@ -1,0 +1,2 @@
+def id : forall a. a -> a = \x. x
+main = id [i64] 3

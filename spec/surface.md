@@ -169,6 +169,7 @@ integer before Keel Core (`test/assurance/ranges.kl`).
 | `handle e with MMIO { read a -> e \| write w -> e }` | handler |
 | `read8(4)`, `out(x)`, `putc(c)` | performing an operation (`out` prints a number and a newline, `putc` one byte, `putBytes(s)` an `Array u8`) |
 | `getc ()` | read one byte of input (effect `Input`): `0`–`255`, or `-1` at the end |
+| `[1, 2]`, `[]`, `x :: xs` | lists: `Cons(1, Cons(2, Nil))`, `Nil`, `Cons(x, xs)`, in patterns too (`case xs of { [] -> … \| [a, b] -> … \| x :: rest -> … }`). They use the `Cons` and `Nil` in scope |
 | `Cons(1, Nil)`, `box e`, `unbox e`, `(a, b)` | constructors, boxes, pairs; `(a, b, c)` is `(a, (b, c))`, in types and `case` patterns too |
 | `g None (Some(4))`, `Nil[i64]` | a constructor's fields `(…)` and type arguments `[…]` follow its name (or the `]`) with no space. With a space, a parenthesis is the next argument, as after any name: `g None (Some(4))` passes `g` two arguments, and `Some (4)` is an error. In a pattern, `Some (x)` is a parse error |
 | `42`, `250u8`, `0x1000_0000`, `-5`, `true`, `()` | literals (width inferred unless suffixed; `_` separates digits) |
@@ -185,11 +186,11 @@ integer before Keel Core (`test/assurance/ranges.kl`).
 | `+ - *`, `+% -% *%`, `+\| -\| *\|`, `+? -? *?` | checked, wrapping, saturating, Option arithmetic |
 | `==`, `<`, `!=`, `>`, `<=`, `>=` | comparisons (the last four are written with `==`, `<` and `if`; operands still evaluate left to right). On `Bool`, only `==` and `!=` |
 | `a && b`, `a \|\| b`, `not a` | `if a then b else false`, `if a then true else b`, and a prelude function |
-| `f[i64]`, `Nil[i64]` | explicit type arguments (usually inferred) |
+| `f[i64]`, `Nil[i64]` | explicit type arguments (usually inferred), with no space before the `[`: `f [x]` passes a list |
 
 Precedence, loosest first: `;`, then `λ` / `let` / `var` / `if` / `handle` / `:=` (their bodies
 extend as far as possible), then `||`, then `&&` (both associate to the right), then the
-comparisons, then `+ -` (all variants), then `*` and the bitwise
+comparisons, then `::` (to the right), then `+ -` (all variants), then `*` and the bitwise
 operators, then `as`, then application, then `.obs` and `[types]`. A `-` directly before a number at the start of an
 operand is a negative literal; `n -1` still means `n - 1`.
 

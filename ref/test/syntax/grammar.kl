@@ -37,6 +37,9 @@ def guards : i64 =
   case t of { Node(l, x, _) if x < 0 && f l -> x | Node(_, x, r) if (let x = 1 in g x) -> x | q.Leaf if h t -> 1 | _ if k -> 2 | other -> 3 } +
   case c of { 'a' if p -> 1 | n if n < 3 -> n | -1 -> 2 | m if (\m. m) q -> m | _ -> 4 } +
   case (a, b) of { (x, y) if x == y -> x | (x, _) if (case y of { x -> x }) -> x | p -> 5 }
+def lists : i64 =
+  f [1, 2] [] [[a], b :: c] :: g x + 1 :: h[i64] y :: q.r[u8] [3] == k && [] == (a :: b) :: c ;
+  case t of { [] -> 0 | [x] -> x | (x :: _) :: [y, (z, w)] :: r if [x] == y -> z | Cons([a], b) :: _ -> 1 | c -> 2 }
 def codes : Ord i64 = cocase Ord[i64] { lt -> \a b. a < b | eq -> \a b. a == b }
 def handlers : i64 = handle run () with uart.Port { get u -> 1 | put b -> () }
 def misc : i64 =

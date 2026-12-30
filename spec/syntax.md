@@ -1,8 +1,7 @@
 # Lighter syntax: proposal (draft, 2026-12-30)
 
-Status: steps 1 and 3, and `List` without `Box`, are in the compiler and in `surface.md`;
-`[a, b]` and `::` are not. The grammar was prototyped in a scratch copy of `keelc` first
-([Prototype](#prototype)).
+Status: all three steps are in the compiler and in `surface.md`. The grammar was prototyped in a
+scratch copy of `keelc` first ([Prototype](#prototype)).
 
 ## The problem
 
