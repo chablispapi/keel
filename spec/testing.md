@@ -97,6 +97,25 @@ shrinking took at most 1.5 s, about 5 ms per run. Every run that didn't panic en
 - **Exhaustive model checking** of small state machines (queues, ceiling locks): a library later.
 - **Coverage-guided generation:** the tape is bytes on stdin, which fuzzers already accept.
 
+## Haskell tests and Keel tests
+
+The Haskell suites (`cabal test all`) stay; Keel tests are added beside them, not in their place.
+
+- **The Haskell suites test the compiler.** They check that bad programs are rejected with the
+  right error, compare the evaluator with every target (RISC-V under QEMU and x86-64 too), and
+  compare the self-hosted front end with keelc. A `test` can do none of that: it has to compile
+  first, and runs only in the evaluator and natively. It is also compiled by the compiler under
+  test, so a miscompiled `==` could make a broken test pass.
+- **Keel tests are for code written in Keel:** the standard library, and the self-hosted compiler's
+  own functions.
+- **When the self-hosted compiler is the stable one,** the test programs and their expected results
+  carry over; only the harness might need porting. The Haskell compiler is worth keeping even then,
+  as an independent reference that must agree.
+
+Next, not started: property tests for `std.map` ("after inserting a key, looking it up finds it")
+and `std.string`, run by `cabal test all`. The existing `.kl` programs stay, since they also run on
+RISC-V and x86-64.
+
 ## Decided (2026-12-30)
 
 - **Tests that read input themselves** get random bytes and run many times, like any test with
