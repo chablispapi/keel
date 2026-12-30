@@ -1,0 +1,3 @@
+linear data Tok = Tok(i64)
+def spend : Tok -> i64 = \t. case t of { Tok(n) -> n }
+main = case (Tok(1), 2) of { (t, n) if spend t == 1 -> spend t | (t, n) -> spend t }

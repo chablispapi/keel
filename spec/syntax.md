@@ -1,7 +1,6 @@
 # Lighter syntax: proposal (draft, 2026-12-30)
 
-Status: step 1 and the matcher of step 3 are in the compiler and in `surface.md`; step 2 and guards
-are not. The grammar was
+Status: steps 1 and 3 are in the compiler and in `surface.md`; step 2 is not. The grammar was
 prototyped in a scratch copy of `keelc` first ([Prototype](#prototype)).
 
 ## The problem
@@ -136,8 +135,8 @@ case n of { x if x < 0 -> -1 | 0 -> 0 | _ -> 1 }
   run in the order written, each at most once. They become `If` in Core.
 - **Effects:** a guard may have effects, and they count as the `case`'s.
 - **Every alternative can't be guarded.** A guarded one doesn't count towards covering its
-  constructor. `case Some(1) of { Some(n) if n == 1 -> 1 | None -> 0 }` is an error, and the
-  message should name the constructor: `Some is only matched with a guard; add Some(…) -> …`.
+  constructor. `case Some(1) of { Some(n) if n == 1 -> 1 | None -> 0 }` is an error:
+  `Some is only matched with a guard; add Some(…) -> …`.
 - **Linear values:** a guard can't use one, since the alternative or a later one still needs it. It
   can use the fields that aren't linear. Guards on the same constructor match the value once, so
   they work on linear data:
@@ -214,8 +213,8 @@ prelude.
 | `keelc asm` on the 100 example and test programs that build, old against new | identical |
 | `,` in `record`, `codata`, `effect` and `bitdata` | accepted; evaluator only |
 
-The last error to improve is the linear one: it says `["m%_0"] used twice`, a name the compiler
-made up, and should give the variable's own.
+Using a linear value in a guard said `["m%_0"] used twice` in the prototype. The compiler now says
+that a guard can't use one.
 
 Not prototyped: the self-hosted parser, the new messages, the prelude's `List`, and the migration.
 `cabal test all` was not run on the prototype.

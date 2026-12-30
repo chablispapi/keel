@@ -20,11 +20,12 @@ import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
 import Data.Char (chr)
 import Data.List (nub)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Set qualified as S
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Word (Word8)
+import Keel.Infer (freeVars)
 import Keel.Syntax
 
 -- | A single-file program: no imports, a @main@.
@@ -1014,20 +1015,27 @@ patternP = do
 -- gets, in order, the rows that name it and the rows with a variable there. Splitting the rows
 -- into runs instead would copy what follows a run into each of its branches, doubling the code
 -- with every run.
-match :: [String] -> [([Pat], Term)] -> P Term
-match [] rows = case rows of
-  (_, e) : _ -> pure e
+--
+-- The first argument is the pattern of the constructor being matched, for the error when every
+-- row that is left has a guard.
+match :: String -> [String] -> [([Pat], Arm)] -> P Term
+match inside [] rows = case rows of
+  (_, (Nothing, e)) : _ -> pure e
+  (_, (Just g, e)) : rest@(_ : _) -> If g e <$> match inside [] rest
+  _ : _
+    | null inside -> failAt "the last alternatives all have guards, and those can be false; add _ -> …"
+    | otherwise -> failAt (takeWhile (/= '(') inside ++ " is only matched with a guard; add " ++ inside ++ " -> …")
   [] -> failAt "empty case"
-match (u : us) rows
+match inside (u : us) rows
   | null rows = failAt "empty case"
-  | null cons && null pairs = match us (concatMap (row (const Nothing) 0) rows)
+  | null cons && null pairs = match inside us (concatMap (row (const Nothing) 0) rows)
   | null cons =
       let (a, b) = (u ++ "_0", u ++ "_1")
           pair p = case p of PPair q r -> Just [q, r]; _ -> Nothing
-       in LetPair a b (Var u) <$> match (a : b : us) (concatMap (row pair 2) rows)
+       in LetPair a b (Var u) <$> match inside (a : b : us) (concatMap (row pair 2) rows)
   | otherwise = do
       alts <- mapM alt (nub (map fst cons))
-      rest <- if null vars then pure [] else (\e -> [("_", [], e)]) <$> match (u : us) vars
+      rest <- if null vars then pure [] else (\e -> [("_", [], e)]) <$> match inside (u : us) vars
       pure (Case (Var u) (alts ++ rest))
   where
     cons = [(c, length qs) | (PCon c qs : _, _) <- rows]
@@ -1035,7 +1043,7 @@ match (u : us) rows
     vars = [r | r@(PVar _ : _, _) <- rows]
     alt c
       | any (/= n) [m | (c', m) <- cons, c' == c] = failAt (c ++ ": patterns with different numbers of fields")
-      | otherwise = (c,fields,) <$> match (fields ++ us) (concatMap (row fieldsOf n) rows)
+      | otherwise = (c,fields,) <$> match (if n == 0 then c else c ++ "(…)") (fields ++ us) (concatMap (row fieldsOf n) rows)
       where
         n = fromMaybe 0 (lookup c cons)
         fields = [u ++ "_" ++ show j | j <- [0 .. n - 1]]
@@ -1043,11 +1051,20 @@ match (u : us) rows
     -- A row without its first pattern: the patterns of the parts it takes apart, n wildcards
     -- for a variable, or no row if it can't match.
     row parts n r = case r of
-      (PVar x : ps, e) -> [(replicate n (PVar "_") ++ ps, bind x e)]
+      (PVar x : ps, arm) -> [(replicate n (PVar "_") ++ ps, bindArm x u arm)]
       (p : ps, e) | Just qs <- parts p -> [(qs ++ ps, e)]
       _ -> []
-    bind "_" e = e
-    bind x e = Let x (Var u) e
+
+-- | An alternative's guard, if any, and its body.
+type Arm = (Maybe Term, Term)
+
+-- | Bind a pattern's name to the variable that holds its value. A guard gets only the names it
+-- uses: a linear value bound there and not used would be dropped.
+bindArm :: String -> String -> Arm -> Arm
+bindArm "_" _ arm = arm
+bindArm x u (g, e) = (inGuard <$> g, Let x (Var u) e)
+  where
+    inGuard t = if x `S.member` freeVars t then Let x (Var u) t else t
 
 -- Types -------------------------------------------------------------------------------------
 
@@ -1239,7 +1256,7 @@ opExpr = located $ do
         PVar x -> pure (Let x e body)
         _ | Just t <- letTuple p e body -> pure t
           -- The name tells Keel.Check that a constructor missing here is a let's.
-          | otherwise -> Let "let%" e <$> match ["let%"] [([p], body)]
+          | otherwise -> Let "let%" e <$> match "" ["let%"] [([p], (Nothing, body))]
     -- let (a, b, c) = e: right-nested pairs, matching tuple expressions and types.
     letTuple (PPair (PVar x) (PVar y)) e b = Just (LetPair x y e b)
     letTuple (PPair (PVar x) q) e b = LetPair x "tup%" e <$> letTuple q (Var "tup%") b
@@ -1477,56 +1494,50 @@ atom = do
       -- Validate before consuming '}' so error positions point at '}'.
       braces $ do
         alts <- sepBy1 alt SBar
-        case mapM (either flat (Just . Right)) alts of
-          Just flats -> case (reverse flats, [() | Right _ <- flats]) of
-            (_, []) -> pure (Case e [a | Left a <- flats])
-            (Right (Left (x, d)) : rest@(Left _ : _), [_]) -> pure (defaultCase e [a | Left a <- reverse rest] x d)
-            _ -> literalCase e flats
-          Nothing -> nestedCase e alts
+        let guarded = or [True | (_, (Just _, _)) <- alts]
+            lits = or [True | (Left _, _) <- alts]
+            names = [x | (Right (PVar x), _) <- alts]
+        case (mapM flat alts, mapM flat (init alts), last alts) of
+          (Just flats, _, _) -> pure (Case e flats)
+          (_, Just flats@(_ : _), (Right (PVar x), (Nothing, d))) -> pure (defaultCase e flats x d)
+          _ | lits || (not guarded && length (mapMaybe flat alts) + length names == length alts) -> literalCase e alts
+            | otherwise -> Let "m%" e <$> match "" ["m%"] [([p], arm) | (Right p, arm) <- alts]
 
+    -- p -> e, or p if g -> e.
     alt = do
-      isQU <- startsQualUpper
-      t <- peek
-      if isQU || tokKind t == TSym SParenL
-        then Left <$> ((,) <$> patternP <* expectSym SArrow <*> expr)
-        else Right <$> litAlt
-
-    flat (PCon c ps, b) | Just xs <- mapM (\q -> case q of PVar x -> Just x; _ -> Nothing) ps = Just (Left (c, xs, b))
-    flat _ = Nothing
-
-    nestedCase e alts = do
-      rows <- mapM (either (\(p, b) -> pure ([p], b)) row) alts
-      Let "m%" e <$> match ["m%"] rows
-    row (Left (x, d)) = pure ([PVar x], d)
-    row (Right _) = failAt "literal patterns can't be mixed with nested patterns"
-
-    litAlt = do
-      (t1, t2) <- peek2
-      pat <- case (tokKind t1, tokKind t2) of
-        (TChar c, _) -> Right (IntLit u8 (fromIntegral c)) <$ advance
-        (TIntLit v suf, _) -> Right (maybe (NumLit Nothing v) (`IntLit` v) suf) <$ advance
-        (TFloatLit m e, _) -> Right (FloatLit m e) <$ advance
-        (TSym SMinus, TIntLit v suf) -> advance >> advance >> pure (Right (maybe (NumLit Nothing (negate v)) (`IntLit` negate v) suf))
-        (TSym SMinus, TFloatLit m e) -> advance >> advance >> pure (Right (FloatLit (negate m) e))
-        (TIdent x, _) -> Left x <$ advance
-        _ -> failAt "expecting literal or variable pattern"
+      p <- litOrPattern
+      hasGuard <- optKw KwIf
+      g <- if hasGuard then Just <$> orE else pure Nothing
       expectSym SArrow
       b <- expr
-      pure (either (Left . (,b)) (Right . (,b)) pat)
+      pure (p, (g, b))
+
+    flat (Right (PCon c ps), (Nothing, b)) | Just xs <- mapM (\q -> case q of PVar x -> Just x; _ -> Nothing) ps = Just (c, xs, b)
+    flat _ = Nothing
+
+    litOrPattern = do
+      (t1, t2) <- peek2
+      case (tokKind t1, tokKind t2) of
+        (TChar c, _) -> Left (IntLit u8 (fromIntegral c)) <$ advance
+        (TIntLit v suf, _) -> Left (maybe (NumLit Nothing v) (`IntLit` v) suf) <$ advance
+        (TFloatLit m e, _) -> Left (FloatLit m e) <$ advance
+        (TSym SMinus, TIntLit v suf) -> advance >> advance >> pure (Left (maybe (NumLit Nothing (negate v)) (`IntLit` negate v) suf))
+        (TSym SMinus, TFloatLit m e) -> advance >> advance >> pure (Left (FloatLit (negate m) e))
+        _ -> Right <$> patternP
 
     defaultCase e alts "_" d = Case e (alts ++ [("_", [], d)])
     defaultCase e alts x d = Let "case%" e (Case (Var "case%") (alts ++ [("_", [], Let x (Var "case%") d)]))
 
+    -- Literals, and names with guards, as an if chain that ends in a name.
     literalCase e alts = case reverse alts of
-      Right (Left (x, d)) : rest
-        | Just lits <- mapM literal rest ->
-            pure (Let "case%" e (foldr (\(l, b) r -> If (Prim Eq (Var "case%") l) b r) (bind x d) (reverse lits)))
+      (Right (PVar x), (Nothing, d)) : rest
+        | Just tests <- mapM test (reverse rest) ->
+            pure (Let "case%" e (foldr (\(c, b) r -> If c b r) (snd (bindArm x "case%" (Nothing, d))) tests))
       _ -> failAt "a case on literals has literal alternatives ('a' -> e, 42 -> e), then one last alternative x -> e or _ -> e"
 
-    literal (Right (Right a)) = Just a
-    literal _ = Nothing
-    bind "_" d = d
-    bind x d = Let x (Var "case%") d
+    test (Left l, (g, b)) = Just (maybe id (\g' c -> If c g' (BoolLit False)) g (Prim Eq (Var "case%") l), b)
+    test (Right (PVar x), arm) | (Just g, b) <- bindArm x "case%" arm = Just (g, b)
+    test _ = Nothing
 
     cocaseE = do
       _ <- advance -- "cocase"

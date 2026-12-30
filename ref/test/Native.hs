@@ -326,6 +326,8 @@ exampleFiles =
   , ("test/syntax/nested.kl", (Just "9", "45\n7\n-1\n3\n103\n100\n3\n10\n2\n"))
   , ("test/syntax/nested-runs.kl", (Just "51", "3\n1000\n105\n11\n12\n7\n8\n999\n1\n50\n"))
   , ("test/syntax/nested-size.kl", (Just "999", "9\n59\n50\n"))
+  , ("test/syntax/guards.kl", (Just "12", concatMap (\n -> show n ++ "\n") [1, 2, 3, 4, 3, 100, 12, 9, 0, -1, 0, 1, 80, 10, 42, 1, 2, 6, 7, 100, 200, 5, 5, 6, 10, 11 :: Int]))
+  , ("test/syntax/guard-size.kl", (Just "999", "9\n59\n"))
   , ("test/syntax/known-con.kl", (Just "12057", "1234"))
   , ("test/syntax/known-con-panic.kl", (Nothing, "78"))
   , ("test/syntax/tuples.kl", (Just "14", ""))
@@ -405,6 +407,8 @@ moduleErrors =
   , ("test/modules/missing/main.kl", "test/modules/missing/main.kl:1:1: module nowhere not found")
   , ("test/syntax/nodefault.kl", "nodefault.kl:1:36: parse error")
   , ("test/syntax/then-semi.kl", "then-semi.kl:1:36: parse error")
+  , ("test/syntax/guard-all.kl", "Some is only matched with a guard; add Some(…) -> …")
+  , ("test/syntax/guard-last.kl", "the last alternatives all have guards, and those can be false; add _ -> …")
   ]
 
 -- | The language server's checks on the example project, with an unsaved edit to util.kl.
@@ -726,6 +730,9 @@ compileErrors =
   , ("test/syntax/let-refutable.kl", "this let pattern doesn't cover None; use case")
   , ("test/syntax/let-linear.kl", "t is linear but unused")
   , ("test/syntax/if-not-unit.kl", "expected Unit, got an integer")
+  , ("test/syntax/guard-type.kl", "expected Bool, got an integer")
+  , ("test/syntax/guard-linear.kl", "a guard can't use a linear value: an alternative still needs it")
+  , ("test/syntax/guard-effect.kl", "EffectMismatch")
   ]
 
 checkCompileError :: (FilePath, String) -> IO [String]
@@ -735,14 +742,13 @@ checkCompileError (path, expected) = do
     Left e | expected `isInfixOf` e -> []
     r -> ["FAIL " ++ path ++ ": " ++ either id (const "compiled") r]
 
--- | The last alternative of nested-size.kl, 999, is in its parsed program at most twice.
+-- | The last alternative of these, 999, is in the parsed program at most twice.
 nestedSizeCheck :: IO [String]
-nestedSizeCheck =
+nestedSizeCheck = fmap concat $ forM ["test/syntax/nested-size.kl", "test/syntax/guard-size.kl"] $ \path ->
   loadModules path >>= \case
     Left e -> pure ["FAIL " ++ path ++ ": " ++ show e]
     Right (p, _) -> pure ["FAIL " ++ path ++ ": the last alternative is copied " ++ show n ++ " times" | let n = copies (show p), n > 2]
   where
-    path = "test/syntax/nested-size.kl"
     copies s = length (filter ("999" `isPrefixOf`) (tails s))
 
 checkModuleError :: (FilePath, String) -> IO [String]

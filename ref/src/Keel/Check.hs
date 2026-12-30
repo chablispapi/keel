@@ -863,7 +863,7 @@ infer s rec ctx tm = case tm of
     -- Two subterms evaluated together: their linear usage must be disjoint.
     join2 a b =
       let both = S.intersection a b
-       in if S.null both then pure (S.union a b) else err Duplicate (show (S.toList both) ++ " used twice")
+       in if S.null both then pure (S.union a b) else err Duplicate $ if any ("m%" `isPrefixOf`) (S.toList both) then "a guard can't use a linear value: an alternative still needs it" else (show (S.toList both) ++ " used twice")
 
     -- let% and its fields are what a let pattern takes apart ("Keel.Parser"'s letE).
     letPattern e = case stripAt e of

@@ -1,0 +1,58 @@
+-- p if g -> e: when g is false, matching goes on with the next alternative.
+
+import std.bytes
+
+data Shape = Circle(i64) | Rect(i64, i64) | Dot
+linear data Tok = Tok(i64) | End(i64)
+linear data Held = Held(Tok, i64)
+
+def lex : List u8 -> i64 = \ts. case ts of
+  { Cons(c, rest) if c == '+' -> 1
+  | Cons(c, Cons(d, _)) if '0' <= c && d <= '9' -> 2
+  | Cons(_, _) -> 3
+  | Nil -> 4 }
+
+def size : Shape ->{Panic} i64 = \s. case s of
+  { Rect(w, h) if w == h -> w
+  | Circle(r) if 9 < r -> 100
+  | Rect(w, h) -> w * h
+  | Circle(r) -> r
+  | Dot -> 0 }
+
+-- Literals and names, in the order written.
+def sign : i64 -> i64 = \n. case n of
+  { x if x < 0 -> -1 | 0 -> 0 | 7 if false -> 70 | 8 if n == 8 -> 80 | _ -> 1 }
+
+-- The x of the first alternative doesn't hide the parameter from the second.
+def outer : i64 -> List i64 -> i64 = \x ys. case ys of { Cons(x, _) if x == 1 -> 10 | _ -> x }
+
+-- Guards run in order, and only until one is true.
+def said : i64 ->{IO} Bool = \n. out(n); n == 2
+def order : Option i64 ->{IO} i64 = \o. case o of
+  { Some(n) if said 1 -> n | Some(n) if said 2 -> n +% 1 | Some(n) if said 3 -> n | _ -> 0 }
+
+-- A linear value whose parts aren't linear can have guards on them.
+def spend : Tok -> i64 = \t. case t of
+  { Tok(n) if n == 0 -> 100 | End(n) if n == 1 -> 200 | Tok(n) -> n | End(n) -> n +% 1 }
+def held : Held -> i64 = \h. case h of { Held(t, n) if n == 0 -> spend t | Held(t, _) -> spend t +% 1 }
+
+-- The guard's own t isn't the linear one, which it therefore doesn't use.
+def hidden : Held -> i64 = \h. case h of
+  { Held(t, n) if (let t = n +% 1 in t == 3) -> spend t
+  | Held(t, n) if (case Some(n) of { Some(t) -> t == 5 | None -> false }) -> spend t +% 1
+  | Held(t, _) if ((\t. t == 1) 2) -> spend t
+  | Held(t, _) -> spend t +% 2 }
+
+-- A name alone matches anything, an integer included.
+def alone : i64 -> i64 = \n. case n of { m -> m +% 1 }
+
+main =
+  out(lex (bytes.toList "+")); out(lex (bytes.toList "15")); out(lex (bytes.toList "1"));
+  out(lex (bytes.toList ""));
+  out(size (Rect(3, 3))); out(size (Circle(10))); out(size (Rect(3, 4))); out(size (Circle(9))); out(size Dot);
+  out(sign (-4)); out(sign 0); out(sign 7); out(sign 8);
+  out(outer 42 (Cons(1, box Nil))); out(outer 42 (Cons(2, box Nil)));
+  out(order (Some(5))); out(alone 6);
+  out(spend (Tok(0))); out(spend (End(1))); out(spend (Tok(5)));
+  out(held (Held(Tok(5), 0))); out(held (Held(Tok(5), 1)));
+  out(hidden (Held(Tok(10), 2))); out(hidden (Held(Tok(10), 5))); hidden (Held(Tok(10), 6))

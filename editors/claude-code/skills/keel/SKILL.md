@@ -139,7 +139,7 @@ Each of these has tripped up someone who had the spec open:
 | a variable named `as`, `main`, `linear`, `in`, `of`, `with`, `mut`, `land` or another keyword | `parse error … unexpected reserved word "as"` | another name: `ts`, `prog`, `isLin` |
 | `def n : i64 = twice 3`, or any top-level value that isn't a λ (a list, a call) | `keelc check` accepts it, but `keelc run` can end in `<<loop>>` and `keelc build` says `not supported yet: top-level definition n that is neither a λ nor a cocase` | a function of Unit, `def n : Unit -> i64 = \u. twice 3`, called as `n ()` |
 | `Some (4)` or `Cons (x, rest)`, with a space | `Some has 1 field: write Some(…), with no space before the parenthesis`; in a pattern, a parse error | `Some(4)`: a constructor's fields follow its name with no space. With a space, `g None (Some(4))` passes `g` two arguments |
-| `Cons('+', rest)` in a pattern | parse error: literals only work as the top-level alternatives | `Cons(c, rest) -> if c == '+' then … else …` |
+| `Cons('+', rest)` in a pattern | parse error: literals only work as the top-level alternatives | a guard: `Cons(c, rest) if c == '+' -> …` |
 | `map.insert k v m` | type error: no type classes | pass the comparison: `map.insert compareInt k v m`, `string.compare` for strings |
 | an unused linear value | `Dropped: x is linear but unused` | consume it (pass it on, or match it to the end) |
 | `_ -> …` covering constructors with linear fields | `Dropped: _ drops Full's linear field of type Tok; list Full to use it` | list those constructors and consume their fields |
@@ -148,6 +148,8 @@ Each of these has tripped up someone who had the spec open:
 | `if c then a else b; e` meaning `else (b; e)` | `;` binds looser than `if`, so `e` runs after either branch; often `expected Unit, got …` on the `then` branch | parenthesize the branch: `else (b; e)` |
 | `if c then a; b else d` | `parse error: unexpected KwElse`: a `then` branch ends at `;` too | `if c then (a; b) else d` |
 | `if c then 5; e`, an `if` without `else` whose branch has a value | `expected Unit, got an integer` | give it an `else`, or make the branch a `Unit` |
+| `case o of { Some(n) if n == 1 -> … \| None -> … }` | `Some is only matched with a guard; add Some(…) -> …` | an alternative without a guard for each constructor, or a last `_ -> …` |
+| a guard that uses a linear variable: `(t, n) if spend t == 1 -> …` | `a guard can't use a linear value: an alternative still needs it` | test it in the alternative's body, where it can be consumed |
 | `let Some(x) = e in …` | `this let pattern doesn't cover None; use case` | `case e of { Some(x) -> … \| None -> … }` |
 | `!Alloc` on an early arrow but not the last, as in `i64 ->{!Alloc} i64 -> i64` | `only its last parameter's arrow can be !Alloc` | put it on the last arrow too: `i64 ->{!Alloc} i64 ->{!Alloc} i64`, or only the last |
 | `swap (&mut x) (&mut x)`, `f (&mut x) (&x)` or `f (&mut x) x` | `[AliasConflict] x cannot be borrowed mutably twice in the same call` (or `… read while mutably borrowed …`) | borrow distinct places, or copy first: `let v = x in f (&mut x) v` |
@@ -189,6 +191,8 @@ Each of these has tripped up someone who had the spec open:
 - **Nested patterns** are fine and preferred: `case xs of { Cons(a, Cons(b, _)) -> … | _ -> … }`
   and `case (a, b) of { (Some(x), Some(y)) -> … | _ -> … }`. A pattern inside a `Box` field
   looks through the box, and a `case` on a boxed value matches its contents.
+- **Guards** test what a pattern bound: `Cons(c, rest) if isDigit c -> …`. When the test is false,
+  matching goes on with the next alternative, so prefer them to an `if` that repeats a later one.
 - **State is threaded:** a parser takes the input and returns `(result, rest)`. A counter or an
   environment is an extra parameter, returned with the result. Write this out; don't reach for
   a monad.

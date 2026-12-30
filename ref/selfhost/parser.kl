@@ -457,7 +457,7 @@ private def opExpr1 : List Token ->{Diverge, Panic} (Term, List Token) =
          | _ -> case letTuple p e b of
              { Some(t) -> (t, ts)
              | None ->
-                 let (m, ts) = match (Cons("let%", box Nil)) (Cons((Cons(p, box Nil), b), box Nil)) ts in
+                 let (m, ts) = match (Cons("let%", box Nil)) (Cons((Cons(p, box Nil), Arm(None, b)), box Nil)) ts in
                  (ELet("let%", box e, box m), ts) } })
     else if isWord "lock" ts && isIdent (next ts) then
       (let (c, ts) = lower (next ts) in
@@ -718,7 +718,10 @@ private def caseE : List Token ->{Diverge, Panic} (Term, List Token) =
     let (c, ts) = caseOf e alts ts in
     (c, expect "}" ts)
 
-private def altP : List Token ->{Diverge, Panic} ((Pattern, Term), List Token) =
+-- An alternative's guard (p if g -> e), if any, and its body.
+private data Arm = Arm(Option Term, Term)
+
+private def altP : List Token ->{Diverge, Panic} ((Pattern, Arm), List Token) =
   \ts.
     let (p, ts) =
       if startsQualUpper ts || symIs "(" ts then patternP ts
@@ -729,8 +732,9 @@ private def altP : List Token ->{Diverge, Panic} ((Pattern, Term), List Token) =
         | _ -> case tok (next ts) of
             { Num(v, w) -> if symIs "-" ts then (PLit(ENum(true, v, w)), next (next ts)) else (PVar(arrayEmpty), fail "expected a pattern" ts)
             | _ -> (PVar(arrayEmpty), fail "expected a pattern" ts) } } in
+    let (g, ts) = if kwIs "if" ts then (let (g, ts) = orE (next ts) in (Some(g), ts)) else (None, ts) in
     let (b, ts) = expr (expect "->" ts) in
-    ((p, b), ts)
+    ((p, Arm(g, b)), ts)
 
 private def patternP : List Token ->{Diverge, Panic} (Pattern, List Token) =
   \ts.
@@ -752,9 +756,9 @@ private def patternP : List Token ->{Diverge, Panic} (Pattern, List Token) =
 -- As keelc does: constructor alternatives make a case, maybe ending in a default (x -> e,
 -- x being the scrutinee); literal alternatives make an if chain ending in one. Nested
 -- patterns go through match.
-private def caseOf : Term -> List (Pattern, Term) -> List Token ->{Diverge, Panic} (Term, List Token) =
+private def caseOf : Term -> List (Pattern, Arm) -> List Token ->{Diverge, Panic} (Term, List Token) =
   \e alts ts.
-    if not (allFlat alts) then
+    if not (allFlat alts) || (hasGuard alts && not (hasLiteral alts)) then
       (let (rows, ts) = nestedRows alts ts in
        let (m, ts) = match (Cons("m%", box Nil)) rows ts in
        (ELet("m%", box e, box m), ts))
@@ -766,19 +770,18 @@ private def caseOf : Term -> List (Pattern, Term) -> List Token ->{Diverge, Pani
     else case rev of
       { Nil -> (e, ts)
       | Cons(last, rest) ->
-          let (p, d) = last in
-          case p of
-            { PVar(x) ->
+          case last of
+            { (PVar(x), Arm(None, d)) ->
                 let before = reverse (unbox rest) in
-                if prelude.length cons == n - 1 then (defaultCase e cons x d, ts)
+                if n > 1 && prelude.length cons == n - 1 then (defaultCase e cons x d, ts)
                 else if literals before then (ELet("case%", box e, box (ifChain before (bindTo x d))), ts)
                 else (e, fail "a case on literals has literal alternatives ('a' -> e, 42 -> e), then one last alternative x -> e or _ -> e" ts)
             | _ -> (e, fail "a case on literals has literal alternatives ('a' -> e, 42 -> e), then one last alternative x -> e or _ -> e" ts) } }
 
-private def conAlts : List (Pattern, Term) ->{Diverge} List Alt =
+private def conAlts : List (Pattern, Arm) ->{Diverge} List Alt =
   \alts. case alts of
     { Nil -> Nil
-    | Cons((PCon(c, ps), b), rest) -> Cons(Alt(c, varNames (unbox ps), b), box (conAlts (unbox rest)))
+    | Cons((PCon(c, ps), Arm(_, b)), rest) -> Cons(Alt(c, varNames (unbox ps), b), box (conAlts (unbox rest)))
     | Cons(_, rest) -> conAlts (unbox rest) }
 
 -- The names of patterns that are all variables (only called when they are).
@@ -786,7 +789,7 @@ private def varNames : List Pattern ->{Diverge} List (Array u8) =
   \ps. case ps of { Cons(PVar(x), rest) -> Cons(x, box (varNames (unbox rest))) | _ -> Nil }
 
 -- Whether every constructor alternative's fields are variables, and there are no pairs.
-private def allFlat : List (Pattern, Term) ->{Diverge} Bool =
+private def allFlat : List (Pattern, Arm) ->{Diverge} Bool =
   \alts. case alts of
     { Nil -> true
     | Cons((PCon(c, ps), b), rest) -> allVars (unbox ps) && allFlat (unbox rest)
@@ -796,7 +799,7 @@ private def allFlat : List (Pattern, Term) ->{Diverge} Bool =
 private def allVars : List Pattern ->{Diverge} Bool =
   \ps. case ps of { Nil -> true | Cons(PVar(x), rest) -> allVars (unbox rest) | _ -> false }
 
-private def nestedRows : List (Pattern, Term) -> List Token ->{Diverge, Panic} (List (List Pattern, Term), List Token) =
+private def nestedRows : List (Pattern, Arm) -> List Token ->{Diverge, Panic} (List (List Pattern, Arm), List Token) =
   \alts ts. case alts of
     { Nil -> (Nil, ts)
     | Cons((PLit(l), b), rest) -> (Nil, fail "literal patterns can't be mixed with nested patterns" ts)
@@ -806,13 +809,26 @@ private def nestedRows : List (Pattern, Term) -> List Token ->{Diverge, Panic} (
 -- time. The rows stay together: a column with constructors becomes one case, and each
 -- constructor's branch gets, in order, the rows that name it and those with a variable there.
 -- Fields are columns named after their path from the scrutinee.
-private def match : List (Array u8) -> List (List Pattern, Term) -> List Token ->{Diverge, Panic} (Term, List Token) =
+private def match : List (Array u8) -> List (List Pattern, Arm) -> List Token ->{Diverge, Panic} (Term, List Token) =
   \us rows ts. case (us, rows) of
     { (_, Nil) -> (EUnit, fail "empty case" ts)
-    | (Nil, Cons((ps, e), _)) -> (e, ts)
+    | (Nil, _) -> firstArm rows ts
     | (Cons(u, rest), _) -> matchColumn u (unbox rest) rows (heads rows Nil) ts }
 
-private def matchColumn : Array u8 -> List (Array u8) -> List (List Pattern, Term) -> List (Array u8) -> List Token ->{Diverge, Panic} (Term, List Token) =
+-- Every row matches here: the first without a guard, after the guards before it.
+private def firstArm : List (List Pattern, Arm) -> List Token -> (Term, List Token) =
+  \rows ts. case rows of
+    { Cons((_, Arm(None, e)), _) -> (e, ts)
+    | Cons((_, Arm(Some(g), e)), rest) -> let (r, ts) = firstArm (unbox rest) ts in (EIf(box g, box e, box r), ts)
+    | Nil -> (EUnit, fail "the last alternatives all have guards, and those can be false; add _ -> …" ts) }
+
+private def hasGuard : List (Pattern, Arm) -> Bool =
+  \alts. case alts of { Nil -> false | Cons((_, Arm(Some(_), _)), _) -> true | Cons(_, rest) -> hasGuard (unbox rest) }
+
+private def hasLiteral : List (Pattern, Arm) -> Bool =
+  \alts. case alts of { Nil -> false | Cons((PLit(_), _), _) -> true | Cons(_, rest) -> hasLiteral (unbox rest) }
+
+private def matchColumn : Array u8 -> List (Array u8) -> List (List Pattern, Arm) -> List (Array u8) -> List Token ->{Diverge, Panic} (Term, List Token) =
   \u us rows cs ts. case cs of
     { Nil ->
         if hasPair rows then
@@ -828,11 +844,11 @@ private def matchColumn : Array u8 -> List (Array u8) -> List (List Pattern, Ter
               let (e, ts) = match (Cons(u, box us)) vars ts in
               (ECase(box EVar(u), box (prelude.append alts (Cons(Alt("_", Nil, e), box Nil)))), ts) } }
 
-private def hasPair : List (List Pattern, Term) -> Bool =
+private def hasPair : List (List Pattern, Arm) -> Bool =
   \rows. case rows of { Nil -> false | Cons((Cons(PPair(p, q), _), _), _) -> true | Cons(_, rest) -> hasPair (unbox rest) }
 
 -- The rows with a variable in the first column.
-private def varRows : List (List Pattern, Term) -> List (List Pattern, Term) =
+private def varRows : List (List Pattern, Arm) -> List (List Pattern, Arm) =
   \rows. case rows of
     { Nil -> Nil
     | Cons((Cons(PVar(x), ps), e), rest) -> Cons((Cons(PVar(x), ps), e), box (varRows (unbox rest)))
@@ -840,15 +856,54 @@ private def varRows : List (List Pattern, Term) -> List (List Pattern, Term) =
 
 private def field : Array u8 -> i64 ->{Diverge, Panic} Array u8 = \u j. bytes.append (arrayPush u '_') (string.fromInt j)
 
-private def dropVars : Array u8 -> List (List Pattern, Term) ->{Diverge} List (List Pattern, Term) =
+private def dropVars : Array u8 -> List (List Pattern, Arm) ->{Diverge} List (List Pattern, Arm) =
   \u rows. case rows of
     { Cons((Cons(PVar(x), ps), e), rest) -> Cons((unbox ps, bindVar u x e), box (dropVars u (unbox rest)))
     | _ -> Nil }
 
-private def bindVar : Array u8 -> Array u8 -> Term -> Term =
-  \u x e. if eqLit x "_" then e else ELet(x, box EVar(u), box e)
+-- Bind a pattern's name to the variable that holds its value. A guard gets only the names it
+-- uses: a linear value bound there and not used would be dropped.
+private def bindVar : Array u8 -> Array u8 -> Arm ->{Diverge} Arm =
+  \u x arm. if eqLit x "_" then arm else case arm of
+    { Arm(g, e) -> Arm(case g of { Some(t) -> Some(if mentions x t then letVar x u t else t) | None -> None }, letVar x u e) }
 
-private def splitPairs : Array u8 -> List (List Pattern, Term) ->{Diverge} List (List Pattern, Term) =
+private def letVar : Array u8 -> Array u8 -> Term -> Term = \x u e. ELet(x, box EVar(u), box e)
+
+-- Whether x is free in e.
+private def mentions : Array u8 -> Term ->{Diverge} Bool =
+  \x e. let is = \y. bytes.equal x y in
+    case e of
+    { EVar(y) -> is y | EBorrow(y) -> is y | EBorrowMut(y) -> is y
+    | EAssign(y, a) -> is y || mentions x (unbox a)
+    | ELam(y, t, b) -> not (is y) && mentions x (unbox b)
+    | ELet(y, a, b) -> mentions x (unbox a) || (not (is y) && mentions x (unbox b))
+    | EVarIn(y, a, b) -> mentions x (unbox a) || (not (is y) && mentions x (unbox b))
+    | ELetPair(y, z, a, b) -> mentions x (unbox a) || (not (is y || is z) && mentions x (unbox b))
+    | ECase(a, alts) -> mentions x (unbox a) || inAlts x (unbox alts)
+    | EHandle(l, a, alts) -> mentions x (unbox a) || inAlts x (unbox alts)
+    | ECocase(d, ts, alts) -> inAlts x (unbox alts)
+    | EBits(c, alts) -> inAlts x (unbox alts)
+    | EPrim(o, a, b) -> mentions x (unbox a) || mentions x (unbox b)
+    | EApp(a, b) -> mentions x (unbox a) || mentions x (unbox b)
+    | ESeq(a, b) -> mentions x (unbox a) || mentions x (unbox b)
+    | EPair(a, b) -> mentions x (unbox a) || mentions x (unbox b)
+    | EIf(a, b, c) -> mentions x (unbox a) || mentions x (unbox b) || mentions x (unbox c)
+    | ECon(c, ts, es) -> anyMentions x (unbox es)
+    | EConvert(t, a) -> mentions x (unbox a) | EBox(a) -> mentions x (unbox a) | EUnbox(a) -> mentions x (unbox a)
+    | EProj(a, f) -> mentions x (unbox a) | EAt(f, l, c, a) -> mentions x (unbox a) | ELock(c, a) -> mentions x (unbox a)
+    | EUnit -> false | EBool(b) -> false | ENum(n, v, w) -> false | EFloat(n, v, k) -> false
+    | ETyApp(f, ts) -> false | EStr(s) -> false }
+
+private def anyMentions : Array u8 -> List Term ->{Diverge} Bool =
+  \x es. case es of { Nil -> false | Cons(e, rest) -> mentions x e || anyMentions x (unbox rest) }
+
+-- In a body where the alternative's own variables don't hide it.
+private def inAlts : Array u8 -> List Alt ->{Diverge} Bool =
+  \x alts. case alts of
+    { Nil -> false
+    | Cons(Alt(c, ys, b), rest) -> (not (member x ys) && mentions x b) || inAlts x (unbox rest) }
+
+private def splitPairs : Array u8 -> List (List Pattern, Arm) ->{Diverge} List (List Pattern, Arm) =
   \u rows. case rows of
     { Nil -> Nil
     | Cons((Cons(PPair(p, q), ps), e), rest) -> Cons((Cons(unbox p, box Cons(unbox q, ps)), e), box (splitPairs u (unbox rest)))
@@ -858,13 +913,13 @@ private def splitPairs : Array u8 -> List (List Pattern, Term) ->{Diverge} List 
 private def wildcards : i64 ->{Diverge, Panic} List Pattern = \n. if n == 0 then Nil else Cons(PVar("_"), box (wildcards (n - 1)))
 
 -- The constructors in the first column, in the order they first appear.
-private def heads : List (List Pattern, Term) -> List (Array u8) ->{Diverge} List (Array u8) =
+private def heads : List (List Pattern, Arm) -> List (Array u8) ->{Diverge} List (Array u8) =
   \run seen. case run of
     { Nil -> reverse seen
     | Cons((Cons(PCon(c, qs), _), _), rest) -> heads (unbox rest) (if member c seen then seen else Cons(c, box seen))
     | Cons(_, rest) -> heads (unbox rest) seen }
 
-private def conAlternatives : Array u8 -> List (Array u8) -> List (List Pattern, Term) -> List (Array u8) -> List Token ->{Diverge, Panic} (List Alt, List Token) =
+private def conAlternatives : Array u8 -> List (Array u8) -> List (List Pattern, Arm) -> List (Array u8) -> List Token ->{Diverge, Panic} (List Alt, List Token) =
   \u us rows cs ts. case cs of
     { Nil -> (Nil, ts)
     | Cons(c, more) ->
@@ -876,20 +931,20 @@ private def conAlternatives : Array u8 -> List (Array u8) -> List (List Pattern,
         (Cons(Alt(c, fields, b), box alts), ts) }
 
 -- How many fields the first pattern with constructor c has.
-private def arity : Array u8 -> List (List Pattern, Term) ->{Diverge, Panic} i64 =
+private def arity : Array u8 -> List (List Pattern, Arm) ->{Diverge, Panic} i64 =
   \c rows. case rows of
     { Nil -> 0
     | Cons((Cons(PCon(c2, qs), _), _), rest) -> if bytes.equal c c2 then prelude.length (unbox qs) else arity c (unbox rest)
     | Cons(_, rest) -> arity c (unbox rest) }
 
-private def sameArity : Array u8 -> i64 -> List (List Pattern, Term) ->{Diverge, Panic} Bool =
+private def sameArity : Array u8 -> i64 -> List (List Pattern, Arm) ->{Diverge, Panic} Bool =
   \c n rows. case rows of
     { Nil -> true
     | Cons((Cons(PCon(c2, qs), _), _), rest) -> (not (bytes.equal c c2) || prelude.length (unbox qs) == n) && sameArity c n (unbox rest)
     | Cons(_, rest) -> sameArity c n (unbox rest) }
 
 -- The rows that constructor c, with n fields, can match.
-private def rowsOf : Array u8 -> Array u8 -> i64 -> List (List Pattern, Term) ->{Diverge, Panic} List (List Pattern, Term) =
+private def rowsOf : Array u8 -> Array u8 -> i64 -> List (List Pattern, Arm) ->{Diverge, Panic} List (List Pattern, Arm) =
   \u c n rows. case rows of
     { Nil -> Nil
     | Cons((Cons(PCon(c2, qs), ps), e), rest) ->
@@ -900,18 +955,23 @@ private def rowsOf : Array u8 -> Array u8 -> i64 -> List (List Pattern, Term) ->
 private def fieldNames : Array u8 -> i64 -> i64 ->{Diverge, Panic} List (Array u8) =
   \u j n. if j == n then Nil else Cons(field u j, box (fieldNames u (j + 1) n))
 
-private def literals : List (Pattern, Term) ->{Diverge} Bool =
+-- Literals, and names with guards.
+private def literals : List (Pattern, Arm) ->{Diverge} Bool =
   \alts. case alts of
     { Nil -> true
-    | Cons(a, rest) -> let (p, b) = a in case p of { PLit(l) -> literals (unbox rest) | _ -> false } }
+    | Cons((PLit(_), _), rest) -> literals (unbox rest)
+    | Cons((PVar(_), Arm(Some(_), _)), rest) -> literals (unbox rest)
+    | _ -> false }
 
-private def ifChain : List (Pattern, Term) -> Term ->{Diverge} Term =
+private def ifChain : List (Pattern, Arm) -> Term ->{Diverge} Term =
   \alts d. case alts of
-    { Nil -> d
-    | Cons(a, rest) -> let (p, b) = a in
-        case p of
-          { PLit(l) -> EIf(box EPrim("==", box EVar("case%"), box l), box b, box (ifChain (unbox rest) d))
-          | _ -> ifChain (unbox rest) d } }
+    { Cons((PLit(l), Arm(g, b)), rest) ->
+        let is = EPrim("==", box EVar("case%"), box l) in
+        EIf(box (case g of { Some(g) -> EIf(box is, box g, box EBool(false)) | None -> is }), box b, box (ifChain (unbox rest) d))
+    | Cons((PVar(x), arm), rest) -> (case bindVar "case%" x arm of
+        { Arm(Some(g), b) -> EIf(box g, box b, box (ifChain (unbox rest) d))
+        | _ -> d })
+    | _ -> d }
 
 private def bindTo : Array u8 -> Term -> Term =
   \x d. if eqLit x "_" then d else ELet(x, box EVar("case%"), box d)

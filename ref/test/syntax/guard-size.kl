@@ -1,0 +1,17 @@
+-- Guarded constructors that switch with guarded names ten times: test/Native.hs counts the
+-- copies of the last alternative, as for nested-size.kl.
+
+data S = A(i64) | B(i64)
+def f : S -> i64 -> i64 = \s k. case s of
+  { A(n) if n == 0 -> 0 | _ if k == 0 -> 50
+  | A(n) if n == 1 -> 1 | _ if k == 1 -> 51
+  | A(n) if n == 2 -> 2 | _ if k == 2 -> 52
+  | A(n) if n == 3 -> 3 | _ if k == 3 -> 53
+  | A(n) if n == 4 -> 4 | _ if k == 4 -> 54
+  | A(n) if n == 5 -> 5 | _ if k == 5 -> 55
+  | A(n) if n == 6 -> 6 | _ if k == 6 -> 56
+  | A(n) if n == 7 -> 7 | _ if k == 7 -> 57
+  | A(n) if n == 8 -> 8 | _ if k == 8 -> 58
+  | A(n) if n == 9 -> 9 | _ if k == 9 -> 59
+  | _ -> 999 }
+main = out(f (A(9)) 20); out(f (B(9)) 9); f (A(30)) 30
