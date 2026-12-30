@@ -46,14 +46,14 @@ optimize = optimizeWith False
 -- | With @debug@, positions stay on computations (calls, arithmetic, case, …) for the line
 -- table (@keelc build -g@); otherwise they are stripped.
 optimizeWith :: Bool -> Program -> Program
-optimizeWith debug = removeDead . simplify . specialize . liftClosed . positions
+optimizeWith debug = removeDead . simplify . specialize . liftClosed . unboxAtUses . positions
   where
     positions = if debug then thinPositions else stripPositions
 
 -- | Fast @-O0@ pipeline: only strips/thins positions, inlines top-level literal/nullary
 -- constants (required by "Keel.Lower"), and removes dead definitions.
 optimizeFast :: Bool -> Program -> Program
-optimizeFast debug = removeDead . inlineConstants . positions
+optimizeFast debug = removeDead . inlineConstants . unboxAtUses . positions
   where
     positions = if debug then thinPositions else stripPositions
     inlineConstants (Program decls main) =
@@ -72,6 +72,18 @@ optimizeFast debug = removeDead . inlineConstants . positions
        in if M.null constants
             then Program decls main
             else Program [case d of Def f t e -> Def f t (go e); _ -> d | d <- decls] (go main)
+
+-- | @let x = unbox y in e@ is @e@ with @unbox y@ for @x@: a box is its contents at run time, so
+-- unboxing costs nothing, while the let would hold a reference of its own. Recursive fields
+-- without a written Box are bound this way ('Keel.Syntax.implicitBox'). Binders are unique.
+unboxAtUses :: Program -> Program
+unboxAtUses (Program decls main) = Program [case d of Def f t e -> Def f t (go M.empty e); _ -> d | d <- decls] (go M.empty main)
+  where
+    go s tm = case tm of
+      Var x -> M.findWithDefault tm x s
+      Let x e b
+        | e'@(Unbox y) <- stripAt (go s e), Var _ <- stripAt y -> go (M.insert x e' s) b
+      _ -> descend (go s) tm
 
 stripPositions :: Program -> Program
 stripPositions (Program decls main) = Program [strip d | d <- decls] (stripAt main)
