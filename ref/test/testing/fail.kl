@@ -1,0 +1,9 @@
+-- keelc test: a false test, a panic, an unmocked device, and one that passes. main isn't run.
+import std.string
+
+test "false" = println "seen"; string.equal "a" "b"
+test "overflow" = let n = length (Cons(1, box Nil)) in 9223372036854775807 + n > 0
+test "no mock" = read8(0x1000_0005) == 0
+test "passes" = string.equal "a" "a"
+
+main = println "main ran"; 7

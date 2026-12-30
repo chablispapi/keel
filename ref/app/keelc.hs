@@ -2,6 +2,9 @@
 --
 -- > keelc new NAME                 create a project: NAME/keel.project, NAME/src/main.kl
 -- > keelc check [FILE.kl]          type-check, print main's type and effects
+-- > keelc test  [FILE.kl] [-k TEXT]
+-- >                                run the file's tests (those whose name contains TEXT) with
+-- >                                the reference evaluator and natively
 -- > keelc run   [FILE.kl]          run with the reference evaluator
 -- > keelc asm   [FILE.kl] [-g]     print the ARM64 assembly
 -- > keelc build [FILE.kl] [-o OUT] [--target native|riscv64|riscv32|x86_64] [-g]
@@ -27,19 +30,20 @@
 -- to its directory ("Keel.Modules").
 module Main (main) where
 
-import Control.Monad (forM_)
+import Control.Monad (forM, forM_, when)
 import Data.Char (isSpace)
+import Data.List (isInfixOf, stripPrefix)
 import Data.Map.Strict qualified as M
 import Keel.AArch64 (compileNativeMonoObjOpts, compileNativeMonoOpts)
 import Keel.Check (TypeError (..))
-import Control.Exception (IOException, try)
+import Control.Exception (IOException, evaluate, try)
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
 import Keel.Eval (Machine (..), Outcome (..), runProgramAt)
 import System.IO.Unsafe (unsafePerformIO)
 import Keel.Infer (inferProgram)
 import Keel.Lsp (serve)
-import Keel.Modules (loadModules)
+import Keel.Modules (Tests (..), loadModules, loadTests, testsError)
 import Keel.Mono (compileFromMonoWith, typecheckWithOpts)
 import Keel.X86 (compileX86Mono, linkCommand)
 import System.Info qualified as Info
@@ -48,18 +52,21 @@ import Keel.Stack (Bound (..), labelNames, stackBounds)
 import Keel.Syntax (Decl (..), Eff, Program (..), Ty (..), allocE, interruptDef, prettyEff, prettyTy, recurseE, taskOf)
 import Data.Set qualified as S
 import Keel.Toolchain (buildNative, buildNativeObj, buildRiscV, findRiscVTools, qemuArgs, qemuFor, RiscVTools)
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, findExecutable, makeAbsolute)
-import System.Environment (getArgs)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, findExecutable, getTemporaryDirectory, makeAbsolute, removePathForcibly)
+import System.Environment (getArgs, getEnvironment)
 import System.Exit (ExitCode (..), exitWith)
 import System.FilePath (dropExtension, takeDirectory, takeFileName, (<.>), (</>))
-import System.IO (hPutStr, hPutStrLn, hSetBinaryMode, stderr, stdin, stdout)
-import System.Process (rawSystem, readProcessWithExitCode)
+import System.IO (IOMode (..), hFlush, withFile, hPutStr, hPutStrLn, hSetBinaryMode, stderr, stdin, stdout)
+import System.Posix.Temp (mkdtemp)
+import System.Process (CreateProcess (..), StdStream (..), proc, rawSystem, readProcessWithExitCode, waitForProcess, withCreateProcess)
+import Control.Exception (bracket)
 
 usage :: String
 usage =
   unlines
     [ "usage: keelc new NAME"
     , "       keelc (check | run | asm | qemu | flash | stack) [FILE.kl] [-O0] [--verify-ir]"
+    , "       keelc test [FILE.kl] [-k TEXT] [-O0] [--verify-ir]"
     , "       keelc build [FILE.kl] [-o OUT] [--target native|riscv64|riscv32|rp2350|x86_64] [-g] [-O0] [--verify-ir]"
     , "       keelc lsp"
     , "Without FILE.kl, keelc uses keel.project in the current directory."
@@ -77,12 +84,26 @@ main = do
   case args of
     ["new", name] -> newProject name
     ["lsp"] -> serve stdin stdout
+    "test" : rest -> do
+      let (only, rest') = case break (== "-k") rest of
+            (before, _ : text : after) -> (text, before ++ after)
+            _ -> ("", rest)
+      when ("-k" `elem` rest') $ die "-k needs a text: keelc test [FILE.kl] -k TEXT"
+      runTests only =<< jobFor rest'
     cmd : rest | cmd `elem` ["check", "run", "asm", "qemu", "flash", "build", "stack"] -> do
       job <- jobFor rest
       case cmd of
         "check" -> do
-          (_, _, t, eff) <- loadChecked (jobVerify job) (jobEntry job)
-          putStrLn ("ok: main : " ++ prettyTy t ++ (if null (prettyEff eff) then "" else " ! " ++ prettyEff eff))
+          tests <- orDie =<< loadTests (jobEntry job)
+          let names = testsNames tests
+          verdict <-
+            if null names || testsMain tests
+              then do
+                (_, _, t, eff) <- loadChecked (jobVerify job) (jobEntry job)
+                pure ("main : " ++ prettyTy t ++ (if null (prettyEff eff) then "" else " ! " ++ prettyEff eff))
+              else pure (count (length names) "test")
+          when (not (null names)) $ () <$ checkTests (jobVerify job) tests
+          putStrLn ("ok: " ++ verdict)
         "run" -> do
           (sources, mono, t0, eff0) <- loadChecked (jobVerify job) (jobEntry job)
           (opt, _, _) <- orDie (showErr sources (compileFromMonoWith False (jobOpt job) (jobVerify job) mono t0 eff0))
@@ -205,6 +226,79 @@ loadOptimized debug opt verify f = do
   (sources, mono, t0, eff0) <- loadChecked verify f
   (out, t, _) <- orDie (showErr sources (compileFromMonoWith debug opt verify mono t0 eff0))
   pure (out, t)
+
+count :: Int -> String -> String
+count n what = show n ++ " " ++ what ++ (if n == 1 then "" else "s")
+
+-- | Infer and typecheck a file's tests, as 'loadChecked' does its main.
+checkTests :: Bool -> Tests -> IO (Program, Ty, Eff)
+checkTests verify tests = orDie (showErr (testsSources tests) (either (Left . testsError tests) Right (inferProgram (testsProgram tests) >>= typecheckWithOpts verify)))
+
+-- | keelc test: one build, and one process per test, so a panic ends only its own test and
+-- cells start afresh. A test passes when it is true in the evaluator and natively, with the
+-- same output and no leak.
+-- ponytail: no time limit, so a test that loops hangs the run; its name is the last printed.
+runTests :: String -> Job -> IO ()
+runTests only job = do
+  when (jobTarget job `notElem` [Native]) $ die "keelc test runs natively: leave out --target"
+  tests <- orDie =<< loadTests (jobEntry job)
+  when (null (testsNames tests)) $ die (jobEntry job ++ " has no tests: test \"name\" = expression")
+  let chosen = [(i, n) | (i, n) <- zip [0 ..] (testsNames tests), only `isInfixOf` n]
+  when (null chosen) $ die ("no test's name contains " ++ show only)
+  (mono, t0, eff0) <- checkTests (jobVerify job) tests
+  (opt, t, _) <- orDie (showErr (testsSources tests) (compileFromMonoWith False (jobOpt job) (jobVerify job) mono t0 eff0))
+  obj <- orDie (compileNativeMonoObjOpts False (jobOpt job) True opt t)
+  tmp <- getTemporaryDirectory
+  failed <- bracket (mkdtemp (tmp </> "keelc-test-")) removePathForcibly $ \dir -> do
+    let exe = dir </> "tests"
+    built <- buildNativeObj False obj exe
+    either (\err -> hPutStr stderr err >> die "assembling or linking failed") pure built
+    env' <- (("KEEL_STATS", "1") :) . filter ((/= "KEEL_STATS") . fst) <$> getEnvironment
+    results <- forM chosen $ \(i, name) -> do
+      putStr name >> hFlush stdout
+      why <- runTest opt exe env' dir i
+      putStrLn (maybe ": ok" (": FAIL: " ++) (fst <$> why))
+      forM_ why $ \(_, output) -> forM_ (lines output) $ \l -> putStrLn ("  | " ++ l)
+      pure (maybe 0 (const 1) why)
+    pure (sum results :: Int)
+  if failed == 0
+    then putStrLn (count (length chosen) "test" ++ " passed")
+    else putStrLn (show failed ++ " of " ++ count (length chosen) "test" ++ " failed") >> exitWith (ExitFailure 1)
+
+-- | Why test @i@ fails, with its output; Nothing if it passes. The evaluator goes first: it
+-- reads the files a test opens as they are before the native run writes any.
+runTest :: Program -> FilePath -> [(String, String)] -> FilePath -> Int -> IO (Maybe (String, String))
+runTest opt exe environment dir i = do
+  let input = map toEnum [i `div` 256, i `mod` 256]
+      (outcome, evalOut, _) = runProgramAt 64 (Machine input readBytes True) opt
+      evalSays = case outcome of
+        Done v -> show v
+        Panicked msg -> "panic: " ++ msg
+  _ <- evaluate (length evalSays + length evalOut)
+  B.writeFile (dir </> "in") (BC.pack input)
+  (code, out, err) <- capture
+  let (nativeOut, nativeSays) = case code of
+        ExitSuccess | (o, l) <- lastLine out, Just v <- stripPrefix "result: " l -> (o, v)
+        ExitFailure 101 -> (out, "panic: " ++ concat (take 1 [m | l <- lines err, Just m <- [stripPrefix "panic: " l]]))
+        ExitFailure n -> (out, "exit code " ++ show n)
+        _ -> (out, "no result")
+      panics s = take 7 s == "panic: "
+      agree = evalOut == nativeOut && (evalSays == nativeSays || panics evalSays && panics nativeSays)
+      leaked = code == ExitSuccess && not (" live=0" `isInfixOf` err)
+  pure $
+    if not agree
+      then Just ("the evaluator and the native build differ, which is a keelc bug unless the test depends on timing or the network", "evaluator: " ++ evalSays ++ "\n" ++ evalOut ++ "native: " ++ nativeSays ++ "\n" ++ nativeOut)
+      else if evalSays /= "true" then Just (evalSays, evalOut)
+        else if leaked then Just ("memory leaked, which is a keelc bug", err) else Nothing
+  where
+    -- Bytes both ways, through files: no pipe to fill up, no encoding.
+    capture = do
+      let file n = dir </> n
+      code <- withFile (file "in") ReadMode $ \hin -> withFile (file "out") WriteMode $ \hout -> withFile (file "err") WriteMode $ \herr ->
+        withCreateProcess (proc exe []) {env = Just environment, std_in = UseHandle hin, std_out = UseHandle hout, std_err = UseHandle herr} (\_ _ _ p -> waitForProcess p)
+      (,,) code <$> (BC.unpack <$> B.readFile (file "out")) <*> (BC.unpack <$> B.readFile (file "err"))
+    -- Everything up to the last line, and that line.
+    lastLine s = let (l, o) = break (== '\n') (drop 1 (reverse s)) in (reverse o, reverse l)
 
 -- | With -g, cc turns the line table into DWARF and runs dsymutil (OUT.dSYM), so lldb can
 -- break on and step through .kl lines.

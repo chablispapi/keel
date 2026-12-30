@@ -28,7 +28,7 @@ import Keel.Eval (Machine (..), Outcome (..), evalProgramOn, runProgramAt)
 import Keel.Fold qualified as F
 import Keel.Infer (inferProgram)
 import Keel.Lsp (Diag (..), definition, diagnose, hover, parseJson, renderJson)
-import Keel.Modules (loadModules)
+import Keel.Modules (Tests (..), loadModules, loadTests)
 import Keel.Lower qualified as L
 import Keel.Parser (parseModule)
 import Keel.Prelude (preludeSource)
@@ -462,6 +462,37 @@ selfhostChecks dir = do
         isDir <- doesDirectoryExist e
         if isDir then klFiles e else pure [e | ".kl" `isSuffixOf` e]
 
+-- | keelc test's exact report and exit code (test/testing), and two tests with one name.
+testCommandChecks :: FilePath -> IO [String]
+testCommandChecks dir = do
+  reports <- forM cases' $ \(args, code, want) -> do
+    (c, out, err) <- readProcessWithExitCode "keelc" ("test" : args) ""
+    pure ["FAIL keelc test " ++ unwords args ++ ": " ++ show c ++ "\n" ++ out ++ err | (c, lines out) /= (code, want)]
+  let twice = dir </> "twice.kl"
+  writeFile twice "test \"a\" = true\ntest \"b\" = true\ntest \"a\" = false\n"
+  dup <- loadTests twice
+  pure $ concat reports ++ ["FAIL a duplicate test name: " ++ either id (const "accepted") dup | either (/= (twice ++ ":3:1: there is already a test \"a\"")) (const True) dup]
+  where
+    cases' =
+      [ ( ["test/testing/pass.kl"]
+        , ExitSuccess
+        , ["length of append: ok", "waits while the device is busy: ok", "cells start afresh: ok", "output is fine — and so is UTF-8: ok", "4 tests passed"]
+        )
+      , ( ["test/testing/fail.kl"]
+        , ExitFailure 1
+        , [ "false: FAIL: false"
+          , "  | seen"
+          , "overflow: FAIL: panic: arithmetic overflow: 9223372036854775807 + 1 in i64"
+          , "no mock: FAIL: panic: unhandled operation read8 (no device memory in the evaluator)"
+          , "passes: ok"
+          , "3 of 4 tests failed"
+          ]
+        )
+      , (["test/testing/fail.kl", "-k", "pass"], ExitSuccess, ["passes: ok", "1 test passed"])
+      , (["test/testing/interrupt.kl"], ExitSuccess, ["each interrupt counts: ok", "1 test passed"])
+      , (["../editors/claude-code/skills/keel/examples/effects.kl"], ExitSuccess, ["average of the samples: ok", "1 test passed"])
+      ]
+
 -- | The self-hosted checker (selfhost/check.kl), built natively, must reach keelc's verdict
 -- on every .kl file keelc can load: the same `ok: main : …` line, or the same `error [Kind]`
 -- (no position yet). Its copy of the prelude must be keelc's. `unsupported: …` is a skip, counted so coverage shows.
@@ -498,12 +529,22 @@ selfhostCheckChecks dir = do
       [] -> Nothing
     -- The type system's verdict, with the error's position but not its message; Nothing when the file doesn't
     -- load. Errors come from typecheckWithInfo (before optimization, matching keelc check).
-    keelcVerdict f =
-      loadModules f >>= \case
-        Left _ -> pure Nothing
-        Right (surface, _) -> pure . Just $ case inferProgram surface >>= typecheckWithInfo of
-          Left (TypeError k _ p) -> maybe "" (\(pf, l, c) -> pf ++ ":" ++ show l ++ ":" ++ show c ++ ": ") p ++ "error [" ++ show k ++ "]"
-          Right (_, t, eff) -> "ok: main : " ++ prettyTy t ++ (if null (prettyEff eff) then "" else " ! " ++ prettyEff eff)
+    keelcVerdict f = do
+      tests <- loadTests f
+      program <- loadModules f
+      let mainSays = verdict . fst <$> program
+          testsSay = verdict . testsProgram <$> tests
+      pure $ case tests of
+        Right ts | n <- length (testsNames ts), n > 0 ->
+          let first = if testsMain ts then mainSays else Right ("ok: " ++ show n ++ (if n == 1 then " test" else " tests"))
+           in either (const Nothing) Just $ do
+                a <- first
+                b <- testsSay
+                pure (if "ok:" `isPrefixOf` a && not ("ok:" `isPrefixOf` b) then b else a)
+        _ -> either (const Nothing) Just mainSays
+    verdict p = case inferProgram p >>= typecheckWithInfo of
+      Left (TypeError k _ p') -> maybe "" (\(pf, l, c) -> pf ++ ":" ++ show l ++ ":" ++ show c ++ ": ") p' ++ "error [" ++ show k ++ "]"
+      Right (_, t, eff) -> "ok: main : " ++ prettyTy t ++ (if null (prettyEff eff) then "" else " ! " ++ prettyEff eff)
     klFiles d = do
       entries <- map (d </>) <$> listDirectory d
       fmap concat $ forM entries $ \e -> do
@@ -817,7 +858,7 @@ main = do
   let programs = concatMap snd corePrepared ++ loadedCases
       prepFails = concatMap fst corePrepared ++ concatMap fst loaded
   tPrep <- getMonotonicTime
-  modErrs <- concat <$> sequence [concat <$> mapM checkModuleError moduleErrors, concat <$> mapM checkCompileError compileErrors, lspChecks, selfhostChecks dir, selfhostCheckChecks dir, selfhostEvalChecks dir loadedMap, selfhostReplChecks dir, reuseChecks dir, codegenInvariantChecks]
+  modErrs <- concat <$> sequence [concat <$> mapM checkModuleError moduleErrors, concat <$> mapM checkCompileError compileErrors, lspChecks, testCommandChecks dir, selfhostChecks dir, selfhostCheckChecks dir, selfhostEvalChecks dir loadedMap, selfhostReplChecks dir, reuseChecks dir, codegenInvariantChecks]
   tSelf <- getMonotonicTime
   failures <- (\fs -> prepFails ++ modErrs ++ fs) . concat <$> forM (zip [0 :: Int ..] programs) (uncurry (runCase dir False))
   -- Representative examples with source positions: build them again with debug info (-g).
@@ -830,7 +871,7 @@ main = do
         , either (not . ("not supported yet" `isInfixOf`)) (const True) r
         ]
       allFailures = failures ++ debugFailures ++ refused
-      total = length programs + length debugPrograms + length unsupportedCases + length exampleFiles + length moduleErrors + length compileErrors + 7
+      total = length programs + length debugPrograms + length unsupportedCases + length exampleFiles + length moduleErrors + length compileErrors + 8
   tNative <- getMonotonicTime
   mapM_ putStrLn allFailures
   putStrLn (show (total - length allFailures) ++ "/" ++ show total ++ " native cases passed (prep " ++ fmtSec (tPrep - tStart) ++ ", selfhost+checks " ++ fmtSec (tSelf - tPrep) ++ ", arm64 " ++ fmtSec (tNative - tSelf) ++ ")")

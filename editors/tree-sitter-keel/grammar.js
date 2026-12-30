@@ -11,8 +11,8 @@ module.exports = grammar({
   name: 'keel',
 
   extras: $ => [/\s/, $.comment],
-  // queue and record are keywords only at the start of a declaration (std.loop has a variable
-  // queue).
+  // queue, record and test are keywords only at the start of a declaration (std.loop has a
+  // variable queue).
   conflicts: $ => [[$.definition, $._item], [$.type_definition, $._item]],
   word: $ => $.identifier,
 
@@ -34,6 +34,7 @@ module.exports = grammar({
       $.identifier,
       alias('queue', $.identifier),
       alias('record', $.identifier),
+      alias('test', $.identifier),
       $.operator,
       $.punctuation,
     ),
@@ -41,6 +42,7 @@ module.exports = grammar({
     definition: $ => seq(optional('private'), choice(
       seq(choice('def', 'cell'), field('name', $.identifier)),
       seq('queue', field('name', $.identifier), ':'),
+      seq('test', $.string),
     )),
     type_definition: $ => seq(
       optional('private'),

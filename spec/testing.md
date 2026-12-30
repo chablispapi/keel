@@ -1,6 +1,6 @@
 # Testing Keel programs: proposal (draft, 2026-12-30)
 
-Status: nothing in the compiler yet. The property-test design was prototyped by hand
+Status: step 1 done (2026-12-30; `surface.md`, Tests). Step 2 is a proposal, prototyped by hand
 ([Prototype](#prototype)).
 
 ## The problem
@@ -16,42 +16,18 @@ the hard parts of a good test tool:
 This proposal adds a `test` declaration, `keelc test`, and property tests with replay and
 shrinking. Keel Core doesn't change, so neither do the Lean proofs.
 
-## Step 1: `test` and `keelc test`
+## Step 1: `test` and `keelc test` (done)
 
-```
-test "length of append" =
-  length (append (Cons(1, box Nil)) (Cons(2, box Nil))) == 2
-```
+`surface.md` describes the syntax and the command. How it works:
 
-- **Syntax:** `test`, a string, `=`, an expression of type `Bool`. `test` is a keyword only at the
-  start of a declaration, like `record` and `queue`. Names are unique within a file.
-- **Effects:** a test may leave unhandled what `main` may on a hosted target. An unhandled `MMIO`
-  operation panics there, so a forgotten mock fails the test.
-- **Result:** `true` passes. `false` or a panic fails.
-- **Other commands:** `check` checks tests too, so they can't go stale. `run`, `build` and the
-  rest leave them out, so they cost a firmware image nothing.
-- **Which tests run:** those of the file named, or of the project's `main`; not those of its
-  imports. The file needs no `main`, so `keelc test std/map.kl` can test a library.
-
-`keelc test [FILE.kl] [-k TEXT]` runs each test (`-k`: only those whose name contains TEXT) and
-exits 1 if any fails:
-
-```
-ok    length of append
-FAIL  checksum of an empty packet: false
-FAIL  baud divisor: panic: arithmetic overflow
-2 of 3 failed
-```
-
-**How it runs.** keelc replaces `main` with one that reads a test's number from the first four
-bytes of input and evaluates that test. That gives one build for the whole file, and one process
-per test, so a panic ends only its own test and cells start from their initial values each time.
-Each test runs in the evaluator and natively. It passes when both say `true`, their output is the
-same, and the native run ends with `live=0`. A disagreement is reported as a keelc bug, not a
-failed test.
-
-Programs using `Files`, `Net` or `Thread` can differ between the two for good reasons (timing,
-ports), so a test with one of those effects runs only natively.
+- **One build, one process per test.** The loader replaces `main` with one that reads a test's
+  number from the first two bytes of input and evaluates that test (`Modules.finalizeTests`).
+- **The file's own `main` stays as the last branch,** never taken. The checks on interrupts, tasks
+  and queues look at what `main` performs and calls, so they see the program as it is.
+- **Both engines run every test,** those that use files, the network or threads too, as keelc's own
+  suite does. (The draft ran those only natively.) A disagreement is reported as a keelc bug,
+  unless the test depends on timing or the network.
+- **No time limit yet:** a test that loops hangs the run. Its name is the last one printed.
 
 ## Step 2: property tests
 
@@ -81,14 +57,15 @@ Bigger generators (a list, one of several values) are functions that perform `Ge
 end of input they are 0. The program is therefore a function of its input bytes, the *tape*, and
 keelc does the rest from outside:
 
-- **Repeating:** a test whose effects include `Input` runs on 100 random tapes (`--trials N`).
+- **Repeating:** a test whose own effects include `Input` runs on 100 random tapes (`--trials N`).
   Any other test runs once. Nothing in the compiler knows about `Gen`.
 - **Shrinking:** after a failure, keelc looks for a simpler tape that still fails: first the
   shortest prefix, then each word made smaller by binary search, until nothing changes.
 - **Replay:** a failure prints its tape, and `--replay TAPE` with `-k` runs exactly that case.
 
 ```
-FAIL  wait survives a slow device: false (trial 56, shrunk)
+wait survives a slow device: FAIL: false (trial 56, shrunk)
+      drew: 3 3 3
       replay: keelc test uart.kl -k "wait survives" --replay c0000000c0000000c0000000
 ```
 
@@ -124,20 +101,15 @@ Both results are minimal: three busy polls, and the first `x` that overflows. Fi
 shrinking took at most 1.5 s, about 5 ms per run. Every run that didn't panic ended with
 `live=0`.
 
-The type of `property` above was accepted as written. The `test` syntax, the generated `main`,
-running both engines and reading the tape from `--replay` were not prototyped.
+The type of `property` above was accepted as written. Reading the tape from `--replay` was not
+prototyped.
 
-## What changes
+## What step 2 changes
 
-1. **Both parsers** (`Keel/Parser.hs`, `selfhost/parser.kl`), the tree both print, and the
-   tree-sitter grammar.
-2. **Checking:** `selfhost/check.kl` must reach the same verdict on tests as keelc.
-3. **`app/keelc.hs`:** the `test` command: the generated `main`, tapes, shrinking, the report.
-4. **`std/test.kl`:** `Gen` and `property`.
-5. **Docs:** `surface.md` (syntax, command, `std.test`), and the skill, which should tell agents to
-   write tests.
-
-Step 1 is useful alone, so it lands first.
+1. **`app/keelc.hs`:** tapes, shrinking, `--trials`, `--seed` and `--replay`. A tape follows the
+   test's number on input.
+2. **`std/test.kl`:** `Gen` and `property`.
+3. **Docs:** `surface.md` and the skill.
 
 ## Deferred
 
@@ -149,19 +121,16 @@ Step 1 is useful alone, so it lands first.
 - **Exhaustive model checking** of small state machines (queues, ceiling locks): a library later.
 - **Coverage-guided generation:** the tape is bytes on stdin, which fuzzers already accept.
 
-## Open questions
+## Decided (2026-12-30)
 
-- **Tests that read input themselves** get random bytes and are repeated. That is right for a
-  parser and wrong for a test that wants one fixed input. Is a pure function over an `Array u8`
-  enough for the second kind?
-- **Values in reports.** A tape replays a failure but doesn't show the values drawn. Should
-  `property` print each draw when replaying, or is `out` in the test enough?
+- **Tests that read input themselves** get random bytes and run many times, like any test with
+  `Input`. That suits a parser. To test one fixed input, call a pure function over an `Array u8`.
+- **Replaying prints the values drawn,** in order, since a tape alone is unreadable. The report of
+  a shrunk failure includes them too.
 
 ## Verification
 
-- `test/testing/`: passing, false and panicking tests, a file without `main`, and a
-  duplicate name, each with keelc's exact report.
-- The two prototype tests, with fixed seeds, must shrink to `[3, 3, 3]` and `[256]`.
-- A replayed tape gives the same outcome in the evaluator and natively.
-- A program builds to the same assembly with its tests and without them.
-- `cabal test all` passes, including the comparison of the two parsers.
+- Step 1: `test/testing/`, with keelc's exact reports (`testCommandChecks` in `test/Native.hs`);
+  `selfhost/reject/test-*.kl`, on which both checkers agree; and the parser comparison.
+- Step 2: the two prototype tests, with fixed seeds, must shrink to `[3, 3, 3]` and `[256]`, and a
+  replayed tape must give the same outcome in the evaluator and natively.

@@ -8,7 +8,7 @@
 (type_definition name: (constructor) @type)
 (import module: (module_name) @namespace)
 
-["def" "cell" "queue" "private"] @keyword.function
+["def" "cell" "queue" "test" "private"] @keyword.function
 ["data" "codata" "effect" "bitdata" "record" "linear"] @keyword.storage.type
 "import" @keyword.control.import
 ((keyword) @keyword.control.conditional (#any-of? @keyword.control.conditional "if" "then" "else" "case" "of"))

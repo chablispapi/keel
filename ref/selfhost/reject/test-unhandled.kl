@@ -1,0 +1,4 @@
+-- A test must handle its own effects, as main must.
+effect Sensor { sample : i64 => i64 }
+
+test "forgot the mock" = sample(1) == 2

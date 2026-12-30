@@ -6,10 +6,11 @@ import Data.Set qualified as S
 import Keel.Syntax
 
 sexpModule :: Module -> String
-sexpModule (Module imports decls main _) =
+sexpModule (Module imports decls main _ tests) =
   unlines $
     [list ["import", m, q] | (m, q, _) <- imports]
       ++ [if p then list ["private", decl d] else decl d | (p, d) <- decls]
+      ++ [list ["test", "\"" ++ n ++ "\"", term e] | (n, _, e) <- tests]
       ++ [list ["main", term e] | Just e <- [main]]
 
 list :: [String] -> String

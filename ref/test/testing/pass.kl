@@ -1,0 +1,22 @@
+-- keelc test: every test passes. There is no main, and test is an ordinary name elsewhere.
+cell polls : u32 = 0
+
+def wait : i64 ->{MMIO, Diverge, Panic} i64 =
+  \n. if read8(0x1000_0005) == 0 then wait (n + 1) else n
+
+test "length of append" =
+  length (append (Cons(1, box Nil)) (Cons(2, box Nil))) == 2
+
+-- A mock keeps its state in a cell; each test starts with it at 0.
+test "waits while the device is busy" =
+  (handle wait 0 with MMIO
+    { read8 addr -> let n = get(polls) in set(polls, n +% 1); (if n < 3 then 0 else 32)
+    | read32 addr -> 0
+    | write8 w -> ()
+    | write32 w -> () }) == 3
+
+test "cells start afresh" = get(polls) == 0
+
+def inc : i64 ->{Panic} i64 = \test. test + 1
+
+test "output is fine — and so is UTF-8" = println "hello"; inc 1 == 2

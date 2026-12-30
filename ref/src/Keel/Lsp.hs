@@ -25,7 +25,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Keel.Check (TypeError (..))
 import Keel.Infer (inferProgram)
-import Keel.Modules (importPath, loadModulesWith)
+import Keel.Modules (Tests (..), loadTestsWith, testsError, importPath, loadModulesWith)
 import Keel.Parser (parseModule)
 import Keel.Mono (typecheck)
 import Keel.Syntax
@@ -150,9 +150,10 @@ diagnose overlay file = do
   entry <- entryFor file
   r <- E.try $ do
     loaded <- loadModulesWith (readEntry overlay entry) entry
-    let ds = case loaded of
+    tests <- loadTestsWith (readEntry overlay entry) entry
+    let ds = case (,) <$> loaded <*> tests of
           Left e -> [fromString entry e]
-          Right (prog, _) -> case inferProgram prog >>= typecheck of
+          Right ((prog, _), ts) -> case (inferProgram prog >>= typecheck) >> (if null (testsNames ts) then Right () else either (Left . testsError ts) (const (Right ())) (inferProgram (testsProgram ts) >>= typecheck)) of
             Left (TypeError k msg pos) -> case pos of
               Just (f, l, c) -> [Diag f l c (msg ++ " [" ++ show k ++ "]")]
               Nothing -> [Diag entry 1 1 (msg ++ " [" ++ show k ++ "]")]

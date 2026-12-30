@@ -63,15 +63,15 @@ data Decl =
   | DRange(Array u8, Array u8, Bool, u64, Bool, u64)
   | DRecord(Bool, Array u8, List (Array u8), List Ctor) | DTask(Array u8, u64, u64)
 
--- Imports (module, qualifier), declarations (private?, declaration), main.
-data Module = Module(List (Array u8, Array u8), List (Bool, Decl), Option Term)
+-- Imports (module, qualifier), declarations (private?, declaration), main, tests (name, body).
+data Module = Module(List (Array u8, Array u8), List (Bool, Decl), Option Term, List (Array u8, Term))
 
 def parse : List Token ->{Diverge, Panic} (Module, List Token) =
   \ts.
     let (imps, ts) = manyOf (kwIs "import") importP ts in
-    let (ds, ts) = manyOf startsDecl declP ts in
+    let (dt, ts) = declsP ts in let (ds, tests) = dt in
     let (m, ts) = if kwIs "main" ts then (let (e, ts) = expr (expect "=" (next ts)) in (Some(e), ts)) else (None, ts) in
-    (Module(imps, ds, m), case tok ts of { End -> ts | _ -> fail "expected a declaration" ts })
+    (Module(imps, ds, m, tests), case tok ts of { End -> ts | _ -> fail "expected a declaration" ts })
 
 -- Tokens -----------------------------------------------------------------------------------
 
@@ -168,6 +168,20 @@ private def importP : List Token ->{Diverge, Panic} ((Array u8, Array u8), List 
 
 private def lastName : List (Array u8) ->{Diverge} Array u8 =
   \ns. case ns of { Nil -> arrayEmpty | Cons(n, rest) -> case unbox rest of { Nil -> n | more -> lastName more } }
+
+-- Declarations and tests, each in order. test "name" = e: test is a keyword only here.
+private def declsP : List Token ->{Diverge, Panic} ((List (Bool, Decl), List (Array u8, Term)), List Token) =
+  \ts. if isWord "test" ts then (case tok (next ts) of
+      { Str(name) ->
+          let (e, ts) = expr (expect "=" (next (next ts))) in
+          let (dt, ts) = declsP ts in let (ds, tests) = dt in
+          ((ds, Cons((name, e), box tests)), ts)
+      | _ -> ((Nil, Nil), ts) })
+    else if startsDecl ts then
+      let (d, ts) = declP ts in
+      let (dt, ts) = declsP ts in let (ds, tests) = dt in
+      ((Cons(d, box ds), tests), ts)
+    else ((Nil, Nil), ts)
 
 private def startsDecl : List Token ->{Diverge, Panic} Bool =
   \ts. case tok ts of
@@ -603,7 +617,7 @@ private def startsAtom : List Token ->{Diverge, Panic} Bool =
   \ts. case tok ts of
     { Str(s) -> true | Char(c) -> true | Num(v, w) -> true | Flt(v, x) -> true | Upper(x) -> true
     -- A declaration word at the start of a line begins the next declaration.
-    | Ident(x) -> not (column ts == 1 && member x (string.split ' ' "task queue type record"))
+    | Ident(x) -> not (column ts == 1 && member x (string.split ' ' "task queue type record test"))
     | Keyword(w) -> member w (string.split ' ' "true false case cocase")
     | Sym(s) -> eqLit s "("
     | _ -> false }

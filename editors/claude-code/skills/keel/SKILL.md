@@ -18,6 +18,10 @@ page; when they disagree, the compiler is right (and this page needs fixing).
 3. `keelc build FILE.kl -o OUT && KEEL_STATS=1 ./OUT` runs it natively. The output must be
    the same as `run`, and the stats line must say `live=0` (no leaks). A difference between the
    two is a compiler bug: report it, don't work around it.
+4. `keelc test FILE.kl` runs the file's tests, `test "name" = <Bool expression>`, both ways and
+   checks for leaks. Write one for each function worth checking, instead of a `main` that
+   prints: `test "area" = area (Rect(3, 4)) == 12`. A file with tests needs no `main`. `-k TEXT`
+   runs those whose name contains TEXT.
 
 `keelc` is the one on `PATH`, which is also what the language server runs. Its source is the
 Keel repository, called **the repo** below: this file lives at
@@ -152,6 +156,7 @@ Each of these has tripped up someone who had the spec open:
 | `case receive(rx) of { Byte(b) -> … \| _ -> … }` | `receive(rx): _ would hide a message` | an alternative for each message, plus `Lost(n)` and `Empty` |
 | `post(rx, m)` with `m` a variable, or `post` in a function `main` calls | `m is a Rx constructor written out there`, or `only def interrupt, and what it calls, posts to a queue` | `post(rx, Byte(b))`, in the handler's side only |
 | a `forall 'e` function that handles `Log` around a `'e` argument, called with a `Log`-performing function | `quiet handles Log around code with effect 'e, and here 'e has Log` | handle the argument's `Log` before passing it: `quiet (\u. handle … with Log { … })` |
+| `test "reads" = sample(1) == 2` with `effect Sensor { sample : … }` | `test "reads" performs {Sensor}` | handle it in the test: `(handle … with Sensor { sample i -> … }) == 2` |
 | `effect E { op : Unit => (Unit ->{E} i64) }`, or the same through data or another effect | `E's operations pass a function that may perform E` | pass plain data through the operation, or a function that performs only other effects |
 | a helper called from `def interrupt` without `!Recurse` | `def interrupt is !Recurse, but it calls a function that may recurse` | give the helper `!Recurse` too: `Unit ->{MMIO, !Alloc, !Recurse} Unit` |
 | `n * fact (n - 1)` in a `!Recurse` def | `def fact is !Recurse, but it refers to fact, in its own recursive group, other than as a self tail call` | an accumulator, so the call is the last thing: `go (n - 1) (acc * n)` |
@@ -192,7 +197,8 @@ Each of these has tripped up someone who had the spec open:
   used as `o.lt x y`.
 - **Devices and mocks** are effects. Code performs `sample(n)`, and
   `handle e with Sensor { sample i -> … }` decides what that means; the clause's value is the
-  operation's result.
+  operation's result. A mock that must remember something keeps it in a `cell`; each test
+  starts with cells at their initial values.
 - **Text building:** `string.concat acc piece` (in place when `acc` is used only there) or
   `arrayPush acc byte`; `string.join`, `string.split` and `string.lines` handle the common cases.
 

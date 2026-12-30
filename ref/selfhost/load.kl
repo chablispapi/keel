@@ -91,9 +91,9 @@ def visit : Array u8 -> List (Array u8) -> Array u8 -> Array u8 -> List (Array u
     else case load path of
       { Err(e) -> Err(e)
       | Ok(m) -> case m of
-          { ps.Module(imps, ds, entry) -> case visitAll root (Cons(name, box stack)) imps done of
+          { ps.Module(imps, ds, entry, tests) -> case visitAll root (Cons(name, box stack)) imps done of
               { Err(e) -> Err(e)
-              | Ok(done) -> Ok(append done (Cons((name, (path, ps.Module(imps, ds, entry))), box Nil))) } } }
+              | Ok(done) -> Ok(append done (Cons((name, (path, ps.Module(imps, ds, entry, tests))), box Nil))) } } }
 
 def visitAll : Array u8 -> List (Array u8) -> List (Array u8, Array u8) -> List (Array u8, (Array u8, ps.Module)) ->{Files, Diverge, Panic} Result (List (Array u8, (Array u8, ps.Module))) (Array u8) =
   \root stack imps done. case imps of
@@ -442,7 +442,7 @@ private def addOwnDecls : SymTab -> Scope -> Array u8 -> List (Bool, ps.Decl) ->
 -- A module's declarations and main, under program-wide interned u32 names.
 private def resolve : SymTab -> Scope -> (Array u8, (Array u8, ps.Module)) ->{Diverge, Panic} ((List ir.Decl, Option ir.Term), SymTab) =
   \tab sc nm. let (self, pm) = nm in let (path, m) = pm in case m of
-    { ps.Module(imps, ds, entry) ->
+    { ps.Module(imps, ds, entry, tests) ->
         let imported = map (\iq. let (i, q) = iq in i) imps in
         let (impMap, tab1) = case sc of
           { Scope(pubs, dupPubs, pre, entryMod) ->
@@ -461,7 +461,7 @@ private def resolve : SymTab -> Scope -> (Array u8, (Array u8, ps.Module)) ->{Di
 
 def namesBy : Bool -> List (Array u8, (Array u8, ps.Module)) ->{Diverge} List (Array u8, List (Array u8)) =
   \priv ms. map (\nm. let (n, pm) = nm in let (path, m) = pm in case m of
-    { ps.Module(imps, ds, entry) -> (n, dedupNames (concatMapL (\pd. let (p, d) = pd in if p == priv then declaredP d else Nil) ds)) }) ms
+    { ps.Module(imps, ds, entry, tests) -> (n, dedupNames (concatMapL (\pd. let (p, d) = pd in if p == priv then declaredP d else Nil) ds)) }) ms
 
 -- The file name without directory and .kl: the entry module's name.
 def baseName : Array u8 ->{Diverge, Panic} Array u8 =
@@ -474,17 +474,22 @@ def programOf : Array u8 ->{Files, Diverge, Panic} Result (SymTab, (List ir.Decl
 -- The same with declarations added to the entry module and, when given, another main (the
 -- REPL's input). With no path the entry is an empty module, repl.
 def programWith : Array u8 -> List (Bool, ps.Decl) -> Option ps.Term ->{Files, Diverge, Panic} Result (SymTab, (List ir.Decl, (List (Bool, ir.Decl), Option ir.Term))) (Array u8) =
-  \path extra main2. case load "selfhost/prelude.kl" of
+  \path extra main2. programFrom path (\m. case m of
+    { ps.Module(imps, ds, own, tests) -> ps.Module(imps, append ds extra, case main2 of { Some(e) -> Some(e) | None -> own }, tests) })
+
+-- A program whose entry module is changed by f first.
+private def programFrom : Array u8 -> (ps.Module ->{Diverge, Panic} ps.Module) ->{Files, Diverge, Panic} Result (SymTab, (List ir.Decl, (List (Bool, ir.Decl), Option ir.Term))) (Array u8) =
+  \path f. case load "selfhost/prelude.kl" of
     { Err(e) -> Err(e)
     | Ok(pre) -> case pre of
-        { ps.Module(pimps, pds, pentry) ->
+        { ps.Module(pimps, pds, pentry, ptests) ->
             let entry = if nIsEmpty path then "repl" else baseName path in
-            let found = if nIsEmpty path then Ok(Cons(("repl", ("repl.kl", ps.Module(Nil, Nil, None))), box Nil)) else visit (dirOf path) Nil entry path Nil in
+            let found = if nIsEmpty path then Ok(Cons(("repl", ("repl.kl", ps.Module(Nil, Nil, None, Nil))), box Nil)) else visit (dirOf path) Nil entry path Nil in
             case found of
             { Err(e) -> Err(e)
             | Ok(ms0) ->
                 let ms = map (\nm. let (n, pm) = nm in let (fp, m) = pm in
-                  if nEq n entry then (case m of { ps.Module(imps, ds, own) -> (n, (fp, ps.Module(imps, append ds extra, case main2 of { Some(e) -> Some(e) | None -> own }))) })
+                  if nEq n entry then (n, (fp, f m))
                   else nm) ms0 in
                 let libP = map (\pd. let (priv, d) = pd in d) pds in
                 let pubList = namesBy false ms in
@@ -499,6 +504,36 @@ def programWith : Array u8 -> List (Bool, ps.Decl) -> Option ps.Term ->{Files, D
                 let decls = concatMapL (\dm. let (ds, m) = dm in map (\d. (false, d)) ds) resolved in
                 let mains = concatMapL (\dm. let (ds, m) = dm in case m of { Some(e) -> Cons(e, box Nil) | None -> Nil }) resolved in
                 Ok((freezeSymTab tab3, (lib, (decls, case mains of { Cons(e, rest) -> Some(e) | Nil -> None })))) } } }
+
+-- The entry file's tests as one program (Keel.Modules.finalizeTests): its main reads a test's
+-- number from input and evaluates that test; its last branch, never run, is the file's main.
+def testsOf : Array u8 ->{Files, Diverge, Panic} Result (SymTab, (List ir.Decl, (List (Bool, ir.Decl), Option ir.Term))) (Array u8) =
+  \path. programFrom path (\m. case m of
+    { ps.Module(imps, ds, own, tests) ->
+        let getc1 = ps.EApp(box ps.EVar("getc"), box ps.EUnit) in
+        let number = ps.EPrim("+", box ps.EPrim("*", box getc1, box ps.ENum(false, 256, "i64")), box getc1) in
+        let last = case own of { Some(e) -> ps.ELet("main%", box e, box ps.EBool(false)) | None -> ps.EBool(false) } in
+        ps.Module(imps, ds, Some(ps.ELet("test%", box number, box (pickTest 0 tests last))), tests) })
+
+private def pickTest : u64 -> List (Array u8, ps.Term) -> ps.Term ->{Panic} ps.Term =
+  \i tests last. case tests of
+    { Nil -> last
+    | Cons(t, rest) -> let (n, e) = t in
+        ps.EIf(box ps.EPrim("==", box ps.EVar("test%"), box ps.ENum(false, i, "i64")), box e, box (pickTest (i + 1) (unbox rest) last)) }
+
+-- How many tests a file has, and whether it has a main.
+def testCount : Array u8 ->{Files, Diverge, Panic} Result (i64, Bool) (Array u8) =
+  \path. case load path of
+    { Err(e) -> Err(e)
+    | Ok(m) -> case m of { ps.Module(imps, ds, entry, tests) -> case dupTest tests of
+        { Some(n) -> Err(string.concat "there is already a test " n)
+        | None -> Ok((length tests, case entry of { Some(e) -> true | None -> false })) } } }
+
+private def dupTest : List (Array u8, ps.Term) ->{Diverge} Option (Array u8) =
+  \ts. case ts of
+    { Nil -> None
+    | Cons(t, rest) -> let (n, e) = t in
+        if any (\t2. let (n2, e2) = t2 in nEq n n2) (unbox rest) then Some(n) else dupTest (unbox rest) }
 
 -- Source text typed at a prompt, parsed as a module, or the parse error.
 def parseText : Array u8 ->{Diverge, Panic} Result ps.Module (Array u8) = \text. parseTextAt text 1

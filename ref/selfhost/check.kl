@@ -7,10 +7,34 @@
 --
 -- The result is 0 for a verdict, -1 when a file is missing or doesn't parse.
 
+import std.string
+import std.bytes
 import load
+import ast
+import sym
 import checker
 
+def verdictOf : Result (SymTab, (List Decl, (List (Bool, Decl), Option Term))) (Array u8) ->{Diverge, Panic} Result (Array u8) (Array u8) =
+  \r. case r of
+    { Err(e) -> Err(e)
+    | Ok(p) -> let (tab, rest0) = p in let (lib, rest) = rest0 in let (decls, entry) = rest in Ok(checker.verdict tab lib decls entry) }
+
+def isOk : Array u8 ->{Diverge, Panic} Bool = \v. bytes.equal (bytes.slice v 0 3) "ok:"
+
+-- The verdict on main, if there is one, then on the tests: the first that isn't ok.
+def check : Array u8 ->{Files, Diverge, Panic} Result (Array u8) (Array u8) =
+  \path. case testCount path of
+    { Err(e) -> Err(e)
+    | Ok(nm) -> let (n, hasMain) = nm in
+        let first = if n == 0 || hasMain then verdictOf (programOf path)
+                    else Ok(string.concat "ok: " (string.concat (string.fromInt n) (if n == 1 then " test" else " tests"))) in
+        case first of
+        { Err(e) -> Err(e)
+        | Ok(v) -> if n == 0 || not (isOk v) then Ok(v) else case verdictOf (testsOf path) of
+            { Err(e) -> Err(e)
+            | Ok(w) -> Ok(if isOk w then v else w) } } }
+
 main =
-  case programOf (firstLine (readAll ())) of
+  case check (firstLine (readAll ())) of
     { Err(e) -> println e; -1
-    | Ok(p) -> let (tab, rest0) = p in let (lib, rest) = rest0 in let (decls, entry) = rest in println (checker.verdict tab lib decls entry); 0 }
+    | Ok(v) -> println v; 0 }

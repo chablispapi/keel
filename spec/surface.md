@@ -48,12 +48,13 @@ effect MMIO { read : i64 => i64 ; write : W => Unit }
 cell head : u32 = 0                 -- static state: one integer, or [u8; 64] for an array
 queue rx : [Rx; 16]                 -- messages from def interrupt to main (below)
 def name : type = expression        -- top-level definitions need a type
+test "name" = expression            -- a Bool, run by keelc test (below)
 main = expression
 ```
 
 Capitalized names are types, constructors and effect labels; lowercase names are variables,
-type variables, operations and observations. `record` and `queue` are keywords only at the
-start of a declaration.
+type variables, operations and observations. `record`, `queue` and `test` are keywords only at
+the start of a declaration.
 
 **Recursive fields need no `Box`.** A data field that would store its own type inline (well-
 formedness rule 2, `InfiniteSize`) is put in a `Box` for you: `Node(Tree a, a, Tree a)` above
@@ -242,6 +243,33 @@ target = native          # or riscv64, riscv32, rp2350
 
 In a project directory, `keelc run`, `keelc check`, `keelc build` and `keelc qemu` need no file
 argument. `ref/examples/project/` is an example with nested modules and private helpers.
+
+## Tests
+
+```
+test "length of append" =
+  length (append (Cons(1, box Nil)) (Cons(2, box Nil))) == 2
+```
+
+A test is a name and a `Bool`. `keelc test [FILE.kl] [-k TEXT]` runs the tests of that file (or of
+the project's `main`), not those of its imports; with `-k`, only those whose name contains TEXT.
+A file with tests needs no `main`, and its `main` isn't run. `keelc check` checks tests too; the
+other commands leave them out.
+
+Each test runs in the evaluator and natively, in a process of its own, so a panic ends only that
+test and cells start from their initial values. It passes if it is `true` in both, prints the same
+in both, and leaks nothing (`live=0`). The exit code is 1 if any test failed:
+
+```
+length of append: ok
+baud divisor: FAIL: panic: arithmetic overflow: 4294967295 + 1 in u32
+1 of 2 tests failed
+```
+
+What a failed test printed follows it, after `  | `. A test may leave unhandled what `main` may
+(`spec/core.md` §2.2), but device operations panic when nothing handles them, so give the test a
+mock (`ref/test/testing/pass.kl`). Two tests in a file can't share a name, and a program with
+tests can't declare its own `getc`, which the test runner uses.
 
 ## The prelude
 

@@ -33,6 +33,7 @@ cabal install exe:keelc        # puts keelc on your PATH
 ```
 keelc new NAME
 keelc (check | run | asm | qemu | flash) [FILE.kl]
+keelc test [FILE.kl] [-k TEXT]
 keelc build [FILE.kl] [-o OUT] [--target native|riscv64|riscv32|rp2350|x86_64] [-g]
 keelc lsp
 ```

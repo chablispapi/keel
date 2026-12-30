@@ -13,16 +13,19 @@
 --
 -- ponytail: handler clauses name operations unqualified (@handle e with uart.Uart { read x ->
 -- … }@); an operation two imported effects share can't be handled there.
-module Keel.Modules (loadModules, loadModulesWith, importPath) where
+module Keel.Modules (loadModules, loadModulesWith, loadTests, loadTestsWith, Tests (..), testsError, importPath) where
 
 import Control.Monad (foldM, forM, forM_, when)
 import Data.ByteString qualified as B
-import Data.List (intercalate, nub)
+import Data.List (intercalate, isPrefixOf, nub)
 import Data.Map.Strict qualified as M
 import Data.Maybe (listToMaybe)
 import Data.Set qualified as S
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
+import Keel.Check (ErrKind (..), TypeError (..))
+import Keel.Infer (inferProgram)
+import Keel.Mono (typecheck)
 import Keel.Parser (parseModule, parseModuleBS)
 import Keel.Prelude (declared, preludeDecls, withPrelude)
 import Keel.Syntax
@@ -33,9 +36,36 @@ import System.FilePath (takeBaseName, takeDirectory, (<.>), (</>))
 -- | Load a program from its entry file. Returns the program (with the prelude) and every
 -- source file read, for error messages.
 loadModules :: FilePath -> IO (Either String (Program, M.Map FilePath String))
-loadModules entry = do
-  r <- visitBS M.empty [] (takeBaseName entry) entry Nothing
-  pure (finalize entry r)
+loadModules entry = finalize entry <$> visitFiles entry
+
+-- | The entry file's tests as one program: its @main@ reads a test's number from input and
+-- evaluates that test. The names are in number order; 'testsMain' is whether the file has a
+-- @main@ of its own, and 'testsEach' has each test alone as @main@, for error messages.
+data Tests = Tests {testsProgram :: Program, testsSources :: M.Map FilePath String, testsNames :: [String], testsMain :: Bool, testsEach :: [(String, Pos, Program)]}
+
+-- | A type error in 'testsProgram'. An effect left unhandled there is one test's: say which.
+testsError :: Tests -> TypeError -> TypeError
+testsError tests e = case e of
+  TypeError Unhandled msg Nothing | isPrefixOf mainPerforms msg -> case culprits of
+    found : _ -> found
+    [] -> e
+  _ -> e
+  where
+    mainPerforms = "main performs "
+    culprits =
+      [ TypeError Unhandled ("test " ++ show n ++ " performs " ++ drop (length mainPerforms) msg) (Just p)
+      | (n, p, prog) <- testsEach tests
+      , Left (TypeError Unhandled msg _) <- [inferProgram prog >>= typecheck]
+      , mainPerforms `isPrefixOf` msg
+      ]
+
+loadTests :: FilePath -> IO (Either String Tests)
+loadTests entry = finalizeTests entry <$> visitFiles entry
+
+type Loaded = Either String (M.Map String (FilePath, String, Module), [String])
+
+visitFiles :: FilePath -> IO Loaded
+visitFiles entry = visitBS M.empty [] (takeBaseName entry) entry Nothing
   where
     root = takeDirectory entry
     visitBS loaded stack name path from
@@ -66,9 +96,13 @@ loadModules entry = do
 
 -- | 'loadModules' with a file reader: the language server reads unsaved editor buffers.
 loadModulesWith :: (FilePath -> IO (Maybe String)) -> FilePath -> IO (Either String (Program, M.Map FilePath String))
-loadModulesWith readSource entry = do
-  r <- visit M.empty [] (takeBaseName entry) entry Nothing
-  pure (finalize entry r)
+loadModulesWith readSource entry = finalize entry <$> visitWith readSource entry
+
+loadTestsWith :: (FilePath -> IO (Maybe String)) -> FilePath -> IO (Either String Tests)
+loadTestsWith readSource entry = finalizeTests entry <$> visitWith readSource entry
+
+visitWith :: (FilePath -> IO (Maybe String)) -> FilePath -> IO Loaded
+visitWith readSource entry = visit M.empty [] (takeBaseName entry) entry Nothing
   where
     root = takeDirectory entry
 
@@ -104,7 +138,31 @@ loadModulesWith readSource entry = do
                     (modImports m)
                     >>= pure . fmap (\(l, order) -> (l, order ++ [name]))
 
-finalize :: FilePath -> Either String (M.Map String (FilePath, String, Module), [String]) -> Either String (Program, M.Map FilePath String)
+-- | 'finalize' with the entry's main replaced by one that runs its tests. That one ends in the
+-- entry's own main (never run), so the checks on interrupts, tasks and queues, which look at
+-- what main performs and calls, see the program as it is.
+finalizeTests :: FilePath -> Loaded -> Either String Tests
+finalizeTests entry r = do
+  (loaded, order) <- r
+  let self = takeBaseName entry
+      (path, src, m) = loaded M.! self
+      tests = modTests m
+      number = "test%"
+      getc = App (Var "getc") UnitLit
+      orElse = maybe (BoolLit False) (\e -> Let "main%" e (BoolLit False)) (modMain m)
+      pick = foldr (\(i, (_, _, e)) rest -> If (Prim Eq (Var number) (IntLit i64 i)) e rest) orElse (zip [0 ..] tests)
+      runner = Let number (Prim (Arith Checked Add) (Prim (Arith Checked Mul) getc (IntLit i64 256)) getc) pick
+  forM_ [(p, n) | (i, (n, p, _)) <- zip [0 :: Int ..] tests, n `elem` [n' | (n', _, _) <- take i tests]] $ \(p, n) ->
+    Left (at (Just p) ++ "there is already a test " ++ show n)
+  -- ponytail: the runner calls the built-in getc by name; give it a name of its own if real
+  -- programs with tests declare one.
+  when (not (null tests) && any (\(_, _, m') -> any (S.member "getc" . declared . snd) (modDecls m')) loaded) $
+    Left (path ++ ": a program with tests can't declare getc: keelc test uses it")
+  (program, sources) <- finalize entry (Right (M.insert self (path, src, m {modMain = Just runner}) loaded, order))
+  let alone e = either (const program) fst (finalize entry (Right (M.insert self (path, src, m {modMain = Just e}) loaded, order)))
+  pure (Tests program sources [n | (n, _, _) <- tests] (modMain m /= Nothing) [(n, p, alone e) | (n, p, e) <- tests])
+
+finalize :: FilePath -> Loaded -> Either String (Program, M.Map FilePath String)
 finalize entry r = do
   (loaded, order) <- r
   let mods = [(name, loaded M.! name) | name <- order]
@@ -149,7 +207,7 @@ internal scope m private n
 
 -- | Resolve a module's names to program-wide names: its declarations and its main.
 resolveModule :: Scope -> String -> FilePath -> Module -> Either String ([Decl], Maybe Term)
-resolveModule scope self path (Module imports decls main _) = do
+resolveModule scope self path (Module imports decls main _ _) = do
   decls' <- forM decls $ \(_, d) -> renameDecl d
   main' <- traverse (term (Just (path, 1, 1)) S.empty) main
   pure (decls', main')

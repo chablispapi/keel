@@ -1,0 +1,8 @@
+-- A test beside an interrupt handler: the handler's effects must still be main's.
+cell count : u32
+
+def interrupt : usize ->{Shared, !Alloc, !Recurse} Unit = \cause. set(count, get(count) +% 1)
+
+test "each interrupt counts" = interrupt 7; interrupt 7; get(count) == 2
+
+main = get(count) as i64

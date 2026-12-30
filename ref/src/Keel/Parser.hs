@@ -28,7 +28,7 @@ import Keel.Syntax
 -- | A single-file program: no imports, a @main@.
 parseProgram :: FilePath -> String -> Either String Program
 parseProgram path src = do
-  Module imports decls main _ <- parseModule path src
+  Module imports decls main _ _ <- parseModule path src
   case (imports, main) of
     ((m, _, _) : _, _) -> Left (path ++ ": imports " ++ m ++ ": load it with keelc (the module loader)")
     (_, Nothing) -> Left (path ++ ": no main")
@@ -806,7 +806,7 @@ moduleP = do
   decls <- manyModDecls
   hasMain <- optKw KwMain
   main <- if hasMain then expectSym SEq >> Just <$> expr else pure Nothing
-  pure (Module imports [(p, d) | (p, (d, _)) <- decls] main (concat [ss | (_, (_, ss)) <- decls]))
+  pure (Module imports [(p, d) | Left (p, (d, _)) <- decls] main (concat [ss | Left (_, (_, ss)) <- decls]) [t | Right t <- decls])
   where
     manyImports = do
       t <- peek
@@ -822,12 +822,20 @@ moduleP = do
         _ -> pure []
     manyModDecls = do
       ok <- startsDecl
-      if ok
-        then do
+      (t1, t2) <- peek2
+      case (tokKind t1, tokKind t2) of
+        -- test "name" = e
+        (TIdent "test", TStr name) -> do
+          pos <- getPos
+          _ <- advance >> advance
+          expectSym SEq
+          e <- expr
+          (Right (T.unpack (TE.decodeUtf8Lenient (B.pack name)), pos, e) :) <$> manyModDecls
+        _ | ok -> do
           priv <- optKw KwPrivate
           d <- decl
-          ((priv, d) :) <$> manyModDecls
-        else pure []
+          (Left (priv, d) :) <$> manyModDecls
+        _ -> pure []
 
 decl :: P (Decl, [(String, Pos)])
 decl = do
@@ -1404,7 +1412,7 @@ startsAtom = do
     TKw KwCocase -> True
     TUpper _ -> True
     -- A declaration word at the start of a line begins the next declaration.
-    TIdent x -> not (tokCol t == 1 && x `elem` ["task", "queue", "type", "record"])
+    TIdent x -> not (tokCol t == 1 && x `elem` ["task", "queue", "type", "record", "test"])
     _ -> False
 
 atom :: P Term

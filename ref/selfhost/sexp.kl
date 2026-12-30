@@ -7,12 +7,13 @@ import parser
 
 def showModule : Module ->{IO, Diverge, Panic} i64 =
   \m. case m of
-    { Module(imps, ds, entry) ->
+    { Module(imps, ds, entry, tests) ->
         each (\i. let (path, q) = i in print "(import "; printB path; putc(' '); printB q; println ")") imps;
         each (\d. let (priv, decl) = d in
                   (if priv then print "(private " else ()); pDecl decl; (if priv then putc(')') else ()); putc('\n')) ds;
+        each (\t. let (name, e) = t in print "(test \""; printB name; print "\" "; pTerm e; println ")") tests;
         (case entry of { None -> () | Some(e) -> print "(main "; pTerm e; println ")" });
-        length imps + length ds + (case entry of { None -> 0 | Some(e) -> 1 }) }
+        length imps + length ds + length tests + (case entry of { None -> 0 | Some(e) -> 1 }) }
 
 def each : forall a 'e. (a ->{'e} Unit) -> List a ->{'e, Diverge} Unit =
   \f xs. case xs of { Nil -> () | Cons(x, rest) -> f x; each f (unbox rest) }

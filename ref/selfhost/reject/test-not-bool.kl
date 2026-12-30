@@ -1,0 +1,5 @@
+-- A test's body is a Bool.
+test "one" = true
+test "two" = 1 + 1
+
+main = 0
