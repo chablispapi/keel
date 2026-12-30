@@ -1,0 +1,19 @@
+-- Alternatives that switch between constructors and _ ten times: the last one is copied once per
+-- constructor in the first column, not once per switch (2^10 times). test/Native.hs counts it.
+
+data T = A | B
+data V =
+  N0 | N1 | N2 | N3 | N4 | N5 | N6 | N7 | N8 | N9 | M0 | M1 | M2 | M3 | M4 | M5 | M6 | M7 | M8 | M9 | Z
+def f : (T, V) -> i64 = \p. case p of
+  { (A, N0) -> 0 | (_, M0) -> 50
+  | (A, N1) -> 1 | (_, M1) -> 51
+  | (A, N2) -> 2 | (_, M2) -> 52
+  | (A, N3) -> 3 | (_, M3) -> 53
+  | (A, N4) -> 4 | (_, M4) -> 54
+  | (A, N5) -> 5 | (_, M5) -> 55
+  | (A, N6) -> 6 | (_, M6) -> 56
+  | (A, N7) -> 7 | (_, M7) -> 57
+  | (A, N8) -> 8 | (_, M8) -> 58
+  | (A, N9) -> 9 | (_, M9) -> 59
+  | _ -> 999 }
+main = out(f (A, N9)); out(f (B, M9)); out(f (A, M0)); f (B, N0)

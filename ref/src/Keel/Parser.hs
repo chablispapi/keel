@@ -19,6 +19,8 @@ import Data.Bits ((.&.))
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
 import Data.Char (chr)
+import Data.List (nub)
+import Data.Maybe (fromMaybe)
 import Data.Set qualified as S
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -1007,47 +1009,43 @@ patternP = do
       hasComma <- optSym SComma
       if hasComma then PPair p <$> rest else pure p
 
--- | Nested patterns to the core's flat cases (Wadler's match).
-match :: [String] -> [([Pat], Term)] -> Maybe Term -> P Term
-match [] rows d = case rows of
+-- | Nested patterns to the core's flat cases (Wadler's match, one column at a time). All the
+-- rows stay together: a column with constructors becomes one case, and each constructor's branch
+-- gets, in order, the rows that name it and the rows with a variable there. Splitting the rows
+-- into runs instead would copy what follows a run into each of its branches, doubling the code
+-- with every run.
+match :: [String] -> [([Pat], Term)] -> P Term
+match [] rows = case rows of
   (_, e) : _ -> pure e
-  [] -> maybe (failAt "empty case") pure d
-match (u : us) rows d = go (runs rows)
+  [] -> failAt "empty case"
+match (u : us) rows
+  | null rows = failAt "empty case"
+  | null cons && null pairs = match us (concatMap (row (const Nothing) 0) rows)
+  | null cons =
+      let (a, b) = (u ++ "_0", u ++ "_1")
+          pair p = case p of PPair q r -> Just [q, r]; _ -> Nothing
+       in LetPair a b (Var u) <$> match (a : b : us) (concatMap (row pair 2) rows)
+  | otherwise = do
+      alts <- mapM alt (nub (map fst cons))
+      rest <- if null vars then pure [] else (\e -> [("_", [], e)]) <$> match (u : us) vars
+      pure (Case (Var u) (alts ++ rest))
   where
-    go [] = maybe (failAt "empty case") pure d
-    go [r] = step r d
-    go (r : rest) = go rest >>= step r . Just
-    runs =
-      foldr
-        ( \x acc -> case acc of
-            (y : ys) : more | kind x == kind y -> (x : y : ys) : more
-            _ -> [x] : acc
-        )
-        []
-    kind (p : _, _) = case p of
-      PVar _ -> 0 :: Int
-      PCon _ _ -> 1
-      PPair _ _ -> 2
-    kind ([], _) = 3
-    step run d' = case run of
-      (PVar _ : _, _) : _ -> match us [(ps, bind x e) | (PVar x : ps, e) <- run] d'
-      (PPair _ _ : _, _) : _ ->
-        let (a, b) = (u ++ "_0", u ++ "_1")
-         in LetPair a b (Var u) <$> match (a : b : us) [(p : q : ps, e) | (PPair p q : ps, e) <- run] d'
-      _ -> do
-        let cs = foldr (\c acc -> c : filter (/= c) acc) [] [c | (PCon c _ : _, _) <- run]
-        alts <- mapM (alt d') cs
-        pure (Case (Var u) (alts ++ [("_", [], e) | Just e <- [d']]))
+    cons = [(c, length qs) | (PCon c qs : _, _) <- rows]
+    pairs = [() | (PPair _ _ : _, _) <- rows]
+    vars = [r | r@(PVar _ : _, _) <- rows]
+    alt c
+      | any (/= n) [m | (c', m) <- cons, c' == c] = failAt (c ++ ": patterns with different numbers of fields")
+      | otherwise = (c,fields,) <$> match (fields ++ us) (concatMap (row fieldsOf n) rows)
       where
-        alt d'' c = do
-          let rows' = [(qs, ps, e) | (PCon c' qs : ps, e) <- run, c' == c]
-              n = case rows' of
-                (qs, _, _) : _ -> length qs
-                [] -> 0
-              fields = [u ++ "_" ++ show j | j <- [0 .. n - 1]]
-          if any (\(qs, _, _) -> length qs /= n) rows'
-            then failAt (c ++ ": patterns with different numbers of fields")
-            else (c,fields,) <$> match (fields ++ us) [(qs ++ ps, e) | (qs, ps, e) <- rows'] d''
+        n = fromMaybe 0 (lookup c cons)
+        fields = [u ++ "_" ++ show j | j <- [0 .. n - 1]]
+        fieldsOf p = case p of PCon c' qs | c' == c -> Just qs; _ -> Nothing
+    -- A row without its first pattern: the patterns of the parts it takes apart, n wildcards
+    -- for a variable, or no row if it can't match.
+    row parts n r = case r of
+      (PVar x : ps, e) -> [(replicate n (PVar "_") ++ ps, bind x e)]
+      (p : ps, e) | Just qs <- parts p -> [(qs ++ ps, e)]
+      _ -> []
     bind "_" e = e
     bind x e = Let x (Var u) e
 
@@ -1241,7 +1239,7 @@ opExpr = located $ do
         PVar x -> pure (Let x e body)
         _ | Just t <- letTuple p e body -> pure t
           -- The name tells Keel.Check that a constructor missing here is a let's.
-          | otherwise -> Let "let%" e <$> match ["let%"] [([p], body)] Nothing
+          | otherwise -> Let "let%" e <$> match ["let%"] [([p], body)]
     -- let (a, b, c) = e: right-nested pairs, matching tuple expressions and types.
     letTuple (PPair (PVar x) (PVar y)) e b = Just (LetPair x y e b)
     letTuple (PPair (PVar x) q) e b = LetPair x "tup%" e <$> letTuple q (Var "tup%") b
@@ -1498,7 +1496,7 @@ atom = do
 
     nestedCase e alts = do
       rows <- mapM (either (\(p, b) -> pure ([p], b)) row) alts
-      Let "m%" e <$> match ["m%"] rows Nothing
+      Let "m%" e <$> match ["m%"] rows
     row (Left (x, d)) = pure ([PVar x], d)
     row (Right _) = failAt "literal patterns can't be mixed with nested patterns"
 

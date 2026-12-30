@@ -1,6 +1,7 @@
 # Lighter syntax: proposal (draft, 2026-12-30)
 
-Status: step 1 is in the compiler and in `surface.md`; steps 2 and 3 are not. The grammar was
+Status: step 1 and the matcher of step 3 are in the compiler and in `surface.md`; step 2 and guards
+are not. The grammar was
 prototyped in a scratch copy of `keelc` first ([Prototype](#prototype)).
 
 ## The problem
@@ -152,18 +153,22 @@ def use : T -> i64 =
 
 ### The matcher has to change first
 
-`match` in `Parser.hs` splits the alternatives into runs of the same kind (constructors, then
-variables, and so on) and copies what follows a run into each place that can fall through to it.
-Guards make alternating runs natural, and then the code doubles with each one:
+This is done. `match` in `Parser.hs` used to split the alternatives into runs of the same kind
+(constructors, then variables, and so on) and copy what follows a run into each place that can
+fall through to it. Nested patterns alone could already double the code with each run, and guards
+make alternating runs natural:
 
 | `A(n) if … -> …` then `_ if … -> …`, repeated | 2 times | 4 | 6 | 8 | 10 |
 |---|---|---|---|---|---|
 | copies of the last alternative, runs | 4 | 16 | 64 | 256 | 1024 |
 | copies, one `case` for all alternatives | 2 | 2 | 2 | 2 | 2 |
 
-So `match` should keep the alternatives together: one `case` per value, where each constructor's
+So `match` now keeps the alternatives together: one `case` per value, where each constructor's
 branch gets, in order, the alternatives that name it and those that start with a variable or `_`.
-An alternative that starts with `_` is still copied once per constructor named, as today.
+An alternative that starts with `_` is still copied once per constructor named, as before.
+
+This also accepts complete matches that the runs rejected as `NonExhaustive`, such as
+`{ (Some(x), Some(_)) -> … | (_, None) -> … | (None, _) -> … }`.
 
 ## What this doesn't fix
 

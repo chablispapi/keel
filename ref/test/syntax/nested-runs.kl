@@ -1,0 +1,22 @@
+-- Alternatives that switch between constructors, variables and _ : each value is matched by
+-- one case, so the last alternative isn't copied once per switch.
+
+data S = A(Option i64) | B(Option i64) | C
+
+def f : (S, S) -> i64 = \p. case p of
+  { (A(Some(x)), _) -> x
+  | (_, A(None)) -> 1000
+  | (A(None), B(y)) -> (case y of { Some(n) -> n +% 100 | None -> 100 })
+  | (B(Some(x)), s) -> x +% (case s of { C -> 1 | _ -> 2 })
+  | (other, C) -> (case other of { C -> 7 | _ -> 8 })
+  | _ -> 999 }
+
+-- A name bound in one alternative doesn't hide an outer one from the next.
+def outer : i64 -> (Option i64, Option i64) -> i64 = \x p. case p of
+  { (Some(x), Some(_)) -> x | (_, None) -> x | (None, _) -> x +% 1 }
+
+main =
+  out(f (A(Some(3)), C)); out(f (B(None), A(None))); out(f (A(None), B(Some(5))));
+  out(f (B(Some(10)), C)); out(f (B(Some(10)), B(None))); out(f (C, C)); out(f (A(None), C));
+  out(f (B(None), A(Some(1))));
+  out(outer 50 (Some(1), Some(2))); out(outer 50 (Some(1), None)); outer 50 (None, Some(2))

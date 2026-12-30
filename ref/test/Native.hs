@@ -17,7 +17,7 @@ import Cases (Expect (..))
 import Cases qualified
 import Control.Monad (forM, unless, (<=<))
 import Data.Char (isAlphaNum)
-import Data.List (isInfixOf, isPrefixOf, isSuffixOf, sort, stripPrefix)
+import Data.List (isInfixOf, isPrefixOf, isSuffixOf, sort, stripPrefix, tails)
 import Data.Map.Strict qualified as M
 import Data.Set qualified as S
 import GHC.Clock (getMonotonicTime)
@@ -324,6 +324,8 @@ exampleFiles =
   , ("../editors/claude-code/skills/keel/examples/collections.kl", (Just "2047", "3\n110\n"))
   , ("../editors/claude-code/skills/keel/examples/effects.kl", (Just "2", "25\n"))
   , ("test/syntax/nested.kl", (Just "9", "45\n7\n-1\n3\n103\n100\n3\n10\n2\n"))
+  , ("test/syntax/nested-runs.kl", (Just "51", "3\n1000\n105\n11\n12\n7\n8\n999\n1\n50\n"))
+  , ("test/syntax/nested-size.kl", (Just "999", "9\n59\n50\n"))
   , ("test/syntax/known-con.kl", (Just "12057", "1234"))
   , ("test/syntax/known-con-panic.kl", (Nothing, "78"))
   , ("test/syntax/tuples.kl", (Just "14", ""))
@@ -733,6 +735,16 @@ checkCompileError (path, expected) = do
     Left e | expected `isInfixOf` e -> []
     r -> ["FAIL " ++ path ++ ": " ++ either id (const "compiled") r]
 
+-- | The last alternative of nested-size.kl, 999, is in its parsed program at most twice.
+nestedSizeCheck :: IO [String]
+nestedSizeCheck =
+  loadModules path >>= \case
+    Left e -> pure ["FAIL " ++ path ++ ": " ++ show e]
+    Right (p, _) -> pure ["FAIL " ++ path ++ ": the last alternative is copied " ++ show n ++ " times" | let n = copies (show p), n > 2]
+  where
+    path = "test/syntax/nested-size.kl"
+    copies s = length (filter ("999" `isPrefixOf`) (tails s))
+
 checkModuleError :: (FilePath, String) -> IO [String]
 checkModuleError (path, expected) =
   loadModules path >>= \case
@@ -888,7 +900,7 @@ main = do
   let programs = concatMap snd corePrepared ++ loadedCases
       prepFails = concatMap fst corePrepared ++ concatMap fst loaded
   tPrep <- getMonotonicTime
-  modErrs <- concat <$> sequence [concat <$> mapM checkModuleError moduleErrors, concat <$> mapM checkCompileError compileErrors, lspChecks, testCommandChecks dir, selfhostChecks dir, selfhostCheckChecks dir, selfhostEvalChecks dir loadedMap, selfhostReplChecks dir, reuseChecks dir, codegenInvariantChecks]
+  modErrs <- concat <$> sequence [concat <$> mapM checkModuleError moduleErrors, concat <$> mapM checkCompileError compileErrors, nestedSizeCheck, lspChecks, testCommandChecks dir, selfhostChecks dir, selfhostCheckChecks dir, selfhostEvalChecks dir loadedMap, selfhostReplChecks dir, reuseChecks dir, codegenInvariantChecks]
   tSelf <- getMonotonicTime
   failures <- (\fs -> prepFails ++ modErrs ++ fs) . concat <$> forM (zip [0 :: Int ..] programs) (uncurry (runCase dir False))
   -- Representative examples with source positions: build them again with debug info (-g).
