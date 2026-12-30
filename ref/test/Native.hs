@@ -490,6 +490,29 @@ testCommandChecks dir = do
         )
       , (["test/testing/fail.kl", "-k", "pass"], ExitSuccess, ["passes: ok", "1 test passed"])
       , (["test/testing/interrupt.kl"], ExitSuccess, ["each interrupt counts: ok", "1 test passed"])
+      , -- Trials, shrinking to the simplest case, and replay, which prints the draws even if the test passes.
+        ( ["test/testing/property.kl", "--seed", "1"]
+        , ExitFailure 1
+        , [ "at most two busy polls: FAIL: false (trial 6, shrunk)"
+          , "  | drew 3"
+          , "  | drew 3"
+          , "  | drew 3"
+          , "  replay: keelc test test/testing/property.kl -k 'at most two busy polls' --replay c0000000c0000000c0000000"
+          , "fourth power: FAIL: panic: arithmetic overflow: 16777216 * 256 in u32 (trial 2, shrunk)"
+          , "  | drew 256"
+          , "  replay: keelc test test/testing/property.kl -k 'fourth power' --replay 4189374c"
+          , "reverse keeps the length: ok (100 trials)"
+          , "no byte above 199: FAIL: false (trial 2, shrunk)"
+          , "  replay: keelc test test/testing/property.kl -k 'no byte above 199' --replay c8"
+          , "not a property: ok"
+          , "3 of 5 tests failed (seed 1)"
+          ]
+        )
+      , ( ["test/testing/property.kl", "-k", "fourth power", "--replay", "4189374c"]
+        , ExitFailure 1
+        , ["fourth power: FAIL: panic: arithmetic overflow: 16777216 * 256 in u32", "  | drew 256", "1 of 1 test failed"]
+        )
+      , (["test/testing/property.kl", "-k", "busy", "--replay", "80000000"], ExitSuccess, ["at most two busy polls: ok", "  | drew 2", "1 test passed"])
       , (["../editors/claude-code/skills/keel/examples/effects.kl"], ExitSuccess, ["average of the samples: ok", "1 test passed"])
       ]
 

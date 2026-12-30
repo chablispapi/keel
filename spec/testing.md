@@ -1,7 +1,6 @@
-# Testing Keel programs: proposal (draft, 2026-12-30)
+# Testing Keel programs (2026-12-30)
 
-Status: step 1 done (2026-12-30; `surface.md`, Tests). Step 2 is a proposal, prototyped by hand
-([Prototype](#prototype)).
+Status: both steps done (2026-12-30; `surface.md`, Tests). The [prototype](#prototype) came first.
 
 ## The problem
 
@@ -13,7 +12,7 @@ the hard parts of a good test tool:
 - **A second opinion:** the evaluator and the native build must agree.
 - **Leak checks:** `KEEL_STATS=1` reports `live=0` when every heap block was freed.
 
-This proposal adds a `test` declaration, `keelc test`, and property tests with replay and
+This adds a `test` declaration, `keelc test`, and property tests with replay and
 shrinking. Keel Core doesn't change, so neither do the Lean proofs.
 
 ## Step 1: `test` and `keelc test` (done)
@@ -27,50 +26,37 @@ shrinking. Keel Core doesn't change, so neither do the Lean proofs.
 - **Both engines run every test,** those that use files, the network or threads too, as keelc's own
   suite does. (The draft ran those only natively.) A disagreement is reported as a keelc bug,
   unless the test depends on timing or the network.
-- **No time limit yet:** a test that loops hangs the run. Its name is the last one printed.
+- **A run may take 10 s** in each engine. A longer one is reported as a failure, and isn't shrunk.
 
-## Step 2: property tests
+## Step 2: property tests (done)
 
-`std.test`, an ordinary Keel module:
+`surface.md` describes `std.test`, an ordinary Keel module, and the options. How it works:
 
 ```
 effect Gen { draw : u32 => u32 }     -- draw(n): below n; draw(0): any u32
 
-def property : forall 'e. (Unit ->{Gen, 'e} Bool) -> Unit ->{Input, Panic, 'e} Bool
+def property : forall 'e. (Unit ->{Gen, 'e} Bool) -> Unit ->{Input, IO, Diverge, Panic, 'e} Bool
 ```
-
-```
-import std.test
-
-test "wait survives a slow device" = property (\u.
-  (handle wait 0 with MMIO
-    { read8 addr -> if draw(4) == 3 then 0 else 32    -- busy one time in four
-    | read32 addr -> 0
-    | write8 w -> ()
-    | write32 w -> () }) < 3) ()
-```
-
-The mock draws its answers, so one test covers a device that is busy, slow or returns garbage.
-Bigger generators (a list, one of several values) are functions that perform `Gen`.
 
 **Random draws are input.** `property` handles `draw` by reading four bytes with `getc`; past the
 end of input they are 0. The program is therefore a function of its input bytes, the *tape*, and
-keelc does the rest from outside:
+keelc does the rest from outside (`runTest` in `app/keelc.hs`):
 
-- **Repeating:** a test whose own effects include `Input` runs on 100 random tapes (`--trials N`).
-  Any other test runs once. Nothing in the compiler knows about `Gen`.
-- **Shrinking:** after a failure, keelc looks for a simpler tape that still fails: first the
-  shortest prefix, then each word made smaller by binary search, until nothing changes.
-- **Replay:** a failure prints its tape, and `--replay TAPE` with `-k` runs exactly that case.
+- **Repeating:** the first tape is empty, so every draw is 0. If that run doesn't look at the tape,
+  no other tape can change it, and the test runs once. Otherwise it runs on random tapes, trial n's
+  about n draws long. (The draft decided from the test's effects; this needs no compiler support.)
+- **Showing the draws:** `property` prints each one, `drew 3`, and a test's output is shown only when
+  it fails or is replayed. That is why its type has `IO` and `Diverge`. It also makes the comparison
+  of the two engines cover the draws. Draws past the end of the tape aren't printed, so a loop that
+  draws for ever can't fill the disk.
+- **Shrinking:** after a failure, keelc looks for a simpler tape that still fails: the shortest
+  prefix, then without each draw, then each draw made smaller by binary search, until nothing
+  changes or 30 s have passed. A test that prints no `drew` read the input itself, and shrinks byte
+  by byte. Shrinking a property's bytes one at a time gave 257 where 256 is the least that fails.
+- **Replay:** a failure prints the command that runs exactly that case.
 
-```
-wait survives a slow device: FAIL: false (trial 56, shrunk)
-      drew: 3 3 3
-      replay: keelc test uart.kl -k "wait survives" --replay c0000000c0000000c0000000
-```
-
-Trials and shrinking run natively, for speed; the evaluator then checks the shrunk case, or the
-last trial if all passed. The seed is random and printed, and `--seed N` fixes it.
+The evaluator runs the first trial, and the shrunk failure or the last trial. The others run
+natively, for speed.
 
 **Two rules for generators,** both learned from the prototype:
 
@@ -78,7 +64,7 @@ last trial if all passed. The seed is random and printed, and `--seed N` fixes i
   always gives a smaller draw. With `word % n`, halving a word gives an unrelated draw, and binary
   search gets lost.
 - **0 is the simplest case.** Shrinking moves toward 0, so 0 should mean "nothing went wrong":
-  write `if draw(4) == 3 then busy`, not `== 0`. This goes in the skill.
+  write `if draw(4) == 3 then busy`, not `== 0`.
 
 ## Why not a runner written in Keel
 
@@ -101,16 +87,6 @@ Both results are minimal: three busy polls, and the first `x` that overflows. Fi
 shrinking took at most 1.5 s, about 5 ms per run. Every run that didn't panic ended with
 `live=0`.
 
-The type of `property` above was accepted as written. Reading the tape from `--replay` was not
-prototyped.
-
-## What step 2 changes
-
-1. **`app/keelc.hs`:** tapes, shrinking, `--trials`, `--seed` and `--replay`. A tape follows the
-   test's number on input.
-2. **`std/test.kl`:** `Gen` and `property`.
-3. **Docs:** `surface.md` and the skill.
-
 ## Deferred
 
 - **State local to a handler.** A mock keeps state in a `cell` today. That works, but a cell is
@@ -132,5 +108,5 @@ prototyped.
 
 - Step 1: `test/testing/`, with keelc's exact reports (`testCommandChecks` in `test/Native.hs`);
   `selfhost/reject/test-*.kl`, on which both checkers agree; and the parser comparison.
-- Step 2: the two prototype tests, with fixed seeds, must shrink to `[3, 3, 3]` and `[256]`, and a
-  replayed tape must give the same outcome in the evaluator and natively.
+- Step 2: `test/testing/property.kl` with a fixed seed: the two prototype tests must shrink to
+  `[3, 3, 3]` and `[256]`, and replaying gives the same outcome in both engines.

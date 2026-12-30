@@ -21,7 +21,9 @@ page; when they disagree, the compiler is right (and this page needs fixing).
 4. `keelc test FILE.kl` runs the file's tests, `test "name" = <Bool expression>`, both ways and
    checks for leaks. Write one for each function worth checking, instead of a `main` that
    prints: `test "area" = area (Rect(3, 4)) == 12`. A file with tests needs no `main`. `-k TEXT`
-   runs those whose name contains TEXT.
+   runs those whose name contains TEXT. To try many random cases, `import std.test` and write
+   `test "name" = property (\u. let n = draw(100) in <Bool>) ()`: `draw(n)` is a `u32` below `n`,
+   and keelc shrinks a failure and prints a `--replay` command for it.
 
 `keelc` is the one on `PATH`, which is also what the language server runs. Its source is the
 Keel repository, called **the repo** below: this file lives at
@@ -157,6 +159,7 @@ Each of these has tripped up someone who had the spec open:
 | `post(rx, m)` with `m` a variable, or `post` in a function `main` calls | `m is a Rx constructor written out there`, or `only def interrupt, and what it calls, posts to a queue` | `post(rx, Byte(b))`, in the handler's side only |
 | a `forall 'e` function that handles `Log` around a `'e` argument, called with a `Log`-performing function | `quiet handles Log around code with effect 'e, and here 'e has Log` | handle the argument's `Log` before passing it: `quiet (\u. handle … with Log { … })` |
 | `test "reads" = sample(1) == 2` with `effect Sensor { sample : … }` | `test "reads" performs {Sensor}` | handle it in the test: `(handle … with Sensor { sample i -> … }) == 2` |
+| a mock in a `property` that retries on 0: `if draw(4) == 0 then busy else ready` | `no result after 10 s (trial 1, on empty input: every draw is 0)` | let 0 be the simplest case: `if draw(4) == 3 then busy else ready` |
 | `effect E { op : Unit => (Unit ->{E} i64) }`, or the same through data or another effect | `E's operations pass a function that may perform E` | pass plain data through the operation, or a function that performs only other effects |
 | a helper called from `def interrupt` without `!Recurse` | `def interrupt is !Recurse, but it calls a function that may recurse` | give the helper `!Recurse` too: `Unit ->{MMIO, !Alloc, !Recurse} Unit` |
 | `n * fact (n - 1)` in a `!Recurse` def | `def fact is !Recurse, but it refers to fact, in its own recursive group, other than as a self tail call` | an accumulator, so the call is the last thing: `go (n - 1) (acc * n)` |

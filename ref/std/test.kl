@@ -1,0 +1,26 @@
+-- Property tests: a test that draws random values, which keelc test runs many times, shrinks to
+-- a simple failing case and replays.
+--
+--   import std.test
+--   test "reverse twice" = property (\u.
+--     let n = draw(100) as i64 in …) ()
+--
+-- draw(n) is below n, and draw(0) is any u32. 0 is the simplest value, and shrinking moves
+-- toward it: write a mock that fails one time in four as `if draw(4) == 3 then fail else work`.
+-- A generator of anything bigger is a function that performs Gen.
+
+effect Gen { draw : u32 => u32 }
+
+-- Draws are read from input, four bytes each, most significant first. Past its end they are 0,
+-- and aren't printed: a loop that draws for ever prints no more than its input.
+def property : forall 'e. (Unit ->{Gen, 'e} Bool) -> Unit ->{Input, IO, Diverge, Panic, 'e} Bool =
+  \f u. handle f () with Gen { draw n ->
+    let c = getc() in
+    if c < 0 then 0 else
+      -- Scaled, not a remainder, so a smaller word is never a bigger draw.
+      let w = ((c as u64) lsl 24) lor (byte () lsl 16) lor (byte () lsl 8) lor byte () in
+      let v = (if n == 0 then w else (w *% (n as u64)) lsr 32) as u32 in
+      print "drew "; printU64 (v as u64); putc('\n'); v }
+
+private def byte : Unit ->{Input} u64 =
+  \u. let c = getc() in if c < 0 then 0 else c as u64

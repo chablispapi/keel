@@ -269,7 +269,43 @@ baud divisor: FAIL: panic: arithmetic overflow: 4294967295 + 1 in u32
 What a failed test printed follows it, after `  | `. A test may leave unhandled what `main` may
 (`spec/core.md` §2.2), but device operations panic when nothing handles them, so give the test a
 mock (`ref/test/testing/pass.kl`). Two tests in a file can't share a name, and a program with
-tests can't declare its own `getc`, which the test runner uses.
+tests can't declare its own `getc`, which the test runner uses. A run that takes more than 10 s in
+either engine fails.
+
+### Property tests
+
+```
+import std.test
+
+test "at most two busy polls" = property (\u.
+  (handle wait 0 with MMIO
+    { read8 addr -> if draw(4) == 3 then 0 else 32    -- busy one time in four
+    | read32 addr -> 0
+    | write8 w -> ()
+    | write32 w -> () }) < 3) ()
+```
+
+`std.test` has `effect Gen { draw : u32 => u32 }`, where `draw(n)` is below `n` and `draw(0)` is any
+`u32`, and `property`, which handles it. A generator of anything bigger is a function that performs
+`Gen`. keelc runs a property 100 times (`--trials N`), shrinks the first failure to a simpler one,
+and prints the values drawn and the command that repeats it:
+
+```
+at most two busy polls: FAIL: false (trial 6, shrunk)
+  | drew 3
+  | drew 3
+  | drew 3
+  replay: keelc test uart.kl -k 'at most two busy polls' --replay c0000000c0000000c0000000
+1 of 1 test failed (seed 1)
+```
+
+Shrinking moves draws toward 0, and in the first trial every draw is 0, so let 0 mean the simplest
+case: `if draw(4) == 3 then busy`, not `== 0`, which here would poll for ever. The seed is new each
+time unless `--seed N` gives it.
+
+A draw is four bytes of input, and past the end of input (at most 1 KiB) draws are 0 and aren't
+printed. So a test that reads input itself, such as a parser with `getc`, gets random bytes in the
+same way, and `--replay HEX` gives it those bytes. A test whose first run reads no input runs once.
 
 ## The prelude
 
@@ -306,6 +342,7 @@ other: `import std.map`, then `map.insert`.
 | `std.loop` | an event loop: `run init step` drives a pure `step : s -> Event -> (s, List Command)`. Events: `Start`, `Listening`, `Accepted`, `Connected`, `Failed`, `Received`, `Closed`, `Timer`; commands: `Listen`, `Connect`, `Send`, `Close`, `After`, `Stop`; `ipv4 127 0 0 1` (effect `Net`; `examples/echo.kl`, `examples/timers.kl`) |
 | `std.string` | for `Array u8`: `compare`, `equal`, `concat`, `fromInt`, `fromFloat`, `parseInt` (`Option i64`), `split`, `lines`, `join`, `isDigit`, `isSpace`, `isAlpha`. The ones that walk the bytes have `Diverge` and `Panic` |
 | `std.float` | `f64`: `sqrt`, `abs`, `min`, `max`, `isNaN`, `infinity`, `nan`, `toBits`, `fromBits`; `exp`, `log`, `pow`, `sin`, `cos`, `floor` (hosted targets) |
+| `std.test` | property tests: `property`, and `draw` (effect `Gen`); see [Property tests](#property-tests) |
 | `std.par` | pure structured parallelism: `both` (fork-join pair), `map` (parallel `Array` map), `reduce` (parallel associative fold over an `Array`) |
 | `std.thread` | OS threads and linear channels (effect `Thread`, hosted targets): `spawn`, `join`, `channel`, `send`, `close`, `recv` |
 
