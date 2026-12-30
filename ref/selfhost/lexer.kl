@@ -26,7 +26,7 @@ def lexBytes : Array u8 -> i64 -> i64 ->{Diverge, Panic} List Token =
 
 private def lexAt : Array u8 -> i64 -> i64 -> i64 -> i64 ->{Diverge, Panic} List Token =
   \buf n i line col.
-    if i >= n then Cons(At(line, col, End), box Nil)
+    if i >= n then Cons(At(line, col, End), Nil)
     else
       let c = arrayGet buf i in
       let next = i + 1 in
@@ -51,10 +51,10 @@ private def lexAt : Array u8 -> i64 -> i64 -> i64 -> i64 ->{Diverge, Panic} List
       else stop line col "unexpected character"
 
 private def emitB : Array u8 -> i64 -> i64 -> i64 -> Tok -> i64 -> i64 ->{Diverge, Panic} List Token =
-  \buf n line col t next width. Cons(At(line, col, t), box (lexAt buf n next line (col + width)))
+  \buf n line col t next width. Cons(At(line, col, t), lexAt buf n next line (col + width))
 
 private def stop : i64 -> i64 -> Array u8 -> List Token =
-  \line col msg. Cons(At(line, col, Error(msg)), box Nil)
+  \line col msg. Cons(At(line, col, Error(msg)), Nil)
 
 -- {- … -}, nested; (sl, sc) is where it started.
 private def blockB : Array u8 -> i64 -> i64 -> i64 -> i64 -> i64 -> i64 -> i64 ->{Diverge, Panic} List Token =
@@ -163,13 +163,13 @@ private def strB : Array u8 -> i64 -> i64 -> List u8 -> i64 -> i64 -> i64 -> i64
       let c = arrayGet buf i in
       let next = i + 1 in
       case c of
-        { '"' -> Cons(At(sl, sc, Str(bytes.fromList (reverse acc))), box (lexAt buf n next line (col + 1)))
+        { '"' -> Cons(At(sl, sc, Str(bytes.fromList (reverse acc))), lexAt buf n next line (col + 1))
         | '\n' -> stop sl sc "unterminated string"
         | '\\' ->
             (case escapeB buf n next of
               { BadEscape -> stop line col "bad escape"
-              | Esc(b, more, w) -> strB buf n more (Cons(b, box acc)) line (col + 1 + w) sl sc })
-        | _ -> strB buf n next (Cons(c, box acc)) line (col + 1) sl sc }
+              | Esc(b, more, w) -> strB buf n more (Cons(b, acc)) line (col + 1 + w) sl sc })
+        | _ -> strB buf n next (Cons(c, acc)) line (col + 1) sl sc }
 
 -- ponytail: \n \t \r \\ \" \' and ASCII codes (\65, \x41); Haskell's \NUL names, \& and
 -- string gaps are left out, and so are codes above 127.
@@ -230,7 +230,7 @@ private def scanOp : Array u8 -> i64 -> i64 ->{Diverge, Panic} i64 =
   \buf n i. if i < n && isOpChar (arrayGet buf i) then scanOp buf n (i + 1) else i
 
 private def memberB : Array u8 -> List (Array u8) ->{Diverge} Bool =
-  \w ws. case ws of { Nil -> false | Cons(k, rest) -> bytes.equal w k || memberB w (unbox rest) }
+  \w ws. case ws of { Nil -> false | Cons(k, rest) -> bytes.equal w k || memberB w rest }
 
 private def isKeyword : Array u8 ->{Diverge, Panic} Bool =
   \w. memberB w (string.split ' ' "data linear codata effect def main forall let in var if then else case of cocase handle with box unbox true false mut Box Unit Bool Free Lin bitdata land lor lxor lsl lsr as import private cell")

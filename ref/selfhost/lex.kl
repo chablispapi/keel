@@ -33,6 +33,6 @@ def showAll : List Token -> i64 ->{IO, Diverge, Panic} i64 =
     | Cons(t, rest) -> case t of
         { At(line, col, k) ->
             printInt line; putc(':'); printInt col; putc(' '); showTok k; putc('\n');
-            showAll (unbox rest) (n + 1) } }
+            showAll rest (n + 1) } }
 
 main = showAll (lex (readAll ()) 1 1) 0

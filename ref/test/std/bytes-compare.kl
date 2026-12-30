@@ -4,15 +4,10 @@
 -- (High bytes are built directly: in a literal, an escape above 127 is a code point.)
 import std.bytes
 
-def high : u8 -> Array u8 = \b. bytes.fromList (Cons(b, box Nil))
+def high : u8 -> Array u8 = \b. bytes.fromList (Cons(b, Nil))
 
 def samples : Unit ->{Diverge, Panic} List (Array u8) = \u.
-  Cons("", box Cons("a", box Cons("b", box Cons("abcdefgh", box Cons("abcdefgi", box
-  Cons("abcdefg", box Cons("abcdefghi", box Cons("bbcdefgh", box Cons("abcdxfgh", box
-  Cons("abcdefghabcdefgh", box Cons("abcdefghabcdefgx", box Cons("abcdefghabcdefg", box
-  Cons("identifier_1999", box Cons("identifier_2000", box Cons("identifier_", box
-  Cons(bytes.append (high 200) "abc", box Cons("\127abc", box Cons(bytes.append "abcdefgh" (high 255), box Cons("abcdefgh\001", box
-  Nil)))))))))))))))))))
+  Cons("", Cons("a", Cons("b", Cons("abcdefgh", Cons("abcdefgi", Cons("abcdefg", Cons("abcdefghi", Cons("bbcdefgh", Cons("abcdxfgh", Cons("abcdefghabcdefgh", Cons("abcdefghabcdefgx", Cons("abcdefghabcdefg", Cons("identifier_1999", Cons("identifier_2000", Cons("identifier_", Cons(bytes.append (high 200) "abc", Cons("\127abc", Cons(bytes.append "abcdefgh" (high 255), Cons("abcdefgh\001", Nil)))))))))))))))))))
 
 -- Byte order on lists, the reference.
 def listCompare : List u8 -> List u8 -> Ordering =
@@ -20,7 +15,7 @@ def listCompare : List u8 -> List u8 -> Ordering =
     { Nil -> case b of { Nil -> Equal | Cons(y, ys) -> Less }
     | Cons(x, xs) -> case b of
         { Nil -> Greater
-        | Cons(y, ys) -> if x < y then Less else if y < x then Greater else listCompare (unbox xs) (unbox ys) } }
+        | Cons(y, ys) -> if x < y then Less else if y < x then Greater else listCompare xs ys } }
 
 def ord : Ordering -> i64 = \o. case o of { Less -> -1 | Equal -> 0 | Greater -> 1 }
 
@@ -32,9 +27,9 @@ def against : Array u8 -> List (Array u8) -> (i64, i64) ->{Diverge, Panic} (i64,
         let s = ord (listCompare (bytes.toList x) (bytes.toList y)) in
         let b = ord (bytes.compare x y) in
         let (bad, less) = acc in
-        against x (unbox rest) ((if s == b then bad else bad +% 1), (if s < 0 then less +% 1 else less)) }
+        against x rest ((if s == b then bad else bad +% 1), (if s < 0 then less +% 1 else less)) }
 
 def all : List (Array u8) -> List (Array u8) -> (i64, i64) ->{Diverge, Panic} (i64, i64) =
-  \xs ys acc. case xs of { Nil -> acc | Cons(x, rest) -> all (unbox rest) ys (against x ys acc) }
+  \xs ys acc. case xs of { Nil -> acc | Cons(x, rest) -> all rest ys (against x ys acc) }
 
 main = let ss = samples () in all ss ss (0, 0)

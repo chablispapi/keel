@@ -9,12 +9,12 @@
 def fromList : List u8 -> Array u8 = \l. pushAll arrayEmpty l
 
 private def pushAll : Array u8 -> List u8 -> Array u8 =
-  \xs l. case l of { Nil -> xs | Cons(x, rest) -> pushAll (arrayPush xs x) (unbox rest) }
+  \xs l. case l of { Nil -> xs | Cons(x, rest) -> pushAll (arrayPush xs x) rest }
 
 def toList : Array u8 ->{Diverge, Panic} List u8 = \xs. toListFrom (arrayLength xs) xs Nil
 
 private def toListFrom : i64 -> Array u8 -> List u8 ->{Diverge, Panic} List u8 =
-  \i xs acc. if i == 0 then acc else toListFrom (i - 1) xs (Cons(arrayGet xs (i - 1), box acc))
+  \i xs acc. if i == 0 then acc else toListFrom (i - 1) xs (Cons(arrayGet xs (i - 1), acc))
 
 def length : Array u8 -> i64 = \xs. arrayLength xs
 

@@ -1,7 +1,8 @@
 # Lighter syntax: proposal (draft, 2026-12-30)
 
-Status: steps 1 and 3 are in the compiler and in `surface.md`; step 2 is not. The grammar was
-prototyped in a scratch copy of `keelc` first ([Prototype](#prototype)).
+Status: steps 1 and 3, and `List` without `Box`, are in the compiler and in `surface.md`;
+`[a, b]` and `::` are not. The grammar was prototyped in a scratch copy of `keelc` first
+([Prototype](#prototype)).
 
 ## The problem
 
@@ -181,19 +182,19 @@ language change. That is a separate cleanup.
 
 ## Migration
 
-Step 1 needs none. For step 2, everything moves in one commit, since the prelude has one `List`:
+Step 1 needed none. For step 2, everything moved in one commit, since the prelude has one `List`:
 
-1. A throwaway script makes the two rewrites above, which are most of the work: it drops `box`
-   from the last field of `Cons`, and `unbox` from a variable bound there.
-2. `keelc check` finds the rest: code that passes a tail on as a `Box (List a)`.
-3. Eleven files declare their own `List` with a `Box`. They stay valid as they are. Those that
-   exist to test explicit boxes keep them.
+1. A throwaway build of `keelc` listed every `box` and `unbox` whose contents are a `List`, by
+   type, and a script removed them (2,282) and wrote `List t` for `Box (List t)` in types.
+2. Eleven files declare their own `List` with a `Box`. They stay valid and as they were.
 
-The conversion shouldn't change generated code: compare `keelc asm` before and after for each
-example.
+`keelc check` says the same about every file as before, effects included. The generated code needed
+a fix first: a box that `keelc` added was unwrapped where its branch starts, which held a second
+reference, while `unbox` in the source stands where the value is used. The optimizer now moves the
+first to the second, so written and added boxes compile to the same code.
 
-A program outside the repository gets `expected Box …, got List …` at each place to fix. The
-message should add: `a list's tail needs no unbox`.
+A program outside the repository gets a `Mismatch` between `Box …` and `List …` at each place to
+fix.
 
 ## Prototype
 

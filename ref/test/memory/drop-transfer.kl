@@ -6,13 +6,13 @@ data Tree = Leaf(i64) | Node(Box Tree, Box Tree)
 data Tok = Tok(List i64, i32)
 
 def mkList : i64 -> List i64 ->{Panic, Diverge} List i64 =
-  \n acc. if n == 0 then acc else mkList (n - 1) (Cons(n, box acc))
+  \n acc. if n == 0 then acc else mkList (n - 1) (Cons(n, acc))
 
 def mkNested : i64 -> List (List i64) ->{Panic, Diverge} List (List i64) =
-  \n acc. if n == 0 then acc else mkNested (n - 1) (Cons(Cons(n, box Nil), box acc))
+  \n acc. if n == 0 then acc else mkNested (n - 1) (Cons(Cons(n, Nil), acc))
 
 def sumList : List i64 -> i64 ->{Panic} i64 =
-  \xs acc. case xs of { Nil -> acc | Cons(x, rest) -> sumList (unbox rest) (acc + x) }
+  \xs acc. case xs of { Nil -> acc | Cons(x, rest) -> sumList rest (acc + x) }
 
 -- Owns both lists in the pair and transfers both fields on Drop (LetPair, mask = 3).
 def swapPairs : (List i64, List i64) -> (List i64, List i64) =
@@ -29,7 +29,7 @@ def mkTree : i64 ->{Panic, Diverge} Tree =
 
 def flatten : Tree -> List i64 -> List i64 =
   \t acc. case t of {
-    Leaf(v) -> Cons(v, box acc)
+    Leaf(v) -> Cons(v, acc)
   | Node(l, r) -> flatten (unbox l) (flatten (unbox r) acc)
   }
 
@@ -39,10 +39,10 @@ def headOwned : List (List i64) -> List i64 =
 
 -- Immortal parent transfer: consumes a static constant string/list tail.
 def tailOwned : List u8 -> List u8 =
-  \xs. case xs of { Nil -> Nil | Cons(_, rest) -> unbox rest }
+  \xs. case xs of { Nil -> Nil | Cons(_, rest) -> rest }
 
 def sumBytes : List u8 -> i64 ->{Panic} i64 =
-  \xs acc. case xs of { Nil -> acc | Cons(b, rest) -> sumBytes (unbox rest) (acc + (b as i64)) }
+  \xs acc. case xs of { Nil -> acc | Cons(b, rest) -> sumBytes rest (acc + (b as i64)) }
 
 def work : i64 ->{IO, Panic, Diverge} i64 =
   \n.
@@ -70,7 +70,7 @@ def work : i64 ->{IO, Panic, Diverge} i64 =
     let h3 = headOwned nestedShared in
     let partialRes = sumList h1 0 + sumList h2 0 + sumList h3 0 in
     -- Immortal static block transfer
-    let immRes = sumBytes (tailOwned (Cons(107, box Cons(101, box Cons(101, box Cons(108, box Nil)))))) 0 in
+    let immRes = sumBytes (tailOwned (Cons(107, Cons(101, Cons(101, Cons(108, Nil)))))) 0 in
     let total = pairRes + tokRes + treeRes + partialRes + immRes in
     out(total);
     total

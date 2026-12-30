@@ -38,7 +38,7 @@ yet: output goes nowhere, and when `main` returns or the program panics, the cor
 A file is a list of declarations followed by `main = expression`. Comments are `-- …` and `{- … -}`.
 
 ```
-[linear] data List a = Nil | Cons(a, Box (List a))
+[linear] data List a = Nil | Cons(a, List a)
 [linear] data Tree a = Leaf | Node(Tree a, a, Tree a)  -- recursive fields are boxed for you
 [linear] record Point a { x : a, y : a }               -- one constructor, named fields
 codata Ord a { lt : a -> a -> Bool }
@@ -62,8 +62,9 @@ formedness rule 2, `InfiniteSize`) is put in a `Box` for you: `Node(Tree a, a, T
 is `Node(Box (Tree a), a, Box (Tree a))` in Core. `Node(l, v, r)` boxes the trees when it
 builds one, and a pattern `Node(l, v, r)` binds `l` and `r` to the trees, not boxes. This also
 covers mutual recursion and recursion through a type argument (`Link(i64, Option Chain)` boxes
-the whole `Option Chain`). A field that says `Box` is left alone, so `List` and other code
-written with explicit boxes means the same as before. Box is free at run time (`spec/memory.md`).
+the whole `Option Chain`). A field that says `Box` is left alone: code
+written with explicit boxes builds and matches them with `box` and `unbox`, and compiles to the
+same thing. Box is free at run time (`spec/memory.md`).
 
 **Records.** `record R a { f : τ, … }` declares `data R a = R(τ, …)` and names its fields.
 `R { f = e, … }` builds one, with every field written once in any order and evaluated in the
@@ -168,7 +169,7 @@ integer before Keel Core (`test/assurance/ranges.kl`).
 | `handle e with MMIO { read a -> e \| write w -> e }` | handler |
 | `read8(4)`, `out(x)`, `putc(c)` | performing an operation (`out` prints a number and a newline, `putc` one byte, `putBytes(s)` an `Array u8`) |
 | `getc ()` | read one byte of input (effect `Input`): `0`–`255`, or `-1` at the end |
-| `Cons(1, box Nil)`, `box e`, `unbox e`, `(a, b)` | constructors, boxes, pairs; `(a, b, c)` is `(a, (b, c))`, in types and `case` patterns too |
+| `Cons(1, Nil)`, `box e`, `unbox e`, `(a, b)` | constructors, boxes, pairs; `(a, b, c)` is `(a, (b, c))`, in types and `case` patterns too |
 | `g None (Some(4))`, `Nil[i64]` | a constructor's fields `(…)` and type arguments `[…]` follow its name (or the `]`) with no space. With a space, a parenthesis is the next argument, as after any name: `g None (Some(4))` passes `g` two arguments, and `Some (4)` is an error. In a pattern, `Some (x)` is a parse error |
 | `42`, `250u8`, `0x1000_0000`, `-5`, `true`, `()` | literals (width inferred unless suffixed; `_` separates digits) |
 | `1.5`, `2.0`, `1e-30`, `-6.5e3` | `f64` literals: a point or an exponent (an integer literal is never an `f64`) |
@@ -252,7 +253,7 @@ argument. `ref/examples/project/` is an example with nested modules and private 
 
 ```
 test "length of append" =
-  length (append (Cons(1, box Nil)) (Cons(2, box Nil))) == 2
+  length (append (Cons(1, Nil)) (Cons(2, Nil))) == 2
 ```
 
 A test is a name and a `Bool`. `keelc test [FILE.kl] [-k TEXT]` runs the tests of that file (or of
@@ -317,7 +318,7 @@ Every program starts with the declarations in `ref/src/Keel/Prelude.hs`, written
 
 | Name | What it is |
 |---|---|
-| `List a` | `Nil \| Cons(a, Box (List a))` |
+| `List a` | `Nil \| Cons(a, List a)` |
 | `map`, `foldl` | the usual, effect-polymorphic in the function argument |
 | `length`, `append`, `reverse` | list utilities |
 | `print`, `println` | print an `Array u8`, such as a string literal (`println` adds a newline) |
@@ -359,7 +360,7 @@ def count : List (Array u8) -> map.Map (Array u8) i64 ->{Diverge, Panic} map.Map
     { Nil -> m
     | Cons(w, rest) ->
         let n = case map.lookup string.compare w m of { None -> 0 | Some(k) -> k } in
-        count (unbox rest) (map.insert string.compare w (n + 1) m) }
+        count rest (map.insert string.compare w (n + 1) m) }
 ```
 
 `examples/words.kl` counts the words on stdin this way. Keys and values are `Free`

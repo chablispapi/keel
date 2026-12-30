@@ -185,7 +185,7 @@ def internCStr : EmitSt -> Array u8 -> (i64, EmitSt) =
         { Some(id) -> (id, EmitSt(arr, ns, sm, sl, p, st))
         | None ->
             let withNul = arrayPush s 0u8 in
-            (ns, EmitSt(arr, ns +% 1, map.insert nCmp s ns sm, Cons((ns, withNul), box sl), p, st)) } }
+            (ns, EmitSt(arr, ns +% 1, map.insert nCmp s ns sm, Cons((ns, withNul), sl), p, st)) } }
 
 def internLit : EmitSt -> Array u8 ->{Diverge} (i64, EmitSt) =
   \es s. internCStr es s
@@ -227,7 +227,7 @@ private def emitNegChunks : EmitSt -> u32 -> u32 -> u32 -> u32 -> u32 -> Bool ->
 
 -- Panic branch stubs (±1 MiB conditional branch reach -> local b _keel_panic_* at function end)
 private def lookupStub : i64 -> List (i64, i64) -> Option i64 =
-  \t ss. case ss of { Nil -> None | Cons(p, r) -> let (k, v) = p in if k == t then Some(v) else lookupStub t (unbox r) }
+  \t ss. case ss of { Nil -> None | Cons(p, r) -> let (k, v) = p in if k == t then Some(v) else lookupStub t r }
 
 def stubTarget : EmitSt -> i64 -> (i64, EmitSt) =
   \es target.
@@ -235,7 +235,7 @@ def stubTarget : EmitSt -> i64 -> (i64, EmitSt) =
       case es of
         { EmitSt(arr, ns, sm, sl, p, stubs) -> case lookupStub target stubs of
             { Some(l) -> (l, EmitSt(arr, ns, sm, sl, p, stubs))
-            | None -> (ns, EmitSt(arr, ns +% 1, sm, sl, p, Cons((target, ns), box stubs))) } }
+            | None -> (ns, EmitSt(arr, ns +% 1, sm, sl, p, Cons((target, ns), stubs))) } }
     else (target, es)
 
 def eJumpCond : EmitSt -> u32 -> i64 -> EmitSt =
@@ -1050,16 +1050,16 @@ private def storeCArgs : EmitSt -> List CArg -> i64 -> EmitSt =
         let es1 = case a of
           { CReg(reg) -> ei es (AStrImm(0u32, reg, 31u32, 8 *% i))
           | CImm(v) -> ei (eMovImm es 17u32 v) (AStrImm(0u32, 17u32, 31u32, 8 *% i)) } in
-        storeCArgs es1 (unbox r) (i +% 1) }
+        storeCArgs es1 r (i +% 1) }
 
 private def loadCArgs : EmitSt -> List CArg -> i64 -> EmitSt =
   \es args i. case args of
     { Nil -> es
-    | Cons(_, r) -> loadCArgs (ei es (ALdrImm(0u32, i as u32, 31u32, 8 *% i))) (unbox r) (i +% 1) }
+    | Cons(_, r) -> loadCArgs (ei es (ALdrImm(0u32, i as u32, 31u32, 8 *% i))) r (i +% 1) }
 
-private def c1 : CArg -> List CArg = \a. Cons(a, box Nil)
-private def c2 : CArg -> CArg -> List CArg = \a b. Cons(a, box Cons(b, box Nil))
-private def c4 : CArg -> CArg -> CArg -> CArg -> List CArg = \a b c d. Cons(a, box Cons(b, box Cons(c, box Cons(d, box Nil))))
+private def c1 : CArg -> List CArg = \a. Cons(a, Nil)
+private def c2 : CArg -> CArg -> List CArg = \a b. Cons(a, Cons(b, Nil))
+private def c4 : CArg -> CArg -> CArg -> CArg -> List CArg = \a b c d. Cons(a, Cons(b, Cons(c, Cons(d, Nil))))
 
 private def emitDupMt : EmitSt -> EmitSt =
   \es0.

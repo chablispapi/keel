@@ -52,14 +52,14 @@ import sym
 def eq : u32 -> u32 -> Bool = \a b. a == b
 
 def elem : u32 -> List u32 -> Bool =
-  \x xs. case xs of { Nil -> false | Cons(y, rest) -> if eq x y then true else elem x (unbox rest) }
+  \x xs. case xs of { Nil -> false | Cons(y, rest) -> if eq x y then true else elem x rest }
 
 -- Sets of names are sorted lists without repeats (effects print in this order).
 def sInsert : u32 -> List u32 -> List u32 =
   \x xs. case xs of
-    { Nil -> Cons(x, box Nil)
+    { Nil -> Cons(x, Nil)
     | Cons(y, rest) -> case symCmp x y of
-        { Less -> Cons(x, box Cons(y, rest)) | Equal -> Cons(y, rest) | Greater -> Cons(y, box (sInsert x (unbox rest))) } }
+        { Less -> Cons(x, Cons(y, rest)) | Equal -> Cons(y, rest) | Greater -> Cons(y, sInsert x rest) } }
 
 -- b is a set; a may be any list of names (sorted first when it isn't).
 def sUnion : List u32 -> List u32 ->{Diverge} List u32 =
@@ -72,14 +72,14 @@ def merge : List u32 -> List u32 ->{Diverge} List u32 =
     | Cons(x, xr) -> case b of
         { Nil -> Cons(x, xr)
         | Cons(y, yr) -> case symCmp x y of
-            { Less -> Cons(x, box (merge (unbox xr) (Cons(y, yr))))
-            | Equal -> Cons(x, box (merge (unbox xr) (unbox yr)))
-            | Greater -> Cons(y, box (merge (Cons(x, xr)) (unbox yr))) } } }
+            { Less -> Cons(x, merge xr (Cons(y, yr)))
+            | Equal -> Cons(x, merge xr yr)
+            | Greater -> Cons(y, merge (Cons(x, xr)) yr) } } }
 
 def sorted : List u32 ->{Diverge} Bool =
   \xs. case xs of
     { Nil -> true
-    | Cons(x, rest) -> case unbox rest of
+    | Cons(x, rest) -> case rest of
         { Nil -> true
         | Cons(y, more) -> (case symCmp x y of { Less -> true | _ -> false }) && sorted (Cons(y, more)) } }
 
@@ -87,23 +87,23 @@ def sorted : List u32 ->{Diverge} Bool =
 def sFrom : List u32 ->{Diverge} List u32 =
   \xs. case xs of
     { Nil -> Nil
-    | Cons(x, rest) -> if isNil (unbox rest) then Cons(x, box Nil) else (let (l, r) = halves xs in merge (sFrom l) (sFrom r)) }
+    | Cons(x, rest) -> if isNil rest then Cons(x, Nil) else (let (l, r) = halves xs in merge (sFrom l) (sFrom r)) }
 
 def halves : List u32 -> (List u32, List u32) =
-  \xs. case xs of { Nil -> (Nil, Nil) | Cons(x, rest) -> let (l, r) = halves (unbox rest) in (Cons(x, box r), l) }
+  \xs. case xs of { Nil -> (Nil, Nil) | Cons(x, rest) -> let (l, r) = halves rest in (Cons(x, r), l) }
 
 def sDelete : u32 -> List u32 -> List u32 =
-  \x xs. case xs of { Nil -> Nil | Cons(y, rest) -> if eq x y then unbox rest else Cons(y, box (sDelete x (unbox rest))) }
+  \x xs. case xs of { Nil -> Nil | Cons(y, rest) -> if eq x y then rest else Cons(y, sDelete x rest) }
 
 -- a without b
 def sDiff : List u32 -> List u32 -> List u32 =
-  \a b. case a of { Nil -> Nil | Cons(x, rest) -> if elem x b then sDiff (unbox rest) b else Cons(x, box (sDiff (unbox rest) b)) }
+  \a b. case a of { Nil -> Nil | Cons(x, rest) -> if elem x b then sDiff rest b else Cons(x, sDiff rest b) }
 
 def sInter : List u32 -> List u32 -> List u32 =
-  \a b. case a of { Nil -> Nil | Cons(x, rest) -> if elem x b then Cons(x, box (sInter (unbox rest) b)) else sInter (unbox rest) b }
+  \a b. case a of { Nil -> Nil | Cons(x, rest) -> if elem x b then Cons(x, sInter rest b) else sInter rest b }
 
 def sSubset : List u32 -> List u32 -> Bool =
-  \a b. case a of { Nil -> true | Cons(x, rest) -> if elem x b then sSubset (unbox rest) b else false }
+  \a b. case a of { Nil -> true | Cons(x, rest) -> if elem x b then sSubset rest b else false }
 
 def sEqual : List u32 -> List u32 -> Bool =
   \a b. if sSubset a b then sSubset b a else false
@@ -112,11 +112,11 @@ def isNil : forall (a : Free). List a -> Bool = \xs. case xs of { Nil -> true | 
 
 private def insertStrSorted : Array u8 -> List (Array u8) -> List (Array u8) =
   \s xs. case xs of
-    { Nil -> Cons(s, box Nil)
+    { Nil -> Cons(s, Nil)
     | Cons(y, rest) -> case string.compare s y of
-        { Less -> Cons(s, box Cons(y, rest))
+        { Less -> Cons(s, Cons(y, rest))
         | Equal -> Cons(y, rest)
-        | Greater -> Cons(y, box (insertStrSorted s (unbox rest))) } }
+        | Greater -> Cons(y, insertStrSorted s rest) } }
 
 private def sortStrs : List (Array u8) -> List (Array u8) =
   \xs. foldl (\acc s. insertStrSorted s acc) Nil xs
@@ -144,7 +144,7 @@ def tyEq : Ty -> Ty -> Bool =
     | THole -> (case b of { THole -> true | _ -> false })
     | TFun(p, e, r) -> (case b of { TFun(p2, e2, r2) -> tyEq (unbox p) (unbox p2) && sEqual e e2 && tyEq (unbox r) (unbox r2) | _ -> false })
     | TLFun(p, e, r) -> (case b of { TLFun(p2, e2, r2) -> tyEq (unbox p) (unbox p2) && sEqual e e2 && tyEq (unbox r) (unbox r2) | _ -> false })
-    | TData(d, ts) -> (case b of { TData(d2, bs) -> eq d d2 && tysEq (unbox ts) (unbox bs) | _ -> false })
+    | TData(d, ts) -> (case b of { TData(d2, bs) -> eq d d2 && tysEq ts bs | _ -> false })
     | TBox(x) -> (case b of { TBox(y) -> tyEq (unbox x) (unbox y) | _ -> false })
     | TPair(x, y) -> (case b of { TPair(x2, y2) -> tyEq (unbox x) (unbox x2) && tyEq (unbox y) (unbox y2) | _ -> false })
     | TForall(vs, es, t) -> false
@@ -154,7 +154,7 @@ def tyEq : Ty -> Ty -> Bool =
 def tysEq : List Ty -> List Ty -> Bool =
   \ts bs. case ts of
     { Nil -> isNil bs
-    | Cons(a, ar) -> case bs of { Nil -> false | Cons(b, br) -> tyEq a b && tysEq (unbox ar) (unbox br) } }
+    | Cons(a, ar) -> case bs of { Nil -> false | Cons(b, br) -> tyEq a b && tysEq ar br } }
 
 -- Replace type variables (tv) and effect variables (ev, each by a set of labels).
 def substTy : map.Map u32 Ty -> map.Map u32 (List u32) -> Ty ->{Diverge} Ty =
@@ -162,7 +162,7 @@ def substTy : map.Map u32 Ty -> map.Map u32 (List u32) -> Ty ->{Diverge} Ty =
     { TVar(a) -> (case get a tv of { Some(u) -> u | None -> TVar(a) })
     | TFun(p, e, r) -> TFun(box (substTy tv ev (unbox p)), substEff ev e, box (substTy tv ev (unbox r)))
     | TLFun(p, e, r) -> TLFun(box (substTy tv ev (unbox p)), substEff ev e, box (substTy tv ev (unbox r)))
-    | TData(d, ts) -> TData(d, box (map (\a. substTy tv ev a) (unbox ts)))
+    | TData(d, ts) -> TData(d, map (\a. substTy tv ev a) ts)
     | TBox(a) -> TBox(box (substTy tv ev (unbox a)))
     | TPair(a, b) -> TPair(box (substTy tv ev (unbox a)), box (substTy tv ev (unbox b)))
     | TRef(a) -> TRef(box (substTy tv ev (unbox a)))
@@ -172,7 +172,7 @@ def substTy : map.Map u32 Ty -> map.Map u32 (List u32) -> Ty ->{Diverge} Ty =
 def substEff : map.Map u32 (List u32) -> List u32 ->{Diverge} List u32 =
   \ev e. case e of
     { Nil -> Nil
-    | Cons(l, rest) -> sUnion (case get l ev of { Some(ls) -> ls | None -> Cons(l, box Nil) }) (substEff ev (unbox rest)) }
+    | Cons(l, rest) -> sUnion (case get l ev of { Some(ls) -> ls | None -> Cons(l, Nil) }) (substEff ev rest) }
 
 -- Keel.Syntax.implicitAlloc: a written row allows Alloc unless it says !Alloc.
 def rowAlloc : List u32 -> List u32 =
@@ -183,7 +183,7 @@ def allocTy : Ty ->{Diverge} Ty =
   \t. case t of
     { TFun(p, e, r) -> TFun(box (allocTy (unbox p)), rowAlloc (sFrom e), box (allocTy (unbox r)))
     | TLFun(p, e, r) -> TLFun(box (allocTy (unbox p)), rowAlloc (sFrom e), box (allocTy (unbox r)))
-    | TData(d, ts) -> TData(d, box (map allocTy (unbox ts)))
+    | TData(d, ts) -> TData(d, map allocTy ts)
     | TBox(a) -> TBox(box (allocTy (unbox a)))
     | TPair(a, b) -> TPair(box (allocTy (unbox a)), box (allocTy (unbox b)))
     | TRef(a) -> TRef(box (allocTy (unbox a)))
@@ -201,7 +201,7 @@ def showTy : SymTab -> Ty ->{Diverge, Panic} Array u8 =
     | THole -> "_"
     | TFun(p, e, r) -> string.concat (paren tab (unbox p)) (string.concat " →" (string.concat (showRow tab e) (string.concat " " (showTy tab (unbox r)))))
     | TLFun(p, e, r) -> string.concat (paren tab (unbox p)) (string.concat " ⊸" (string.concat (showRow tab e) (string.concat " " (showTy tab (unbox r)))))
-    | TData(d, ts) -> (case unbox ts of { Nil -> symStr tab d | more -> string.concat (symStr tab d) (string.concat "[" (string.concat (string.join ", " (map (\a. showTy tab a) more)) "]")) })
+    | TData(d, ts) -> (case ts of { Nil -> symStr tab d | more -> string.concat (symStr tab d) (string.concat "[" (string.concat (string.join ", " (map (\a. showTy tab a) more)) "]")) })
     | TBox(a) -> string.concat "Box " (paren tab (unbox a))
     | TPair(a, b) -> string.concat (paren tab (unbox a)) (string.concat " ⊗ " (paren tab (unbox b)))
     | TForall(vs, es, b) -> string.concat "∀" (string.concat (string.join " " (append (map (\v. let (n, k) = v in symStr tab n) vs) (map (\s. symStr tab s) es))) (string.concat ". " (showTy tab (unbox b))))
@@ -280,7 +280,7 @@ data Sig = Sig(
 def sigRecords : Sig -> map.Map u32 (List Ctor) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc, gr) -> rc }
 
 def recordsOf : List Decl ->{Diverge} List (u32, List Ctor) =
-  \ds. concatMap (\d. case d of { DRecord(lin, n, ps, fs) -> Cons((n, fs), box Nil) | _ -> Nil }) ds
+  \ds. concatMap (\d. case d of { DRecord(lin, n, ps, fs) -> Cons((n, fs), Nil) | _ -> Nil }) ds
 
 def sigData : Sig -> map.Map u32 (Bool, (List u32, List Ctor)) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc, gr) -> d }
 def sigCons : Sig -> map.Map u32 (List Ty, u32) = \s. case s of { Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc, gr) -> c }
@@ -300,37 +300,18 @@ def withGroup : List u32 -> Sig -> Sig =
 def withVars : map.Map u32 Bool -> List u32 -> Sig -> Sig =
   \tv ev s. case s of { Sig(d, c, f, e, o, tv0, ev0, ar, co, tb, rc, gr) -> Sig(d, c, f, e, o, tv, ev, ar, co, tb, rc, gr) }
 
-def ty1 : Ty -> List Ty = \t. Cons(t, box Nil)
-def ty2 : Ty -> Ty -> List Ty = \a b. Cons(a, box Cons(b, box Nil))
+def ty1 : Ty -> List Ty = \t. Cons(t, Nil)
+def ty2 : Ty -> Ty -> List Ty = \a b. Cons(a, Cons(b, Nil))
 def tPair : Ty -> Ty -> Ty = \a b. TPair(box a, box b)
-def tBytes : Unit -> Ty = \u. TData(sArray (), box (ty1 (TInt(sU8 ()))))
+def tBytes : Unit -> Ty = \u. TData(sArray (), ty1 (TInt(sU8 ())))
 
 -- Keel.Syntax.builtinEffects, in order.
 def builtinEffects : Unit -> List (u32, List Ctor) = \u.
-  Cons((sIO (), Cons(Ctor(sOut (), ty2 (TInt(sI64 ())) (TUnit)), box Cons(Ctor(sPutc (), ty2 (TInt(sU8 ())) (TUnit)), box Cons(Ctor(sPutBytes (), ty2 (tBytes ()) (TUnit)), box Nil)))), box
-  Cons((sInput (), Cons(Ctor(sGetc (), ty2 (TUnit) (TInt(sI64 ()))), box Nil)), box
-  Cons((sMMIO (), Cons(Ctor(sRead8 (), ty2 (TInt(sUsize ())) (TInt(sU8 ()))), box Cons(Ctor(sRead32 (), ty2 (TInt(sUsize ())) (TInt(sU32 ()))), box
-                Cons(Ctor(sWrite8 (), ty2 (tPair (TInt(sUsize ())) (TInt(sU8 ()))) (TUnit)), box Cons(Ctor(sWrite32 (), ty2 (tPair (TInt(sUsize ())) (TInt(sU32 ()))) (TUnit)), box Nil))))), box
-  Cons((sHart (), Cons(Ctor(sCsrRead (), ty2 (TInt(sUsize ())) (TInt(sUsize ()))), box Cons(Ctor(sCsrSet (), ty2 (tPair (TInt(sUsize ())) (TInt(sUsize ()))) (TUnit)), box
-                Cons(Ctor(sWfi (), ty2 (TUnit) (TUnit)), box Nil)))), box
-  Cons((sShared (), Cons(Ctor(sCellLoad (), ty2 (TInt(sUsize ())) (TInt(sUsize ()))), box Cons(Ctor(sCellStore (), ty2 (tPair (TInt(sUsize ())) (TInt(sUsize ()))) (TUnit)), box Nil))), box
-  Cons((sFiles (), Cons(Ctor(sOpenFile (), ty2 (tBytes ()) (TInt(sI64 ()))), box Cons(Ctor(sReadByte (), ty2 (TInt(sI64 ())) (TInt(sI64 ()))), box
-                 Cons(Ctor(sCloseFile (), ty2 (TInt(sI64 ())) (TUnit)), box Cons(Ctor(sCreateFile (), ty2 (tBytes ()) (TInt(sI64 ()))), box
-                 Cons(Ctor(sAppendFile (), ty2 (tBytes ()) (TInt(sI64 ()))), box Cons(Ctor(sWriteBytes (), ty2 (tPair (TInt(sI64 ())) (tBytes ())) (TInt(sI64 ()))), box
-                 Cons(Ctor(sReadAllBytes (), ty2 (TInt(sI64 ())) (tBytes ())), box Nil)))))))), box
-  Cons((sNet (), Cons(Ctor(sTcpListen (), ty2 (tPair (TInt(sU32 ())) (TInt(sU16 ()))) (TInt(sI64 ()))), box Cons(Ctor(sSockPort (), ty2 (TInt(sI64 ())) (TInt(sI64 ()))), box
-               Cons(Ctor(sTcpAccept (), ty2 (TInt(sI64 ())) (TInt(sI64 ()))), box Cons(Ctor(sTcpConnect (), ty2 (tPair (TInt(sU32 ())) (TInt(sU16 ()))) (TInt(sI64 ()))), box
-               Cons(Ctor(sSockSend (), ty2 (tPair (TInt(sI64 ())) (tPair (tBytes ()) (TInt(sI64 ())))) (TInt(sI64 ()))), box Cons(Ctor(sSockRecv (), ty2 (TInt(sI64 ())) (tBytes ())), box
-               Cons(Ctor(sSockClose (), ty2 (TInt(sI64 ())) (TUnit)), box Cons(Ctor(sPollWait (), ty2 (tPair (TData(sArray (), box (ty1 (TInt(sI32 ()))))) (TInt(sI64 ()))) (TInt(sI64 ()))), box
-               Cons(Ctor(sClockMs (), ty2 (TUnit) (TInt(sI64 ()))), box Nil)))))))))), box Nil)))))))
+  Cons((sIO (), Cons(Ctor(sOut (), ty2 (TInt(sI64 ())) (TUnit)), Cons(Ctor(sPutc (), ty2 (TInt(sU8 ())) (TUnit)), Cons(Ctor(sPutBytes (), ty2 (tBytes ()) (TUnit)), Nil)))), Cons((sInput (), Cons(Ctor(sGetc (), ty2 (TUnit) (TInt(sI64 ()))), Nil)), Cons((sMMIO (), Cons(Ctor(sRead8 (), ty2 (TInt(sUsize ())) (TInt(sU8 ()))), Cons(Ctor(sRead32 (), ty2 (TInt(sUsize ())) (TInt(sU32 ()))), Cons(Ctor(sWrite8 (), ty2 (tPair (TInt(sUsize ())) (TInt(sU8 ()))) (TUnit)), Cons(Ctor(sWrite32 (), ty2 (tPair (TInt(sUsize ())) (TInt(sU32 ()))) (TUnit)), Nil))))), Cons((sHart (), Cons(Ctor(sCsrRead (), ty2 (TInt(sUsize ())) (TInt(sUsize ()))), Cons(Ctor(sCsrSet (), ty2 (tPair (TInt(sUsize ())) (TInt(sUsize ()))) (TUnit)), Cons(Ctor(sWfi (), ty2 (TUnit) (TUnit)), Nil)))), Cons((sShared (), Cons(Ctor(sCellLoad (), ty2 (TInt(sUsize ())) (TInt(sUsize ()))), Cons(Ctor(sCellStore (), ty2 (tPair (TInt(sUsize ())) (TInt(sUsize ()))) (TUnit)), Nil))), Cons((sFiles (), Cons(Ctor(sOpenFile (), ty2 (tBytes ()) (TInt(sI64 ()))), Cons(Ctor(sReadByte (), ty2 (TInt(sI64 ())) (TInt(sI64 ()))), Cons(Ctor(sCloseFile (), ty2 (TInt(sI64 ())) (TUnit)), Cons(Ctor(sCreateFile (), ty2 (tBytes ()) (TInt(sI64 ()))), Cons(Ctor(sAppendFile (), ty2 (tBytes ()) (TInt(sI64 ()))), Cons(Ctor(sWriteBytes (), ty2 (tPair (TInt(sI64 ())) (tBytes ())) (TInt(sI64 ()))), Cons(Ctor(sReadAllBytes (), ty2 (TInt(sI64 ())) (tBytes ())), Nil)))))))), Cons((sNet (), Cons(Ctor(sTcpListen (), ty2 (tPair (TInt(sU32 ())) (TInt(sU16 ()))) (TInt(sI64 ()))), Cons(Ctor(sSockPort (), ty2 (TInt(sI64 ())) (TInt(sI64 ()))), Cons(Ctor(sTcpAccept (), ty2 (TInt(sI64 ())) (TInt(sI64 ()))), Cons(Ctor(sTcpConnect (), ty2 (tPair (TInt(sU32 ())) (TInt(sU16 ()))) (TInt(sI64 ()))), Cons(Ctor(sSockSend (), ty2 (tPair (TInt(sI64 ())) (tPair (tBytes ()) (TInt(sI64 ())))) (TInt(sI64 ()))), Cons(Ctor(sSockRecv (), ty2 (TInt(sI64 ())) (tBytes ())), Cons(Ctor(sSockClose (), ty2 (TInt(sI64 ())) (TUnit)), Cons(Ctor(sPollWait (), ty2 (tPair (TData(sArray (), ty1 (TInt(sI32 ())))) (TInt(sI64 ()))) (TInt(sI64 ()))), Cons(Ctor(sClockMs (), ty2 (TUnit) (TInt(sI64 ()))), Nil)))))))))), Nil)))))))
 
 -- Built-in data: Option, Array, Task, Sender, Receiver (Keel.Syntax.builtinDataDecls).
 def builtinData : Unit -> List Decl = \u.
-  Cons(DData(false, sOption (), Cons(sA (), box Nil), Cons(Ctor(sNone (), Nil), box Cons(Ctor(sSome (), ty1 (TVar(sA ()))), box Nil))), box
-  Cons(DData(false, sArray (), Cons(sA (), box Nil), Nil), box
-  Cons(DData(true, sTask (), Cons(sA (), box Nil), Nil), box
-  Cons(DData(true, sSender (), Cons(sA (), box Nil), Nil), box
-  Cons(DData(true, sReceiver (), Cons(sA (), box Nil), Nil), box Nil)))))
+  Cons(DData(false, sOption (), Cons(sA (), Nil), Cons(Ctor(sNone (), Nil), Cons(Ctor(sSome (), ty1 (TVar(sA ()))), Nil))), Cons(DData(false, sArray (), Cons(sA (), Nil), Nil), Cons(DData(true, sTask (), Cons(sA (), Nil), Nil), Cons(DData(true, sSender (), Cons(sA (), Nil), Nil), Cons(DData(true, sReceiver (), Cons(sA (), Nil), Nil), Nil)))))
 
 -- The leading λs of a definition (at most 7, as Keel.Check.arity).
 def arity : Term -> i64 = \e. let n = lams e in if n < 7 then n else 7
@@ -346,14 +327,14 @@ def isLin : Sig -> Ty ->{Diverge} Bool =
     | TVar(a) -> (case get a (sigTv s) of { Some(l) -> l | None -> true })
     | TData(d, ts) ->
         (case get d (sigData s) of { Some(info) -> let (lin, rest) = info in lin | None -> false })
-          || any (\a. isLin s a) (unbox ts)
+          || any (\a. isLin s a) ts
     | _ -> false }
 
 def any : forall (a : Free) 'e. (a ->{'e} Bool) -> List a ->{'e} Bool =
-  \f xs. case xs of { Nil -> false | Cons(x, rest) -> if f x then true else any f (unbox rest) }
+  \f xs. case xs of { Nil -> false | Cons(x, rest) -> if f x then true else any f rest }
 
 def all : forall (a : Free) 'e. (a ->{'e} Bool) -> List a ->{'e} Bool =
-  \f xs. case xs of { Nil -> true | Cons(x, rest) -> if f x then all f (unbox rest) else false }
+  \f xs. case xs of { Nil -> true | Cons(x, rest) -> if f x then all f rest else false }
 
 -- Values that live in reference-counted heap blocks (Keel.Check.heapTy).
 def heapTy : Sig -> Ty -> Bool =
@@ -387,7 +368,7 @@ def eraseEff : Ty ->{Diverge} Ty =
     | TLFun(p, e, r) -> TLFun(box (eraseEff (unbox p)), Nil, box (eraseEff (unbox r)))
     | TBox(a) -> TBox(box (eraseEff (unbox a)))
     | TPair(a, b) -> TPair(box (eraseEff (unbox a)), box (eraseEff (unbox b)))
-    | TData(d, ts) -> TData(d, box (map eraseEff (unbox ts)))
+    | TData(d, ts) -> TData(d, map eraseEff ts)
     | other -> other }
 
 -- `got` doesn't fit `expected`: EffectMismatch when only effects differ (Keel.Check.mismatch).
@@ -407,8 +388,8 @@ def wfTy : Sig -> Ty ->{Diverge, Panic} Option (Array u8) =
     | TVar(a) -> if has a (sigTv s) then None else Some(errLine "Unbound" (string.concat "type variable " (symStr (sigTab s) a)))
     | TData(d, ts) ->
         if not (has d (sigData s) || has d (sigCodata s)) then Some(errLine "Unbound" (string.concat "type " (symStr (sigTab s) d)))
-        else if length (paramsOf s d) != length (unbox ts) then Some(errLine "Mismatch" (string.concat (symStr (sigTab s) d) ": wrong number of type arguments"))
-        else foldl (\acc a. orErr acc (wfTy s a)) None (unbox ts)
+        else if length (paramsOf s d) != length ts then Some(errLine "Mismatch" (string.concat (symStr (sigTab s) d) ": wrong number of type arguments"))
+        else foldl (\acc a. orErr acc (wfTy s a)) None ts
     | TForall(vs, es, b) -> Some(errLine "HigherRank" (string.concat "∀ is only allowed at the top of a definition's type: " (showTy (sigTab s) t)))
     | TRef(a) -> Some(errLine "RefEscape" "reference type in core")
     | TMut(a) -> Some(errLine "RefEscape" "reference type in core")
@@ -418,15 +399,15 @@ def wfEff : Sig -> List u32 ->{Diverge, Panic} Option (Array u8) =
   \s e. case e of
     { Nil -> None
     | Cons(l, rest) ->
-        if has l (sigEffs s) || elem l (Cons(sThread (), box Cons(sPanic (), box Cons(sDiverge (), box Cons(sAlloc (), box Cons(sRecurse (), box Nil)))))) || elem l (sigEv s)
-        then wfEff s (unbox rest)
+        if has l (sigEffs s) || elem l (Cons(sThread (), Cons(sPanic (), Cons(sDiverge (), Cons(sAlloc (), Cons(sRecurse (), Nil)))))) || elem l (sigEv s)
+        then wfEff s rest
         else Some(errLine "Unbound" (string.concat "effect " (symStr (sigTab s) l))) }
 
 -- Some name in the list twice?
 private def dupGo : map.Map u32 Bool -> List u32 ->{Diverge} Bool =
   \seen xs. case xs of
     { Nil -> false
-    | Cons(x, rest) -> if has x seen then true else dupGo (put x true seen) (unbox rest) }
+    | Cons(x, rest) -> if has x seen then true else dupGo (put x true seen) rest }
 
 def dup : List u32 ->{Diverge} Bool = \xs. dupGo map.Tip xs
 
@@ -438,21 +419,21 @@ def ctorFields : Ctor -> List Ty = \c. case c of { Ctor(n, fs) -> fs }
 
 -- Each item, with the error of the first that has one.
 def firstErr : forall (a : Free) 'e. (a ->{'e} Option (Array u8)) -> List a ->{'e, Diverge} Option (Array u8) =
-  \f xs. case xs of { Nil -> None | Cons(x, rest) -> case f x of { None -> firstErr f (unbox rest) | Some(m) -> Some(m) } }
+  \f xs. case xs of { Nil -> None | Cons(x, rest) -> case f x of { None -> firstErr f rest | Some(m) -> Some(m) } }
 
 -- Build only the Sig tables (without declaration validation), for pass 1.
 def buildSigOnly : SymTab -> List Decl ->{Diverge, Panic} Sig =
   \tab userDecls.
     let decls = append (builtinData ()) userDecls in
-    let datas = concatMap (\d. case d of { DData(lin, n, ps, cs) -> Cons((n, (lin, (ps, cs))), box Nil) | _ -> Nil }) decls in
+    let datas = concatMap (\d. case d of { DData(lin, n, ps, cs) -> Cons((n, (lin, (ps, cs))), Nil) | _ -> Nil }) decls in
     let cons = concatMap (\d. let (n, info) = d in let (lin, pc) = info in let (ps, cs) = pc in
                  map (\c. (ctorName c, (ctorFields c, n))) cs) datas in
-    let defs = concatMap (\d. case d of { DDef(f, t, e) -> Cons((f, t), box Nil) | _ -> Nil }) decls in
-    let effs = append (builtinEffects ()) (concatMap (\d. case d of { DEffect(l, os) -> Cons((l, os), box Nil) | _ -> Nil }) decls) in
+    let defs = concatMap (\d. case d of { DDef(f, t, e) -> Cons((f, t), Nil) | _ -> Nil }) decls in
+    let effs = append (builtinEffects ()) (concatMap (\d. case d of { DEffect(l, os) -> Cons((l, os), Nil) | _ -> Nil }) decls) in
     let ops = concatMap (\le. let (l, os) = le in
                 map (\o. case o of { Ctor(op, ar) -> (op, (l, (nth 0 ar, nth 1 ar))) }) os) effs in
-    let arities = concatMap (\d. case d of { DDef(f, t, e) -> if arity e > 0 then Cons((f, arity e), box Nil) else Nil | _ -> Nil }) decls in
-    let codatas = concatMap (\d. case d of { DCodata(n, ps, os) -> Cons((n, (ps, os)), box Nil) | _ -> Nil }) decls in
+    let arities = concatMap (\d. case d of { DDef(f, t, e) -> if arity e > 0 then Cons((f, arity e), Nil) else Nil | _ -> Nil }) decls in
+    let codatas = concatMap (\d. case d of { DCodata(n, ps, os) -> Cons((n, (ps, os)), Nil) | _ -> Nil }) decls in
     Sig(fromPairs datas, fromPairs cons, fromPairs defs, fromPairs effs, fromPairs ops, map.Tip, Nil, fromPairs arities, fromPairs codatas, tab, fromPairs (recordsOf decls), Nil)
 
 -- Keel.Check.buildSig: the signature of the declarations (with Option and Array), and the
@@ -460,15 +441,15 @@ def buildSigOnly : SymTab -> List Decl ->{Diverge, Panic} Sig =
 def buildSig : SymTab -> List Decl ->{Diverge, Panic} (Sig, Option (Array u8)) =
   \tab userDecls.
     let decls = append (builtinData ()) userDecls in
-    let datas = concatMap (\d. case d of { DData(lin, n, ps, cs) -> Cons((n, (lin, (ps, cs))), box Nil) | _ -> Nil }) decls in
+    let datas = concatMap (\d. case d of { DData(lin, n, ps, cs) -> Cons((n, (lin, (ps, cs))), Nil) | _ -> Nil }) decls in
     let cons = concatMap (\d. let (n, info) = d in let (lin, pc) = info in let (ps, cs) = pc in
                  map (\c. (ctorName c, (ctorFields c, n))) cs) datas in
-    let defs = concatMap (\d. case d of { DDef(f, t, e) -> Cons((f, t), box Nil) | _ -> Nil }) decls in
-    let effs = append (builtinEffects ()) (concatMap (\d. case d of { DEffect(l, os) -> Cons((l, os), box Nil) | _ -> Nil }) decls) in
+    let defs = concatMap (\d. case d of { DDef(f, t, e) -> Cons((f, t), Nil) | _ -> Nil }) decls in
+    let effs = append (builtinEffects ()) (concatMap (\d. case d of { DEffect(l, os) -> Cons((l, os), Nil) | _ -> Nil }) decls) in
     let ops = concatMap (\le. let (l, os) = le in
                 map (\o. case o of { Ctor(op, ar) -> (op, (l, (nth 0 ar, nth 1 ar))) }) os) effs in
-    let arities = concatMap (\d. case d of { DDef(f, t, e) -> if arity e > 0 then Cons((f, arity e), box Nil) else Nil | _ -> Nil }) decls in
-    let codatas = concatMap (\d. case d of { DCodata(n, ps, os) -> Cons((n, (ps, os)), box Nil) | _ -> Nil }) decls in
+    let arities = concatMap (\d. case d of { DDef(f, t, e) -> if arity e > 0 then Cons((f, arity e), Nil) else Nil | _ -> Nil }) decls in
+    let codatas = concatMap (\d. case d of { DCodata(n, ps, os) -> Cons((n, (ps, os)), Nil) | _ -> Nil }) decls in
     let s = Sig(fromPairs datas, fromPairs cons, fromPairs defs, fromPairs effs, fromPairs ops, map.Tip, Nil, fromPairs arities, fromPairs codatas, tab, fromPairs (recordsOf decls), Nil) in
     let types = append (map fst datas) (map fst codatas) in
     let inDecl = \ps. withVars (fromPairs (map (\p. (p, false)) ps)) Nil s in
@@ -476,7 +457,7 @@ def buildSig : SymTab -> List Decl ->{Diverge, Panic} (Sig, Option (Array u8)) =
       orErr (unique "type" types)
       (orErr (unique "constructor" (map fst cons))
       (orErr (unique "def" (map fst defs))
-      (orErr (unique "effect" (append (map fst effs) (Cons(sThread (), box Cons(sPanic (), box Cons(sDiverge (), box Cons(sAlloc (), box Cons(sRecurse (), box Nil))))))))
+      (orErr (unique "effect" (append (map fst effs) (Cons(sThread (), Cons(sPanic (), Cons(sDiverge (), Cons(sAlloc (), Cons(sRecurse (), Nil))))))))
       (orErr (unique "operation" (map fst ops))
       (orErr (firstErr (\d. let (n, po) = d in let (ps, os) = po in unique "observation" (map ctorName os)) codatas)
       (orErr (firstErr (\d. let (n, info) = d in let (lin, pc) = info in let (ps, cs) = pc in unique "type parameter" ps) datas)
@@ -501,10 +482,10 @@ def buildSig : SymTab -> List Decl ->{Diverge, Panic} (Sig, Option (Array u8)) =
 def fst : forall (a : Free) (b : Free). (a, b) -> a = \p. let (a, b) = p in a
 
 def nth : i64 -> List Ty -> Ty =
-  \i ts. case ts of { Nil -> TUnit | Cons(t, rest) -> if i == 0 then t else nth (i -% 1) (unbox rest) }
+  \i ts. case ts of { Nil -> TUnit | Cons(t, rest) -> if i == 0 then t else nth (i -% 1) rest }
 
 def concatMap : forall a b 'e. (a ->{'e} List b) -> List a ->{'e, Diverge} List b =
-  \f xs. case xs of { Nil -> Nil | Cons(x, rest) -> append (f x) (concatMap f (unbox rest)) }
+  \f xs. case xs of { Nil -> Nil | Cons(x, rest) -> append (f x) (concatMap f rest) }
 
 def fromPairs : forall (v : Free). List (u32, v) ->{Diverge} map.Map u32 v =
   \xs. foldl (\m kv. let (k, v) = kv in put k v m) map.Tip xs
@@ -512,7 +493,7 @@ def fromPairs : forall (v : Free). List (u32, v) ->{Diverge} map.Map u32 v =
 -- Data types stored inline (not behind Box or a function) in a type (Keel.Check.unboxedData).
 def unboxedData : Sig -> Ty ->{Diverge} List u32 =
   \s t. case t of
-    { TData(d, ts) -> if has d (sigData s) then Cons(d, box (concatMap (\a. unboxedData s a) (unbox ts))) else Nil
+    { TData(d, ts) -> if has d (sigData s) then Cons(d, concatMap (\a. unboxedData s a) ts) else Nil
     | TPair(a, b) -> append (unboxedData s (unbox a)) (unboxedData s (unbox b))
     | _ -> Nil }
 
@@ -544,20 +525,20 @@ def polsOf : u32 -> map.Map u32 (List (Bool, Bool)) ->{Diverge} List (Bool, Bool
 
 def polsEq : List (Bool, Bool) -> List (Bool, Bool) ->{Diverge} Bool =
   \a b. case (a, b) of
-    { (Cons(x, xr), Cons(y, yr)) -> let (p, n) = x in let (p2, n2) = y in p == p2 && n == n2 && polsEq (unbox xr) (unbox yr)
+    { (Cons(x, xr), Cons(y, yr)) -> let (p, n) = x in let (p2, n2) = y in p == p2 && n == n2 && polsEq xr yr
     | (Nil, Nil) -> true
     | _ -> false }
 
 -- The polarities a type gives a parameter's occurrences, under each of a type argument's.
 def occ : map.Map u32 (List (Bool, Bool)) -> Bool -> Ty ->{Diverge} List (u32, Bool) =
   \vm pos t. case t of
-    { TVar(a) -> Cons((a, pos), box Nil)
+    { TVar(a) -> Cons((a, pos), Nil)
     | TFun(a, e, b) -> append (occ vm (not pos) (unbox a)) (occ vm pos (unbox b))
     | TLFun(a, e, b) -> append (occ vm (not pos) (unbox a)) (occ vm pos (unbox b))
     | TBox(a) -> occ vm pos (unbox a)
     | TPair(a, b) -> append (occ vm pos (unbox a)) (occ vm pos (unbox b))
     | TData(d, ts) -> concatMap (\aq. let (a, q) = aq in let (qp, qn) = q in
-        append (if qp then occ vm pos a else Nil) (if qn then occ vm (not pos) a else Nil)) (zipL (unbox ts) (polsOf d vm))
+        append (if qp then occ vm pos a else Nil) (if qn then occ vm (not pos) a else Nil)) (zipL ts (polsOf d vm))
     | _ -> Nil }
 
 -- Strict positivity: d never appears left of an arrow in its own definition.
@@ -568,7 +549,7 @@ def negative : map.Map u32 (List (Bool, Bool)) -> u32 -> Bool -> Ty ->{Diverge} 
     | TBox(a) -> negative vm d pos (unbox a)
     | TPair(a, b) -> negative vm d pos (unbox a) || negative vm d pos (unbox b)
     | TData(d2, ts) -> (eq d2 d && not pos)
-        || any (\aq. let (a, q) = aq in let (qp, qn) = q in (qp && negative vm d pos a) || (qn && negative vm d (not pos) a)) (zipL (unbox ts) (polsOf d2 vm))
+        || any (\aq. let (a, q) = aq in let (qp, qn) = q in (qp && negative vm d pos a) || (qn && negative vm d (not pos) a)) (zipL ts (polsOf d2 vm))
     | _ -> false }
 
 -- The effects (true, label) and types (false, name) a type mentions.
@@ -578,7 +559,7 @@ def tyRefs : Ty ->{Diverge} List (Bool, u32) =
     | TLFun(a, e, b) -> append (map (\l. (true, l)) e) (append (tyRefs (unbox a)) (tyRefs (unbox b)))
     | TBox(a) -> tyRefs (unbox a)
     | TPair(a, b) -> append (tyRefs (unbox a)) (tyRefs (unbox b))
-    | TData(d, ts) -> Cons((false, d), box (concatMap tyRefs (unbox ts)))
+    | TData(d, ts) -> Cons((false, d), concatMap tyRefs ts)
     | _ -> Nil }
 
 -- Does effect l come up in todo, or in the operations and fields of what is there? Then it
@@ -588,10 +569,10 @@ def reachesEff : Sig -> u32 -> List (Bool, u32) -> List (Bool, u32) ->{Diverge} 
     { Nil -> false
     | Cons(n, rest) -> let (isEff, x) = n in
         if isEff && eq x l then true
-        else if any (\m. let (k, y) = m in k == isEff && eq x y) seen then reachesEff s l seen (unbox rest)
+        else if any (\m. let (k, y) = m in k == isEff && eq x y) seen then reachesEff s l seen rest
         else
           let ts = if isEff then (case get x (sigEffs s) of { Some(os) -> concatMap ctorFields os | None -> Nil }) else fieldsOf s x in
-          reachesEff s l (Cons(n, box seen)) (append (concatMap tyRefs ts) (unbox rest)) }
+          reachesEff s l (Cons(n, seen)) (append (concatMap tyRefs ts) rest) }
 
 -- Data types reachable from d through unboxed fields.
 def reachUnboxed : Sig -> u32 ->{Diverge} List u32 =
@@ -600,8 +581,8 @@ def reachUnboxed : Sig -> u32 ->{Diverge} List u32 =
 def reachFrom : Sig -> List u32 -> List u32 ->{Diverge} List u32 =
   \s seen todo. case todo of
     { Nil -> seen
-    | Cons(d, rest) -> if elem d seen then reachFrom s seen (unbox rest)
-        else reachFrom s (Cons(d, box seen)) (append (concatMap (\f. unboxedData s f) (fieldsOf s d)) (unbox rest)) }
+    | Cons(d, rest) -> if elem d seen then reachFrom s seen rest
+        else reachFrom s (Cons(d, seen)) (append (concatMap (\f. unboxedData s f) (fieldsOf s d)) rest) }
 
 -- Pass 1: inference (Keel.Infer) ----------------------------------------------------------
 
@@ -649,7 +630,7 @@ def zonk : St -> Ty ->{Diverge, Panic} Ty =
   \st t. case shallow st t of
     { TFun(p, e, r) -> TFun(box (zonk st (unbox p)), e, box (zonk st (unbox r)))
     | TLFun(p, e, r) -> TLFun(box (zonk st (unbox p)), e, box (zonk st (unbox r)))
-    | TData(d, ts) -> TData(d, box (map (\a. zonk st a) (unbox ts)))
+    | TData(d, ts) -> TData(d, map (\a. zonk st a) ts)
     | TBox(a) -> TBox(box (zonk st (unbox a)))
     | TPair(a, b) -> TPair(box (zonk st (unbox a)), box (zonk st (unbox b)))
     | TRef(a) -> TRef(box (zonk st (unbox a)))
@@ -665,9 +646,9 @@ def expandSeen : St -> List u32 -> List u32 ->{Diverge, Panic} List u32 =
     | Cons(l, rest) ->
         let here =
           if isMeta l then (if elem l seen then Nil
-            else expandSeen st (Cons(l, box seen)) (case st of { St(n, ts, es, used, lits, er, bn) -> case get l es of { Some(ls) -> ls | None -> Nil } }))
-          else Cons(l, box Nil) in
-        sUnion here (expandSeen st seen (unbox rest)) }
+            else expandSeen st (Cons(l, seen)) (case st of { St(n, ts, es, used, lits, er, bn) -> case get l es of { Some(ls) -> ls | None -> Nil } }))
+          else Cons(l, Nil) in
+        sUnion here (expandSeen st seen rest) }
 
 -- actual ⊆ expected: labels missing from expected flow into its first effect variable.
 def effLE : St -> List u32 -> List u32 ->{Diverge, Panic} St =
@@ -680,14 +661,14 @@ def effLE : St -> List u32 -> List u32 ->{Diverge, Panic} St =
       | Nil -> if elem (sPanic ()) extra then withErr st (stOv st) else st }
 
 def filterL : forall (a : Free) 'e. (a ->{'e} Bool) -> List a ->{'e} List a =
-  \f xs. case xs of { Nil -> Nil | Cons(x, rest) -> if f x then Cons(x, box (filterL f (unbox rest))) else filterL f (unbox rest) }
+  \f xs. case xs of { Nil -> Nil | Cons(x, rest) -> if f x then Cons(x, filterL f rest) else filterL f rest }
 
 def occurs : u32 -> Ty ->{Diverge} Bool =
   \n t. case t of
     { TVar(m) -> eq m n
     | TFun(p, e, r) -> occurs n (unbox p) || occurs n (unbox r)
     | TLFun(p, e, r) -> occurs n (unbox p) || occurs n (unbox r)
-    | TData(d, ts) -> any (\a. occurs n a) (unbox ts)
+    | TData(d, ts) -> any (\a. occurs n a) ts
     | TBox(a) -> occurs n (unbox a)
     | TPair(a, b) -> occurs n (unbox a) || occurs n (unbox b)
     | TRef(a) -> occurs n (unbox a)
@@ -704,7 +685,7 @@ def bindMeta : St -> u32 -> Ty ->{Diverge, Panic} St =
     else
       let st = case st of { St(k, ts, es, used, lits, e, bn) ->
         if elem n lits then (case t2 of
-          { TVar(m) -> if isMeta m then St(k, ts, es, used, Cons(m, box lits), e, bn) else failSt (St(k, ts, es, used, lits, e, bn)) "Mismatch" (string.concat "expected " (string.concat (showTy (stTab st) t2) ", got an integer"))
+          { TVar(m) -> if isMeta m then St(k, ts, es, used, Cons(m, lits), e, bn) else failSt (St(k, ts, es, used, lits, e, bn)) "Mismatch" (string.concat "expected " (string.concat (showTy (stTab st) t2) ", got an integer"))
           | _ -> if isIntOrRange (stRanges (St(k, ts, es, used, lits, e, bn))) t2 then St(k, ts, es, used, lits, e, bn) else failSt (St(k, ts, es, used, lits, e, bn)) "Mismatch" (string.concat "expected " (string.concat (showTy (stTab st) t2) ", got an integer")) })
         else St(k, ts, es, used, lits, e, bn) } in
       case st of { St(k, ts, es, used, lits, e, bn) -> St(k, put n t2 ts, es, used, lits, e, bn) }
@@ -726,7 +707,7 @@ def rel : St -> Bool -> Ty -> Ty ->{Diverge, Panic} St =
       | (TFun(p, e, r), TLFun(p2, e2, r2)) -> if subF then relFn st subF (unbox p) e (unbox r) (unbox p2) e2 (unbox r2) else relOther st a2 b2
       | (TLFun(p, e, r), TLFun(p2, e2, r2)) -> relFn st subF (unbox p) e (unbox r) (unbox p2) e2 (unbox r2)
       | (TData(d, ts), TData(d2, ts2)) ->
-          if eq d d2 && length (unbox ts) == length (unbox ts2) then relAll st (unbox ts) (unbox ts2) else relOther st a2 b2
+          if eq d d2 && length ts == length ts2 then relAll st ts ts2 else relOther st a2 b2
       | (TBox(x), TBox(y)) -> rel st subF (unbox x) (unbox y)
       | (TPair(x, y), TPair(x2, y2)) -> rel (rel st subF (unbox x) (unbox x2)) subF (unbox y) (unbox y2)
       | (TRef(x), TRef(y)) -> rel st false (unbox x) (unbox y)
@@ -739,7 +720,7 @@ def relOther : St -> Ty -> Ty ->{Diverge, Panic} St =
 
 def relAll : St -> List Ty -> List Ty ->{Diverge, Panic} St =
   \st ts us. case (ts, us) of
-    { (Cons(t, tr), Cons(u, ur)) -> relAll (rel st false t u) (unbox tr) (unbox ur)
+    { (Cons(t, tr), Cons(u, ur)) -> relAll (rel st false t u) tr ur
     | _ -> st }
 
 def relFn : St -> Bool -> Ty -> List u32 -> Ty -> Ty -> List u32 -> Ty ->{Diverge, Panic} St =
@@ -755,7 +736,7 @@ def fill : St -> Ty ->{Diverge, Panic} (Ty, St) =
     { THole -> freshTy st
     | TFun(p, e, r) -> let (p2, st) = fill st (unbox p) in let (r2, st) = fill st (unbox r) in (TFun(box p2, e, box r2), st)
     | TLFun(p, e, r) -> let (p2, st) = fill st (unbox p) in let (r2, st) = fill st (unbox r) in (TLFun(box p2, e, box r2), st)
-    | TData(d, ts) -> let (ts2, st) = fills st (unbox ts) in (TData(d, box ts2), st)
+    | TData(d, ts) -> let (ts2, st) = fills st ts in (TData(d, ts2), st)
     | TBox(a) -> let (a2, st) = fill st (unbox a) in (TBox(box a2), st)
     | TPair(a, b) -> let (a2, st) = fill st (unbox a) in let (b2, st) = fill st (unbox b) in (TPair(box a2, box b2), st)
     | TRef(a) -> let (a2, st) = fill st (unbox a) in (TRef(box a2), st)
@@ -765,12 +746,12 @@ def fill : St -> Ty ->{Diverge, Panic} (Ty, St) =
 def fills : St -> List Ty ->{Diverge, Panic} (List Ty, St) =
   \st ts. case ts of
     { Nil -> (Nil, st)
-    | Cons(t, rest) -> let (t2, st) = fill st t in let (rest2, st) = fills st (unbox rest) in (Cons(t2, box rest2), st) }
+    | Cons(t, rest) -> let (t2, st) = fill st t in let (rest2, st) = fills st rest in (Cons(t2, rest2), st) }
 
 def freshTys : St -> List u32 ->{Diverge, Panic} (List Ty, St) =
   \st ps. case ps of
     { Nil -> (Nil, st)
-    | Cons(p, rest) -> let (t, st) = freshTy st in let (ts, st) = freshTys st (unbox rest) in (Cons(t, box ts), st) }
+    | Cons(p, rest) -> let (t, st) = freshTy st in let (ts, st) = freshTys st rest in (Cons(t, ts), st) }
 
 -- Xs(bitdata ↦ (underlying integer, fields), cell ↦ (element type, (array?, (length, first slot))),
 -- Xs(bitdata, cells, queues, range types, local intervals).
@@ -802,7 +783,7 @@ def envLocal : Env -> u32 ->{Diverge} Option (u32, Ty) = \env x. case env of { E
 def isLocal : Env -> u32 ->{Diverge} Bool = \env x. case env of { Env(s, ls, rec, xs) -> has x ls }
 def isDef : Env -> u32 ->{Diverge} Bool = \env x. has x (sigDefs (envSig env))
 
-def one : u32 -> List u32 = \l. Cons(l, box Nil)
+def one : u32 -> List u32 = \l. Cons(l, Nil)
 
 -- Bring a binder into scope under a name not yet taken in this definition.
 def binder : St -> Env -> u32 -> Ty ->{Diverge, Panic} (u32, (Env, St)) =
@@ -838,7 +819,7 @@ def instFields : Sig -> u32 -> List Ty -> List Ty ->{Diverge, Panic} List Ty =
   \s d tys fields. let tv = fromPairs (zipL (dataParams s d) tys) in map (\f. substTy tv map.Tip f) fields
 
 def zipL : forall (a : Free) (b : Free). List a -> List b ->{Diverge} List (a, b) =
-  \xs ys. case (xs, ys) of { (Cons(x, xr), Cons(y, yr)) -> Cons((x, y), box (zipL (unbox xr) (unbox yr))) | _ -> Nil }
+  \xs ys. case (xs, ys) of { (Cons(x, xr), Cons(y, yr)) -> Cons((x, y), zipL xr yr) | _ -> Nil }
 
 -- Results: R(term, type, effect, state) from infer, C(term, effect, state) from check.
 data R = R(Term, Ty, List u32, St)
@@ -858,7 +839,7 @@ def check : St -> Env -> Term -> Ty ->{Diverge, Panic} C =
     | ENum(neg, mag, suffix) -> (case shallow st ex of
         { TInt(n) -> if (suffix == sEmpty ()) && not ((n == sF64 ())) then C(ENum(neg, mag, n), Nil, setIv st (numIv neg mag)) else checkBy st env tm ex
         | TData(r, ts) ->
-            if (suffix == sEmpty ()) && isNil (unbox ts) then
+            if (suffix == sEmpty ()) && isNil ts then
               (case get r (envRanges env) of
                 { Some(ri) -> case ri of
                     { RangeInfo(it, loN, loV, hiN, hiV) ->
@@ -876,10 +857,10 @@ def check : St -> Env -> Term -> Ty ->{Diverge, Panic} C =
         | _ -> checkBy st env tm ex })
     | ECon(c, tys, args) -> (case shallow st ex of
         { TData(d, dtys) ->
-            if isNil (unbox tys) && (case get c (sigCons (envSig env)) of { Some(info) -> let (fs, d2) = info in eq d d2 | None -> false })
-            then (let st = noFields st c (conFields env c) (unbox args) in
-                  case checkArgs st env (unbox args) (instFields (envSig env) d (unbox dtys) (conFields env c)) of
-                    { C3(args2, eff, st) -> C(ECon(c, box (unbox dtys), box args2), eff, setIv st None) })
+            if isNil tys && (case get c (sigCons (envSig env)) of { Some(info) -> let (fs, d2) = info in eq d d2 | None -> false })
+            then (let st = noFields st c (conFields env c) args in
+                  case checkArgs st env args (instFields (envSig env) d dtys (conFields env c)) of
+                    { C3(args2, eff, st) -> C(ECon(c, dtys, args2), eff, setIv st None) })
             else checkBy st env tm ex
         | _ -> checkBy st env tm ex })
     | EIf(c, a, b) -> if isNotLess (unbox a) (unbox b) && isSome (notLess (unbox c)) then checkBy st env tm ex else
@@ -898,10 +879,10 @@ def check : St -> Env -> Term -> Ty ->{Diverge, Panic} C =
         (case check st env (unbox a) TUnit of { C(a2, ea, st) ->
          case check st env (unbox b) ex of { C(b2, eb, st) -> C(ESeq(box a2, box b2), sUnion ea eb, st) } })
     | ECase(e, alts) -> (case receiveOf env (unbox e) of
-        { Some(q) -> let (r, st) = receiveTerm st env q (unbox alts) in check st env r ex
-        | None -> (case caseOf st env (unbox e) (unbox alts) (Some(ex)) of { R(c2, t, eff, st) -> C(c2, eff, st) }) })
+        { Some(q) -> let (r, st) = receiveTerm st env q alts in check st env r ex
+        | None -> (case caseOf st env (unbox e) alts (Some(ex)) of { R(c2, t, eff, st) -> C(c2, eff, st) }) })
     | ECocase(d, tys, bs) -> (case shallow st ex of
-        { TData(d2, dtys) -> if isNil (unbox tys) && eq d d2 then cocaseTerm st env d (unbox dtys) (unbox bs) else checkBy st env tm ex
+        { TData(d2, dtys) -> if isNil tys && eq d d2 then cocaseTerm st env d dtys bs else checkBy st env tm ex
         | _ -> checkBy st env tm ex })
     | _ -> checkBy st env tm ex }
 
@@ -915,12 +896,12 @@ def cocaseTerm : St -> Env -> u32 -> List Ty -> List Alt ->{Diverge, Panic} C =
       { Alt(o, xs, body) -> case firstOf (\c. case c of { Ctor(n, ts) -> if eq n o then Some(nth 0 ts) else None }) obs of
           { None -> (done, failSt st "NonExhaustive" (string.concat (symStr (stTab st) d) (string.concat " has no observation " (symStr (stTab st) o))))
           | Some(ot) -> case check st env body (substTy tv map.Tip ot) of
-              { C(b2, eb, st) -> (append done (Cons(Alt(o, xs, b2), box Nil)), st) } } } in
+              { C(b2, eb, st) -> (append done (Cons(Alt(o, xs, b2), Nil)), st) } } } in
     let (bs2, st) = foldl step (Nil, st) bs in
-    C(ECocase(d, box tys, box bs2), Nil, st)
+    C(ECocase(d, tys, bs2), Nil, st)
 
 def firstOf : forall (a : Free) (b : Free) 'e. (a ->{'e} Option b) -> List a ->{'e} Option b =
-  \f xs. case xs of { Nil -> None | Cons(x, rest) -> case f x of { None -> firstOf f (unbox rest) | Some(y) -> Some(y) } }
+  \f xs. case xs of { Nil -> None | Cons(x, rest) -> case f x of { None -> firstOf f rest | Some(y) -> Some(y) } }
 
 -- A constructor with fields written without them: usually C (x) for C(x) (Keel.Infer.noFields).
 def noFields : St -> u32 -> List Ty -> List Term ->{Diverge, Panic} St =
@@ -942,7 +923,7 @@ def checkArgs : St -> Env -> List Term -> List Ty ->{Diverge, Panic} C3 =
   \st env args tys. case (args, tys) of
     { (Cons(a, ar), Cons(t, tr)) ->
         (case check st env a t of { C(a2, ea, st) ->
-         case checkArgs st env (unbox ar) (unbox tr) of { C3(rest, er, st) -> C3(Cons(a2, box rest), sUnion ea er, st) } })
+         case checkArgs st env ar tr of { C3(rest, er, st) -> C3(Cons(a2, rest), sUnion ea er, st) } })
     | _ -> C3(Nil, Nil, st) }
 
 def lamAgainst : St -> Env -> u32 -> Ty -> Term -> Ty -> List u32 -> Ty ->{Diverge, Panic} C =
@@ -973,7 +954,7 @@ def infer : St -> Env -> Term ->{Diverge, Panic} R =
                 else if has x (envCells env) then (case get x (envCells env) of
                   { Some(info) -> let (it, lenp) = info in let (arr, no) = lenp in R(tm, TUnit, Nil, failSt st "Mismatch" (cellUse (stTab st) x arr))
                   | None -> R(tm, TUnit, Nil, st) })
-                else if (x == sArrayEmpty ()) then (let (m, st) = freshTy st in R(ETyApp(x, box (ty1 m)), TData(sArray (), box (ty1 m)), Nil, setIv st None))
+                else if (x == sArrayEmpty ()) then (let (m, st) = freshTy st in R(ETyApp(x, ty1 m), TData(sArray (), ty1 m), Nil, setIv st None))
                 else if isSome (floatOpType x) || isSome (arrayOpType x TUnit) || (x == sArena ()) || (x == sPar ()) || (x == sParMap ()) || (x == sThreadSpawn ()) then R(tm, TUnit, Nil, failSt st "Mismatch" (string.concat (symStr (stTab st) x) " must be applied to its arguments"))
                 else if isSpecial x then R(tm, TUnit, Nil, unsupported st (symStr (stTab st) x))
                 else R(tm, TUnit, Nil, failSt st "Unbound" (symStr (stTab st) x)) } })
@@ -982,7 +963,7 @@ def infer : St -> Env -> Term ->{Diverge, Panic} R =
     | ENum(neg, mag, suffix) ->
         if (suffix == sEmpty ()) then
           (let (v, st) = freshName st in
-           let st = case st of { St(n, ts, es, used, lits, e, bn) -> St(n, ts, es, used, Cons(v, box lits), e, bn) } in
+           let st = case st of { St(n, ts, es, used, lits, e, bn) -> St(n, ts, es, used, Cons(v, lits), e, bn) } in
            R(ENum(neg, mag, v), TVar(v), Nil, setIv st (numIv neg mag)))
         else if (suffix == sF64 ()) then R(tm, TUnit, Nil, unsupported st "floats")
         else R(tm, TInt(suffix), Nil, setIv st (numIv neg mag))
@@ -1019,7 +1000,7 @@ def infer : St -> Env -> Term ->{Diverge, Panic} R =
                     { Some(ao) ->
                         let (m, st) = freshTy st in
                         (case arrayOpType x m of
-                          { Some(ao) -> let (tys, rest) = ao in let (r, eff) = rest in builtinApp st env x (ETyApp(x, box (ty1 m))) args tys r eff
+                          { Some(ao) -> let (tys, rest) = ao in let (r, eff) = rest in builtinApp st env x (ETyApp(x, ty1 m)) args tys r eff
                           | None -> R(tm, TUnit, Nil, st) })
                     | None -> inferApp st env tm (unbox f) (unbox a) } })
           | _ -> inferApp st env tm (unbox f) (unbox a) }) ) })
@@ -1032,18 +1013,18 @@ def infer : St -> Env -> Term ->{Diverge, Panic} R =
         (case check st env (unbox a) TUnit of { C(a2, ea, st) ->
          case infer st env (unbox b) of { R(b2, tb, eb, st) -> R(ESeq(box a2, box b2), tb, sUnion ea eb, st) } })
     | ECon(c, tys, args) ->
-        if isNil (unbox tys) && has c (envBits env) && (case unbox args of { Cons(x, more) -> isNil (unbox more) | Nil -> false })
+        if isNil tys && has c (envBits env) && (case args of { Cons(x, more) -> isNil more | Nil -> false })
         then (case get c (envBits env) of
-          { Some(info) -> let (it, fs) = info in (case unbox args of { Cons(x, more) -> bitsCon st env c it x | Nil -> R(tm, TUnit, Nil, st) })
+          { Some(info) -> let (it, fs) = info in (case args of { Cons(x, more) -> bitsCon st env c it x | Nil -> R(tm, TUnit, Nil, st) })
           | None -> R(tm, TUnit, Nil, st) })
         else
-        (let (d, rest) = conInfo st env c (unbox tys) in let (fields, rest) = rest in let (tys2, st) = rest in
-        let st = noFields st c fields (unbox args) in
-        case checkArgs st env (unbox args) (instFields (envSig env) d tys2 fields) of
-          { C3(args2, eff, st) -> R(ECon(c, box tys2, box args2), TData(d, box tys2), eff, st) })
+        (let (d, rest) = conInfo st env c tys in let (fields, rest) = rest in let (tys2, st) = rest in
+        let st = noFields st c fields args in
+        case checkArgs st env args (instFields (envSig env) d tys2 fields) of
+          { C3(args2, eff, st) -> R(ECon(c, tys2, args2), TData(d, tys2), eff, st) })
     | ECase(e, alts) -> (case receiveOf env (unbox e) of
-        { Some(q) -> let (r, st) = receiveTerm st env q (unbox alts) in infer st env r
-        | None -> caseOf st env (unbox e) (unbox alts) None })
+        { Some(q) -> let (r, st) = receiveTerm st env q alts in infer st env r
+        | None -> caseOf st env (unbox e) alts None })
     | EBox(e) -> (case infer st env (unbox e) of { R(e2, t, eff, st) -> R(EBox(box e2), TBox(box t), eff, st) })
     | EUnbox(e) ->
         (case infer st env (unbox e) of { R(e2, t, eff, st) ->
@@ -1067,28 +1048,28 @@ def infer : St -> Env -> Term ->{Diverge, Panic} R =
         | Some(xt) -> let (x2, t) = xt in
             (case check st env (unbox e) t of { C(e2, ee, st) -> R(EAssign(x2, box e2), TUnit, ee, st) }) })
     | EHandle(l, b, cs) -> (case infer st env (unbox b) of
-        { R(b2, tb, eb, st) -> case clauses st env (unbox cs) of
-            { CA(cs2, ecs, st) -> R(EHandle(l, box b2, box cs2), tb, sUnion (sDelete l (expand st eb)) ecs, st) } })
+        { R(b2, tb, eb, st) -> case clauses st env cs of
+            { CA(cs2, ecs, st) -> R(EHandle(l, box b2, cs2), tb, sUnion (sDelete l (expand st eb)) ecs, st) } })
     | ECocase(d, tys, bs) -> (case get d (sigCodata (envSig env)) of
         { None -> R(tm, TUnit, Nil, failSt st "Unbound" (string.concat "codata " (symStr (stTab st) d)))
         | Some(po) -> let (ps, obs) = po in
-            let (tys2, st) = if isNil (unbox tys) then freshTys st ps else fills st (map allocTy (unbox tys)) in
-            (case cocaseTerm st env d tys2 (unbox bs) of { C(c2, ec, st) -> R(c2, TData(d, box tys2), Nil, st) }) })
+            let (tys2, st) = if isNil tys then freshTys st ps else fills st (map allocTy tys) in
+            (case cocaseTerm st env d tys2 bs of { C(c2, ec, st) -> R(c2, TData(d, tys2), Nil, st) }) })
     | ETyApp(f, tys) -> (case get f (sigDefs (envSig env)) of
         { Some(t) -> (case t of
             { TForall(vs, es, b) ->
-                if length (unbox tys) != length vs then R(tm, TUnit, Nil, failSt st "Mismatch" (string.concat (symStr (stTab st) f) ": wrong type arguments"))
-                else (let (tys2, st) = fills st (unbox tys) in instantiate st env f vs es (unbox b) tys2)
+                if length tys != length vs then R(tm, TUnit, Nil, failSt st "Mismatch" (string.concat (symStr (stTab st) f) ": wrong type arguments"))
+                else (let (tys2, st) = fills st tys in instantiate st env f vs es (unbox b) tys2)
             | _ -> R(tm, TUnit, Nil, failSt st "Mismatch" (string.concat (symStr (stTab st) f) ": wrong type arguments")) })
         | None -> R(tm, TUnit, Nil, failSt st "Mismatch" (string.concat (symStr (stTab st) f) ": wrong type arguments")) })
     | EProj(e, o) -> (case infer st env (unbox e) of
         { R(e2, te, ee, st) -> case zonk st te of
-            { TData(d, tys) -> if isNil (unbox tys) && has d (envBits env) then bitsProj st env e2 ee d o
-                else if fieldIndex o (recordFieldsOf env d) 0 >= 0 then recordProj st env e2 ee d (unbox tys) (recordFieldsOf env d) o
+            { TData(d, tys) -> if isNil tys && has d (envBits env) then bitsProj st env e2 ee d o
+                else if fieldIndex o (recordFieldsOf env d) 0 >= 0 then recordProj st env e2 ee d tys (recordFieldsOf env d) o
                 else (case get d (sigCodata (envSig env)) of
                 { Some(po) -> let (ps, obs) = po in
                     (case firstOf (\c. case c of { Ctor(n, ts) -> if eq n o then Some(nth 0 ts) else None }) obs of
-                      { Some(ot) -> R(EProj(box e2, o), substTy (fromPairs (zipL ps (unbox tys))) map.Tip ot, ee, st)
+                      { Some(ot) -> R(EProj(box e2, o), substTy (fromPairs (zipL ps tys)) map.Tip ot, ee, st)
                       | None -> R(tm, TUnit, Nil, failSt st "Mismatch" (string.concat "can't tell the type before ." (symStr (stTab st) o))) })
                 | None -> R(tm, TUnit, Nil, failSt st "Mismatch" (string.concat "can't tell the type before ." (symStr (stTab st) o))) })
             | z -> R(tm, TUnit, Nil, failSt st "Mismatch" (string.concat "can't tell the type before ." (symStr (stTab st) o))) } })
@@ -1099,12 +1080,12 @@ def infer : St -> Env -> Term ->{Diverge, Panic} R =
         { Some(xt) -> let (x2, t) = xt in R(EBorrowMut(x2), t, Nil, st)
         | None -> R(tm, TUnit, Nil, failSt st "NotAPlace" (string.concat (symStr (stTab st) x) " is not a local variable")) })
     | EBits(c, fs) ->
-        if string.equal (symStr (stTab st) c) "%upd" then recordUpd st env (unbox fs)
+        if string.equal (symStr (stTab st) c) "%upd" then recordUpd st env fs
         else (case get c (sigRecords (envSig env)) of
-          { Some(rfs) -> recordLit st env c rfs (unbox fs)
+          { Some(rfs) -> recordLit st env c rfs fs
           | None -> (case get c (envBits env) of
               { None -> R(tm, TUnit, Nil, failSt st "Unbound" (string.concat "bitdata " (symStr (stTab st) c)))
-              | Some(info) -> let (it, fields) = info in bitsLit st env c it fields (unbox fs) }) }) }
+              | Some(info) -> let (it, fields) = info in bitsLit st env c it fields fs }) }) }
 
 -- A polymorphic definition at these types and fresh effect variables: f[τ̄; ε̄]. The core
 -- term carries the effect arguments after the types, each as the row of Unit ->ε Unit.
@@ -1134,12 +1115,12 @@ def instantiate : St -> Env -> u32 -> List (u32, u32) -> List u32 -> Ty -> List 
   \st env f vs es body tys.
     let (effs, st) = freshEffs st es in
     let t = substTy (fromPairs (zipL (map fst vs) tys)) (fromPairs (zipL es effs)) body in
-    R(ETyApp(f, box (append tys (map effArg effs))), t, diverge env f, st)
+    R(ETyApp(f, append tys (map effArg effs)), t, diverge env f, st)
 
 def freshEffs : St -> List u32 ->{Diverge, Panic} (List (List u32), St) =
   \st es. case es of
     { Nil -> (Nil, st)
-    | Cons(e, rest) -> let (v, st) = freshName st in let (more, st) = freshEffs st (unbox rest) in (Cons(one v, box more), st) }
+    | Cons(e, rest) -> let (v, st) = freshName st in let (more, st) = freshEffs st rest in (Cons(one v, more), st) }
 
 def effArg : List u32 -> Ty = \e. TFun(box TUnit, e, box TUnit)
 
@@ -1153,7 +1134,7 @@ def primType : u32 -> Ty ->{Panic} (Ty, List u32) =
   \op t.
     if (op == sEq ()) || (op == sLt ()) then (TBool, Nil)
     else if (op == sAdd ()) || (op == sSub ()) || (op == sMul ()) || (op == sDiv ()) || (op == sRem ()) then (t, one (sPanic ()))
-    else if isOptArithSym op then (TData(sOption (), box (ty1 t)), Nil)
+    else if isOptArithSym op then (TData(sOption (), ty1 t), Nil)
     else (t, Nil)
 
 def inferApp : St -> Env -> Term -> Term -> Term ->{Diverge, Panic} R =
@@ -1201,8 +1182,8 @@ def isArena : Env -> Term ->{Diverge} Bool =
 
 def inferPar : St -> Env -> Term -> List Term ->{Diverge, Panic} R =
   \st env tm args. case args of
-    { Cons(f, r1) -> (case unbox r1 of
-        { Cons(g, r2) -> if isNil (unbox r2) then
+    { Cons(f, r1) -> (case r1 of
+        { Cons(g, r2) -> if isNil r2 then
             (case infer st env (EApp(box f, box EUnit)) of
               { R(cf, ta, ef, st) -> case infer st env (EApp(box g, box EUnit)) of
                   { R(cg, tb, eg, st) -> case (cf, cg) of
@@ -1215,24 +1196,24 @@ def inferPar : St -> Env -> Term -> List Term ->{Diverge, Panic} R =
 
 def inferParMap : St -> Env -> Term -> List Term ->{Diverge, Panic} R =
   \st env tm args. case args of
-    { Cons(f, r1) -> (case unbox r1 of
-        { Cons(xs, r2) -> if isNil (unbox r2) then
+    { Cons(f, r1) -> (case r1 of
+        { Cons(xs, r2) -> if isNil r2 then
             (let (a, st) = freshTy st in let (b, st) = freshTy st in let (ef, st) = freshName st in
-             case check st env xs (TData(sArray (), box (ty1 a))) of
+             case check st env xs (TData(sArray (), ty1 a)) of
                { C(xs2, e2, st) -> case check st env f (TFun(box a, one ef, box b)) of
                    { C(f2, e1, st) ->
-                       let head = ETyApp(sParMap (), box (Cons(a, box (ty1 b)))) in
-                       R(EApp(box (EApp(box head, box f2)), box xs2), TData(sArray (), box (ty1 b)), sInsert (sAlloc ()) (sInsert ef (sUnion e1 e2)), setIv st None) } })
+                       let head = ETyApp(sParMap (), Cons(a, ty1 b)) in
+                       R(EApp(box (EApp(box head, box f2)), box xs2), TData(sArray (), ty1 b), sInsert (sAlloc ()) (sInsert ef (sUnion e1 e2)), setIv st None) } })
             else R(tm, TUnit, Nil, failSt st "Mismatch" "parMap takes 2 arguments")
         | Nil -> R(tm, TUnit, Nil, failSt st "Mismatch" "parMap takes 2 arguments") })
     | Nil -> R(tm, TUnit, Nil, failSt st "Mismatch" "parMap takes 2 arguments") }
 
 def inferThreadSpawn : St -> Env -> Term -> List Term ->{Diverge, Panic} R =
   \st env tm args. case args of
-    { Cons(f, r1) -> if isNil (unbox r1) then
+    { Cons(f, r1) -> if isNil r1 then
         (case infer st env (EApp(box f, box EUnit)) of
           { R(cf, ta, ef, st) -> case cf of
-              { EApp(f2, u) -> R(EApp(box EVar(sThreadSpawn ()), box (unbox f2)), TData(sTask (), box (ty1 ta)), sInsert (sAlloc ()) (sInsert (sThread ()) ef), setIv st None)
+              { EApp(f2, u) -> R(EApp(box EVar(sThreadSpawn ()), box (unbox f2)), TData(sTask (), ty1 ta), sInsert (sAlloc ()) (sInsert (sThread ()) ef), setIv st None)
               | _ -> R(tm, TUnit, Nil, failSt st "Mismatch" "threadSpawn takes a function of Unit: threadSpawn (\\u. e)") } })
         else R(tm, TUnit, Nil, failSt st "Mismatch" "threadSpawn takes 1 argument")
     | Nil -> R(tm, TUnit, Nil, failSt st "Mismatch" "threadSpawn takes 1 argument") }
@@ -1242,26 +1223,26 @@ def inferThreadSpawn : St -> Env -> Term -> List Term ->{Diverge, Panic} R =
 def floatOpType : u32 -> Option (List Ty, Ty) =
   \x. let f = TInt(sF64 ()) in
     if (x == sFloatSqrt ()) || (x == sFloatExp ()) || (x == sFloatLog ()) || (x == sFloatSin ()) || (x == sFloatCos ()) || (x == sFloatFloor ()) then Some((ty1 f, f))
-    else if (x == sFloatPow ()) then Some((Cons(f, box (ty1 f)), f))
+    else if (x == sFloatPow ()) then Some((Cons(f, ty1 f), f))
     else if (x == sFloatToBits ()) then Some((ty1 f, TInt(sU64 ())))
     else if (x == sFloatFromBits ()) then Some((ty1 (TInt(sU64 ())), f))
     else None
 
 def arrayOpType : u32 -> Ty -> Option (List Ty, (Ty, List u32)) =
-  \x a. let arr = TData(sArray (), box (ty1 a)) in let i = TInt(sI64 ()) in
+  \x a. let arr = TData(sArray (), ty1 a) in let i = TInt(sI64 ()) in
     if (x == sArrayEmpty ()) then Some((Nil, (arr, Nil)))
-    else if (x == sArrayNew ()) then Some((Cons(i, box (ty1 a)), (arr, one (sPanic ()))))
+    else if (x == sArrayNew ()) then Some((Cons(i, ty1 a), (arr, one (sPanic ()))))
     else if (x == sArrayLength ()) then Some((ty1 arr, (i, Nil)))
-    else if (x == sArrayGet ()) then Some((Cons(arr, box (ty1 i)), (a, one (sPanic ()))))
-    else if (x == sArraySet ()) then Some((Cons(arr, box (Cons(i, box (ty1 a)))), (arr, one (sPanic ()))))
-    else if (x == sArrayPush ()) then Some((Cons(arr, box (ty1 a)), (arr, Nil)))
+    else if (x == sArrayGet ()) then Some((Cons(arr, ty1 i), (a, one (sPanic ()))))
+    else if (x == sArraySet ()) then Some((Cons(arr, Cons(i, ty1 a)), (arr, one (sPanic ()))))
+    else if (x == sArrayPush ()) then Some((Cons(arr, ty1 a), (arr, Nil)))
     else if (x == sArrayPop ()) then Some((ty1 arr, (arr, one (sPanic ()))))
-    else if (x == sArrayCompare ()) then (let bs = TData(sArray (), box (ty1 (TInt(sU8 ())))) in Some((Cons(bs, box (ty1 bs)), (i, Nil))))
-    else if (x == sThreadJoin ()) then Some((ty1 (TData(sTask (), box (ty1 a))), (a, one (sThread ()))))
-    else if (x == sChanNew ()) then Some((ty1 TUnit, (TPair(box (TData(sSender (), box (ty1 a))), box (TData(sReceiver (), box (ty1 a)))), one (sThread ()))))
-    else if (x == sChanSend ()) then Some((Cons(TData(sSender (), box (ty1 a)), box (ty1 a)), (TData(sSender (), box (ty1 a)), one (sThread ()))))
-    else if (x == sChanClose ()) then Some((ty1 (TData(sSender (), box (ty1 a))), (TUnit, one (sThread ()))))
-    else if (x == sChanRecv ()) then Some((ty1 (TData(sReceiver (), box (ty1 a))), (TData(sOption (), box (ty1 (TPair(box a, box (TData(sReceiver (), box (ty1 a))))))), one (sThread ()))))
+    else if (x == sArrayCompare ()) then (let bs = TData(sArray (), ty1 (TInt(sU8 ()))) in Some((Cons(bs, ty1 bs), (i, Nil))))
+    else if (x == sThreadJoin ()) then Some((ty1 (TData(sTask (), ty1 a)), (a, one (sThread ()))))
+    else if (x == sChanNew ()) then Some((ty1 TUnit, (TPair(box (TData(sSender (), ty1 a)), box (TData(sReceiver (), ty1 a))), one (sThread ()))))
+    else if (x == sChanSend ()) then Some((Cons(TData(sSender (), ty1 a), ty1 a), (TData(sSender (), ty1 a), one (sThread ()))))
+    else if (x == sChanClose ()) then Some((ty1 (TData(sSender (), ty1 a)), (TUnit, one (sThread ()))))
+    else if (x == sChanRecv ()) then Some((ty1 (TData(sReceiver (), ty1 a)), (TData(sOption (), ty1 (TPair(box a, box (TData(sReceiver (), ty1 a))))), one (sThread ()))))
     else None
 
 def isSome : forall (a : Free). Option a -> Bool = \o. case o of { Some(x) -> true | None -> false }
@@ -1281,10 +1262,10 @@ def clauses : St -> Env -> List Alt ->{Diverge, Panic} CA =
         { Alt(op, xs, b) -> case get op (sigOps (envSig env)) of
             { None -> CA(Nil, Nil, failSt st "Unbound" (string.concat "operation " (symStr (stTab st) op)))
             | Some(info) -> let (l, ar) = info in let (ta, tr) = ar in
-                let (xs2, es) = binders st env (zipL xs (Cons(ta, box Nil))) in let (env2, st) = es in
+                let (xs2, es) = binders st env (zipL xs (Cons(ta, Nil))) in let (env2, st) = es in
                 case check st env2 b tr of
-                  { C(b2, eb, st) -> case clauses st env (unbox more) of
-                      { CA(rest, er, st) -> CA(Cons(Alt(op, xs2, b2), box rest), sUnion eb er, st) } } } } }
+                  { C(b2, eb, st) -> case clauses st env more of
+                      { CA(rest, er, st) -> CA(Cons(Alt(op, xs2, b2), rest), sUnion eb er, st) } } } } }
 
 -- A case; with an expected type, its branches (stTab st) are checked against it (Keel.Infer.caseOf).
 def caseOf : St -> Env -> Term -> List Alt -> Option Ty ->{Diverge, Panic} R =
@@ -1293,11 +1274,11 @@ def caseOf : St -> Env -> Term -> List Alt -> Option Ty ->{Diverge, Panic} R =
       let et = case shallow st te0 of { TBox(c) -> (EUnbox(box e0), unbox c) | _ -> (e0, te0) } in
       let (e2, te) = et in
       case alts of
-        { Nil -> R(ECase(box e2, box Nil), TUnit, ee, failSt st "NonExhaustive" "empty case")
+        { Nil -> R(ECase(box e2, Nil), TUnit, ee, failSt st "NonExhaustive" "empty case")
         | Cons(alt0, more) ->
             let c0 = case alt0 of { Alt(c, xs, b) -> c } in
             let (d, rest) = conInfo st env c0 Nil in let (f0, rest) = rest in let (tys, st) = rest in
-            let st = rel st false te (TData(d, box tys)) in
+            let st = rel st false te (TData(d, tys)) in
             let (resTy, st) = case mex of { Some(t) -> (t, st) | None -> freshTy st } in
             let s = envSig env in
             let listed = map (\al. case al of { Alt(c, xs, b) -> c }) alts in
@@ -1306,11 +1287,11 @@ def caseOf : St -> Env -> Term -> List Alt -> Option Ty ->{Diverge, Panic} R =
               { Alt(c, xs, b) ->
                   if (c == sUnderscore ()) then (case rest2 of
                     { Nil -> Nil
-                    | Cons(only, more) -> if isNil (unbox more) then ty1Alt (Alt(ctorName only, map (\f. sUnderscore ()) (ctorFields only), b)) else ty1Alt al })
+                    | Cons(only, more) -> if isNil more then ty1Alt (Alt(ctorName only, map (\f. sUnderscore ()) (ctorFields only), b)) else ty1Alt al })
                   else ty1Alt al }) alts in
-            case checkAlts st env d tys resTy alts2 of { CA(alts3, eff, st) -> R(ECase(box e2, box alts3), resTy, sUnion ee eff, st) } } }
+            case checkAlts st env d tys resTy alts2 of { CA(alts3, eff, st) -> R(ECase(box e2, alts3), resTy, sUnion ee eff, st) } } }
 
-def ty1Alt : Alt -> List Alt = \a. Cons(a, box Nil)
+def ty1Alt : Alt -> List Alt = \a. Cons(a, Nil)
 
 data CA = CA(List Alt, List u32, St)
 
@@ -1328,7 +1309,7 @@ def checkAlts : St -> Env -> u32 -> List Ty -> Ty -> List Alt ->{Diverge, Panic}
                     case check st env2 b resTy of { C(b2, eb, st) -> CA(ty1Alt (Alt(c, xs2, b2)), eb, st) })) in
             case one of { CA(a1, e1, st) ->
               let iv1 = stIv st in
-              case unbox more of
+              case more of
                 { Nil -> CA(a1, e1, setIv st iv1)
                 | restAlts -> case checkAlts st env d tys resTy restAlts of
                     { CA(rest, er, st) -> CA(append a1 rest, sUnion e1 er, setIv st (joinIv iv1 (stIv st))) } } } } }
@@ -1338,8 +1319,8 @@ def binders : St -> Env -> List (u32, Ty) ->{Diverge, Panic} (List u32, (Env, St
     { Nil -> (Nil, (env, st))
     | Cons(xt, rest) -> let (x, t) = xt in
         let (x2, es) = binder st env x t in let (env2, st) = es in
-        let (xs, es) = binders st env2 (unbox rest) in let (env3, st) = es in
-        (Cons(x2, box xs), (env3, st)) }
+        let (xs, es) = binders st env2 rest in let (env3, st) = es in
+        (Cons(x2, xs), (env3, st)) }
 
 -- Bitdata, cells and queues (Keel.Infer) ---------------------------------------------------
 
@@ -1360,10 +1341,10 @@ def cellSt : Term -> Term -> Term = \k v. mApp (EVar(sCellStore ())) (mPair k (m
 def seqAll : List Term -> Term =
   \ts. case ts of
     { Nil -> EUnit
-    | Cons(t, rest) -> (case unbox rest of { Nil -> t | more -> mSeq t (seqAll more) }) }
+    | Cons(t, rest) -> (case rest of { Nil -> t | more -> mSeq t (seqAll more) }) }
 
 def letAll : List (u32, Term) -> Term -> Term =
-  \xs body. case xs of { Nil -> body | Cons(xe, rest) -> let (x, e) = xe in mLet x e (letAll (unbox rest) body) }
+  \xs body. case xs of { Nil -> body | Cons(xe, rest) -> let (x, e) = xe in mLet x e (letAll rest body) }
 
 -- A bit field of w bits, as a mask.
 def mask : u64 -> u64 = \w. if w >= 64 then 0u64 -% 1u64 else (1u64 lsl w) -% 1u64
@@ -1371,24 +1352,24 @@ def mask : u64 -> u64 = \w. if w >= 64 then 0u64 -% 1u64 else (1u64 lsl w) -% 1u
 def findField : u32 -> List Field -> Option (u64, u64) =
   \f fs. case fs of
     { Nil -> None
-    | Cons(fl, rest) -> (case fl of { Field(n, lo, w) -> if eq n f then Some((lo, w)) else findField f (unbox rest) }) }
+    | Cons(fl, rest) -> (case fl of { Field(n, lo, w) -> if eq n f then Some((lo, w)) else findField f rest }) }
 
 -- bitdata types by name, as Keel.Infer's BitsInfo.
 def bitMap : List Decl ->{Diverge} map.Map u32 (u32, List Field) =
-  \ds. fromPairs (concatMap (\d. case d of { DBitdata(n, it, fs) -> Cons((n, (it, fs)), box Nil) | _ -> Nil }) ds)
+  \ds. fromPairs (concatMap (\d. case d of { DBitdata(n, it, fs) -> Cons((n, (it, fs)), Nil) | _ -> Nil }) ds)
 
 -- range types by name, as Keel.Infer's RangeInfo.
 def rangeMap : List Decl ->{Diverge} map.Map u32 RangeInfo =
-  \ds. fromPairs (concatMap (\d. case d of { DRange(n, it, ln, lv, hn, hv) -> Cons((n, RangeInfo(it, ln, lv, hn, hv)), box Nil) | _ -> Nil }) ds)
+  \ds. fromPairs (concatMap (\d. case d of { DRange(n, it, ln, lv, hn, hv) -> Cons((n, RangeInfo(it, ln, lv, hn, hv)), Nil) | _ -> Nil }) ds)
 
 -- Bitdata and range types are their underlying integers in the output (Keel.Infer.resolveSurface).
 def resolveSurface : map.Map u32 (u32, List Field) -> map.Map u32 RangeInfo -> Ty ->{Diverge} Ty =
   \bn rn t. case t of
-    { TData(d, ts) -> (case unbox ts of
+    { TData(d, ts) -> (case ts of
         { Nil -> (case get d bn of
             { Some(info) -> let (it, fs) = info in TInt(it)
             | None -> case get d rn of { Some(ri) -> case ri of { RangeInfo(it, a, b, c, e) -> TInt(it) } | None -> t } })
-        | more -> TData(d, box (map (\a. resolveSurface bn rn a) more)) })
+        | more -> TData(d, map (\a. resolveSurface bn rn a) more) })
     | TFun(p, e, r) -> TFun(box (resolveSurface bn rn (unbox p)), e, box (resolveSurface bn rn (unbox r)))
     | TLFun(p, e, r) -> TLFun(box (resolveSurface bn rn (unbox p)), e, box (resolveSurface bn rn (unbox r)))
     | TBox(a) -> TBox(box (resolveSurface bn rn (unbox a)))
@@ -1495,7 +1476,7 @@ def fullBounds : u32 -> Option Iv =
 def intBase : map.Map u32 RangeInfo -> Ty ->{Diverge} Option u32 =
   \rn t. case t of
     { TInt(n) -> if (n == sF64 ()) then None else Some(n)
-    | TData(r, ts) -> if isNil (unbox ts) then (case get r rn of { Some(RangeInfo(it, a, b, c, e)) -> Some(it) | None -> None }) else None
+    | TData(r, ts) -> if isNil ts then (case get r rn of { Some(RangeInfo(it, a, b, c, e)) -> Some(it) | None -> None }) else None
     | _ -> None }
 
 def isIntOrRange : map.Map u32 RangeInfo -> Ty ->{Diverge} Bool =
@@ -1504,7 +1485,7 @@ def isIntOrRange : map.Map u32 RangeInfo -> Ty ->{Diverge} Bool =
 def tyIv : map.Map u32 RangeInfo -> Ty ->{Diverge} Option Iv =
   \rn t. case t of
     { TInt(n) -> if (n == sF64 ()) then None else fullBounds n
-    | TData(r, ts) -> if isNil (unbox ts) then (case get r rn of { Some(ri) -> rangeIv ri | None -> None }) else None
+    | TData(r, ts) -> if isNil ts then (case get r rn of { Some(ri) -> rangeIv ri | None -> None }) else None
     | _ -> None }
 
 def toNum : i64 -> u32 -> Term =
@@ -1594,7 +1575,7 @@ def inferConvert : St -> Env -> Term -> u32 -> Term ->{Diverge, Panic} R =
                   let safe = case (srcIv, rIv) of { (Some(siv), Some(riv)) -> fitsIv siv riv | _ -> false } in
                   if safe then
                     let outIv = case srcIv of { Some(Iv(a, b, r)) -> Some(Iv(a, b, true)) | None -> None } in
-                    R(if eq srcIt it then srcTerm else EConvert(it, box srcTerm), TData(to, box Nil), ee, setIv st outIv)
+                    R(if eq srcIt it then srcTerm else EConvert(it, box srcTerm), TData(to, Nil), ee, setIv st outIv)
                   else
                     let st = recordOv st (string.concat "conversion to " (string.concat (symStr (stTab st) to) " can fail; this makes the function Panic")) in
                     let (tmp, es) = binder st env (symTemp 1) (TInt(srcIt)) in let (envTmp, st) = es in
@@ -1612,7 +1593,7 @@ def inferConvert : St -> Env -> Term -> u32 -> Term ->{Diverge, Panic} R =
                           let hiCheck = mIf (mPrim (sLt ()) (ENum(hiN, hiV, srcIt)) (EVar(tmp))) panicVal okVal in
                           let loCheck = mIf (mPrim (sLt ()) (EVar(tmp)) (ENum(loN, loV, srcIt))) panicVal hiCheck in
                           ELet(tmp, box srcTerm, box loCheck) } in
-                    R(checked, TData(to, box Nil), sInsert (sPanic ()) ee, setIv st rIv) } } }
+                    R(checked, TData(to, Nil), sInsert (sPanic ()) ee, setIv st rIv) } } }
 
 def checkCompat : St -> Env -> Ty -> Term ->{Diverge, Panic} C =
   \st env ta b. case b of
@@ -1704,7 +1685,7 @@ def inferPrim : St -> Env -> Option u32 -> u32 -> Term -> Term ->{Diverge, Panic
                   | None -> Some(fb) })
               | (_, (_, fb)) -> fb } in
             R(EPrim(op, box a2, box b2), TInt(it), eff, setIv st iv)
-          else if isOptArithSym op then R(EPrim(op, box a2, box b2), TData(sOption (), box (ty1 (TInt(it)))), eff, setIv st None)
+          else if isOptArithSym op then R(EPrim(op, box a2, box b2), TData(sOption (), ty1 (TInt(it))), eff, setIv st None)
           else R(EPrim(op, box a2, box b2), TInt(it), eff, setIv st (bitIv op it aIv bIv))
       | None ->
           let te = primType op ta in let (t, extra) = te in
@@ -1713,7 +1694,7 @@ def inferPrim : St -> Env -> Option u32 -> u32 -> Term -> Term ->{Diverge, Panic
 
 -- Status(x): a bitdata value from its raw integer, which is its core term.
 def bitsCon : St -> Env -> u32 -> u32 -> Term ->{Diverge, Panic} R =
-  \st env c it x. case check st env x (TInt(it)) of { C(x2, ex, st) -> R(x2, TData(c, box Nil), ex, st) }
+  \st env c it x. case check st env x (TInt(it)) of { C(x2, ex, st) -> R(x2, TData(c, Nil), ex, st) }
 
 -- Status { field = e, … }: the fields shifted into place and or-ed.
 -- Records (Keel.Infer recordLit, recordUpd and the record case of e.f) ------------------------
@@ -1722,10 +1703,10 @@ def recordFieldsOf : Env -> u32 ->{Diverge} List Ctor =
   \env r. case get r (sigRecords (envSig env)) of { Some(fs) -> fs | None -> Nil }
 
 def fieldIndex : u32 -> List Ctor -> i64 ->{Diverge} i64 =
-  \f rfs i. case rfs of { Nil -> 0 - 1 | Cons(c, rest) -> if ctorName c == f then i else fieldIndex f (unbox rest) (i +% 1) }
+  \f rfs i. case rfs of { Nil -> 0 - 1 | Cons(c, rest) -> if ctorName c == f then i else fieldIndex f rest (i +% 1) }
 
 private def atOr : forall (a : Free). i64 -> a -> List a ->{Diverge} a =
-  \i d xs. case xs of { Nil -> d | Cons(x, rest) -> if i == 0 then x else atOr (i -% 1) d (unbox rest) }
+  \i d xs. case xs of { Nil -> d | Cons(x, rest) -> if i == 0 then x else atOr (i -% 1) d rest }
 
 private def isTBox : Ty -> Bool = \t. case t of { TBox(a) -> true | _ -> false }
 private def unTBox : Ty -> Ty = \t. case t of { TBox(a) -> unbox a | _ -> t }
@@ -1737,7 +1718,7 @@ private def recordFields : Env -> u32 -> List Ty -> List Ctor ->{Diverge, Panic}
     map (\p. let (ft, c) = p in (ft, isTBox ft && not (isTBox (nth 0 (ctorFields c))))) (zipL (instFields (envSig env) r tys fields) rfs)
 
 private def firstDup : List u32 -> List u32 ->{Diverge} Option u32 =
-  \seen xs. case xs of { Nil -> None | Cons(x, rest) -> if elem x seen then Some(x) else firstDup (Cons(x, box seen)) (unbox rest) }
+  \seen xs. case xs of { Nil -> None | Cons(x, rest) -> if elem x seen then Some(x) else firstDup (Cons(x, seen)) rest }
 
 -- Every field written once, and only the record's fields: (error kind, message) otherwise.
 private def fieldErr : SymTab -> u32 -> List Ctor -> List Alt -> Bool ->{Diverge, Panic} Option (Array u8, Array u8) =
@@ -1766,13 +1747,13 @@ private def fieldValues : St -> Env -> List Ctor -> List (Ty, Bool) -> List Alt 
               { C(v2, ev, st) ->
                   let (x2, es) = binder st env (mkBoxed f) ft in let (env2, st) = es in
                   let arg = if unb then EBox(box EVar(x2)) else EVar(x2) in
-                  let (more, r) = fieldValues st env rfs fts (unbox rest) in let (eff, st) = r in
-                  (Cons((x2, (v2, (j, arg))), box more), (sUnion ev eff, st)) } } }
+                  let (more, r) = fieldValues st env rfs fts rest in let (eff, st) = r in
+                  (Cons((x2, (v2, (j, arg))), more), (sUnion ev eff, st)) } } }
 
 private def letValues : List (u32, (Term, (i64, Term))) -> Term ->{Diverge} Term =
   \vs body. case vs of
     { Nil -> body
-    | Cons(v, rest) -> let (x, r) = v in let (e, ja) = r in ELet(x, box e, box (letValues (unbox rest) body)) }
+    | Cons(v, rest) -> let (x, r) = v in let (e, ja) = r in ELet(x, box e, box (letValues rest body)) }
 
 -- Constructor arguments: the written value of field j, else the old field's variable.
 private def argsFrom : i64 -> List u32 -> List (u32, (Term, (i64, Term))) ->{Diverge} List Term =
@@ -1781,7 +1762,7 @@ private def argsFrom : i64 -> List u32 -> List (u32, (Term, (i64, Term))) ->{Div
     | Cons(o, rest) ->
         let a = case firstOf (\v. let (x, r) = v in let (e, ja) = r in let (j2, arg) = ja in if j2 == j then Some(arg) else None) vs of
           { Some(arg) -> arg | None -> EVar(o) } in
-        Cons(a, box (argsFrom (j +% 1) (unbox rest) vs)) }
+        Cons(a, argsFrom (j +% 1) rest vs) }
 
 -- R { f = e, … }: the constructor, with the values evaluated in the order written.
 private def recordLit : St -> Env -> u32 -> List Ctor -> List Alt ->{Diverge, Panic} R =
@@ -1791,7 +1772,7 @@ private def recordLit : St -> Env -> u32 -> List Ctor -> List Alt ->{Diverge, Pa
         let (d, rest) = conInfo st env r Nil in let (fields, rest) = rest in let (tys, st) = rest in
         let fts = recordFields env r tys rfs in
         let (vs, rest) = fieldValues st env rfs fts fs in let (eff, st) = rest in
-        R(letValues vs (ECon(r, box tys, box (argsFrom 0 (map ctorName rfs) vs))), TData(r, box tys), eff, st) }
+        R(letValues vs (ECon(r, tys, argsFrom 0 (map ctorName rfs) vs)), TData(r, tys), eff, st) }
 
 -- e.f on a record: a case taking the field out.
 private def recordProj : St -> Env -> Term -> List u32 -> u32 -> List Ty -> List Ctor -> u32 ->{Diverge, Panic} R =
@@ -1803,7 +1784,7 @@ private def recordProj : St -> Env -> Term -> List u32 -> u32 -> List Ty -> List
     let (ft, unb) = atOr j (TUnit, false) fts in
     let x = atOr j (sEmpty ()) xs in
     let rt = if unb then unTBox ft else ft in
-    R(ECase(box e2, box Cons(Alt(d, xs, if unb then EUnbox(box EVar(x)) else EVar(x)), box Nil)), rt, ee, setIv st (tyIv (envRanges env) (zonk st rt)))
+    R(ECase(box e2, Cons(Alt(d, xs, if unb then EUnbox(box EVar(x)) else EVar(x)), Nil)), rt, ee, setIv st (tyIv (envRanges env) (zonk st rt)))
 
 -- e { f = v, … }: e, then the values, then take e apart and build it again, so a unique e is
 -- reused in place.
@@ -1814,10 +1795,10 @@ private def recordUpd : St -> Env -> List Alt ->{Diverge, Panic} R =
         { Alt(rf, xs0, e) -> case infer st env e of
             { R(e2, te, ee, st) ->
                 let zt = zonk st te in
-                let fs = unbox more in
+                let fs = more in
                 case zt of
                   { TData(r, tys) -> (case get r (sigRecords (envSig env)) of
-                      { Some(rfs) -> recordRebuild st env e2 ee r (unbox tys) rfs fs zt
+                      { Some(rfs) -> recordRebuild st env e2 ee r tys rfs fs zt
                       | None -> R(e2, TUnit, Nil, failSt st "Mismatch" (updMsg (stTab st) fs)) })
                   | _ -> R(e2, TUnit, Nil, failSt st "Mismatch" (updMsg (stTab st) fs)) } } } }
 
@@ -1834,19 +1815,19 @@ private def recordRebuild : St -> Env -> Term -> List u32 -> u32 -> List Ty -> L
         let written = map (\v. let (x, rr) = v in let (e, ja) = rr in let (j, arg) = ja in j) vs in
         let names = map (\i. if any (\w. w == i) written then sUnderscore () else mkBoxed (ctorName (atOr i (Ctor(sEmpty (), Nil)) rfs))) (range (length fts)) in
         let (olds, es) = binders st env (zipL names (map fst fts)) in let (env3, st) = es in
-        let rebuilt = ECase(box EVar(tmp), box Cons(Alt(r, olds, ECon(r, box tys, box (argsFrom 0 olds vs))), box Nil)) in
-        R(ELet(tmp, box e2, box (letValues vs rebuilt)), TData(r, box tys), sUnion ee eff, st) }
+        let rebuilt = ECase(box EVar(tmp), Cons(Alt(r, olds, ECon(r, tys, argsFrom 0 olds vs)), Nil)) in
+        R(ELet(tmp, box e2, box (letValues vs rebuilt)), TData(r, tys), sUnion ee eff, st) }
 
 def bitsLit : St -> Env -> u32 -> u32 -> List Field -> List Alt ->{Diverge, Panic} R =
   \st env b it fields fs.
     let step = \acc al. let (parts, rest) = acc in let (eff, st) = rest in case al of
       { Alt(f, xs, e) -> case findField f fields of
           { Some(lw) -> let (lo, w) = lw in case check st env e (TInt(it)) of
-              { C(e2, ee, st) -> (append parts (Cons(mPrim (sLsl ()) (mPrim (sLand ()) e2 (num (mask w) it)) (num lo it), box Nil)), (sUnion eff ee, st)) }
+              { C(e2, ee, st) -> (append parts (Cons(mPrim (sLsl ()) (mPrim (sLand ()) e2 (num (mask w) it)) (num lo it), Nil)), (sUnion eff ee, st)) }
           | None -> (parts, (eff, failSt st "Unbound" (string.concat (symStr (stTab st) b) (string.concat " has no field " (symStr (stTab st) f))))) } } in
     let (parts, rest) = foldl step (Nil, (Nil, st)) fs in
     let (eff, st) = rest in
-    R(foldl (\acc p. mPrim (sLor ()) acc p) (num 0 it) parts, TData(b, box Nil), eff, st)
+    R(foldl (\acc p. mPrim (sLor ()) acc p) (num 0 it) parts, TData(b, Nil), eff, st)
 
 -- s.field and s.raw on a bitdata value s.
 def bitsProj : St -> Env -> Term -> List u32 -> u32 -> u32 ->{Diverge, Panic} R =
@@ -1869,7 +1850,7 @@ def spread : Term -> Option (u32, List Term) =
   \a. case unAt a of
     { EVar(c) -> Some((c, Nil))
     | EPair(c, x) -> (case unAt (unbox c) of
-        { EVar(n) -> Some((n, case unAt (unbox x) of { EPair(i, v) -> Cons(unAt (unbox i), box Cons(unAt (unbox v), box Nil)) | other -> Cons(unAt (unbox x), box Nil) }))
+        { EVar(n) -> Some((n, case unAt (unbox x) of { EPair(i, v) -> Cons(unAt (unbox i), Cons(unAt (unbox v), Nil)) | other -> Cons(unAt (unbox x), Nil) }))
         | _ -> None })
     | _ -> None }
 
@@ -1919,13 +1900,13 @@ def cellAccess : St -> Env -> u32 -> u32 -> u32 -> Bool -> u64 -> u64 -> List Te
       (case args of { Nil -> R(cellLd it (numL off (sUsize ())), TInt(it), shared, setIv st (fullBounds it)) | _ -> bad })
     else if (acc == sSet ()) && not arr then
       (case args of
-        { Cons(v, rest) -> if isNil (unbox rest) then
+        { Cons(v, rest) -> if isNil rest then
             (case check st env v (TInt(it)) of { C(v2, ev, st) -> R(cellSt (numL off (sUsize ())) v2, TUnit, sUnion shared ev, setIv st None) })
           else bad
         | Nil -> bad })
     else if (acc == sGetAt ()) && arr then
       (case args of
-        { Cons(i, rest) -> if isNil (unbox rest) then
+        { Cons(i, rest) -> if isNil rest then
             (case cellIndex st env acc c i of { C(i2, ei, st) ->
               let iv = stIv st in
               let ok = inBounds iv in
@@ -1937,8 +1918,8 @@ def cellAccess : St -> Env -> u32 -> u32 -> u32 -> Bool -> u64 -> u64 -> List Te
         | Nil -> bad })
     else if (acc == sSetAt ()) && arr then
       (case args of
-        { Cons(i, r1) -> (case unbox r1 of
-            { Cons(v, r2) -> if isNil (unbox r2) then
+        { Cons(i, r1) -> (case r1 of
+            { Cons(v, r2) -> if isNil r2 then
                 (case cellIndex st env acc c i of { C(i2, ei, st) ->
                  let iv = stIv st in
                  let ok = inBounds iv in
@@ -1973,24 +1954,24 @@ def postTerm : St -> Env -> u32 -> u64 -> u32 -> List (u32, List u32) -> List Te
   \st env q n d cs args.
     let bad = R(EUnit, TUnit, Nil, failSt st "Mismatch" (string.concat "post(" (string.concat (symStr (stTab st) q) (string.concat ", m): m is a " (string.concat (symStr (stTab st) d) " constructor written out there, as in post(q, C(…))"))))) in
     case args of
-      { Cons(m, rest) -> if not (isNil (unbox rest)) then bad else
+      { Cons(m, rest) -> if not (isNil rest) then bad else
           (case m of
-            { ECon(c, tys, es) -> if not (isNil (unbox tys)) then bad else
+            { ECon(c, tys, es) -> if not (isNil tys) then bad else
                 (case ctorIndex c cs 0 of
                   { None -> bad
                   | Some(jf) -> let (j, fs) = jf in
-                      if length (unbox es) != length fs then R(EUnit, TUnit, Nil, failSt st "Mismatch" (string.concat (symStr (stTab st) c) " has a different number of fields"))
-                      else postBody st env q n j fs (unbox es) })
+                      if length es != length fs then R(EUnit, TUnit, Nil, failSt st "Mismatch" (string.concat (symStr (stTab st) c) " has a different number of fields"))
+                      else postBody st env q n j fs es })
             | _ -> bad })
       | Nil -> bad }
 
 def ctorIndex : u32 -> List (u32, List u32) -> i64 ->{Diverge, Panic} Option (i64, List u32) =
   \c cs j. case cs of
     { Nil -> None
-    | Cons(m, rest) -> let (name, fs) = m in if eq name c then Some((j, fs)) else ctorIndex c (unbox rest) (j + 1) }
+    | Cons(m, rest) -> let (name, fs) = m in if eq name c then Some((j, fs)) else ctorIndex c rest (j + 1) }
 
 def numberedTemps : i64 -> i64 ->{Diverge, Panic} List u32 =
-  \i k. if i < k then Cons(symTemp (100 +% i), box (numberedTemps (i + 1) k)) else Nil
+  \i k. if i < k then Cons(symTemp (100 +% i), numberedTemps (i + 1) k) else Nil
 
 def postBody : St -> Env -> u32 -> u64 -> i64 -> List u32 -> List Term ->{Diverge, Panic} R =
   \st env q n j fs es.
@@ -2007,7 +1988,7 @@ def postBody : St -> Env -> u32 -> u64 -> i64 -> List u32 -> List Term ->{Diverg
     let ld = \slot. cellLd (sU32 ()) (numL (off slot) (sUsize ())) in
     let full = mPrim (sEq ()) (mPrim (sSubW ()) hv (ld 1)) (numL n (sU32 ())) in
     let stores = Cons(cellSt (at 4) (numL (j as u64) (sU32 ())),
-                      box (append (map (\ix. let (i, x) = ix in cellSt (at (5 +% i)) (EVar(x))) (zipL (range (length xs)) xs)) (Cons(cellSt (numL (off 0) (sUsize ())) (wrap hv), box Nil)))) in
+                      append (map (\ix. let (i, x) = ix in cellSt (at (5 +% i)) (EVar(x))) (zipL (range (length xs)) xs)) (Cons(cellSt (numL (off 0) (sUsize ())) (wrap hv), Nil))) in
     let body = mLet h (ld 0) (mIf full (cellSt (numL (off 2) (sUsize ())) (wrap (ld 2))) (seqAll stores)) in
     R(letAll (zipL xs es2) body, TUnit, sInsert (sShared ()) ee, st) }
 
@@ -2024,7 +2005,7 @@ def receiveOf : Env -> Term ->{Diverge} Option u32 =
 def armOf : List Alt -> u32 -> (List u32, Term) =
   \alts c. case alts of
     { Nil -> (Nil, EUnit)
-    | Cons(al, rest) -> (case al of { Alt(k, xs, b) -> if eq k c then (xs, b) else armOf (unbox rest) c }) }
+    | Cons(al, rest) -> (case al of { Alt(k, xs, b) -> if eq k c then (xs, b) else armOf rest c }) }
 
 def bindX : u32 -> Term -> Term -> Term = \x e b. if (x == sUnderscore ()) then b else mLet x e b
 
@@ -2038,7 +2019,7 @@ def rcvFields : u32 -> List u32 -> List u32 -> i64 -> Term ->{Diverge, Panic} Te
     { Nil -> base
     | Cons(x, xr) -> (case fs of
         { Nil -> base
-        | Cons(f, fr) -> bindX x (mConv f (rcvGetAt q (5 +% i) (EVar(symTemp 4)))) (rcvFields q (unbox xr) (unbox fr) (i + 1) base) }) }
+        | Cons(f, fr) -> bindX x (mConv f (rcvGetAt q (5 +% i) (EVar(symTemp 4)))) (rcvFields q xr fr (i + 1) base) }) }
 
 -- Each message's arm, as a chain of ifs on the tag.
 def rcvChain : u32 -> List Alt -> List (u32, List u32) -> i64 -> Term ->{Diverge, Panic} Term =
@@ -2046,11 +2027,11 @@ def rcvChain : u32 -> List Alt -> List (u32, List u32) -> i64 -> Term ->{Diverge
     { Nil -> emptyArm
     | Cons(m, rest) -> let (c, fs) = m in let (xs, b) = armOf alts c in
         let body = rcvFields q xs fs 0 (mSeq (rcvSet q 1 (mPrim (sAddW ()) (EVar(symTemp 7)) (numL 1 (sEmpty ())))) b) in
-        if isNil (unbox rest) then body
-        else mIf (mPrim (sEq ()) (EVar(symTemp 5)) (numL (j as u64) (sEmpty ()))) body (rcvChain q alts (unbox rest) (j + 1) emptyArm) }
+        if isNil rest then body
+        else mIf (mPrim (sEq ()) (EVar(symTemp 5)) (numL (j as u64) (sEmpty ()))) body (rcvChain q alts rest (j + 1) emptyArm) }
 
 def lookupArity : u32 -> List (u32, i64) ->{Diverge} Option i64 =
-  \c ws. case ws of { Nil -> None | Cons(w, rest) -> let (k, a) = w in if eq k c then Some(a) else lookupArity c (unbox rest) }
+  \c ws. case ws of { Nil -> None | Cons(w, rest) -> let (k, a) = w in if eq k c then Some(a) else lookupArity c rest }
 
 -- case receive(q) of { C(x, …) -> e | … | Lost(n) -> e | Empty -> e } as cell accesses
 -- (Keel.Infer.receiveTerm): the alternatives are validated first.
@@ -2059,7 +2040,7 @@ def receiveTerm : St -> Env -> u32 -> List Alt ->{Diverge, Panic} (Term, St) =
     { None -> (EUnit, st)
     | Some(info) -> let (n, dcs) = info in let (d, cs) = dcs in
         let tab = stTab st in
-        let want = append (map (\m. let (c, fs) = m in (c, length fs)) cs) (Cons((sLost (), 1), box Cons((sEmptyCtor (), 0), box Nil))) in
+        let want = append (map (\m. let (c, fs) = m in (c, length fs)) cs) (Cons((sLost (), 1), Cons((sEmptyCtor (), 0), Nil))) in
         let names = map (\al. case al of { Alt(c, xs, b) -> c }) alts in
         let st = foldl (\st al. case al of { Alt(c, xs, b) -> case lookupArity c want of
           { None -> failSt st "Mismatch" (string.concat "receive(" (string.concat (symStr tab q) (string.concat "): " (if (c == sUnderscore ()) then "_ would hide a message" else string.concat (symStr tab c) (string.concat " is not a " (string.concat (symStr tab d) " message"))))))
@@ -2100,7 +2081,7 @@ def queueErr : Sig -> u32 -> u32 -> u64 ->{Diverge, Panic} Option (Array u8) =
               | _ -> Some(errLine "Mismatch" (string.concat "queue message " (string.concat (symStr (sigTab s) (ctorName c)) ": a field is an integer of up to 32 bits, or a usize"))) }) (ctorFields c)) cs }}
 
 def queueDecls : List Decl -> List (u32, (u32, u64)) =
-  \ds. case ds of { Nil -> Nil | Cons(d, rest) -> (case d of { DQueue(n, dn, len) -> Cons((n, (dn, len)), box (queueDecls (unbox rest))) | _ -> queueDecls (unbox rest) }) }
+  \ds. case ds of { Nil -> Nil | Cons(d, rest) -> (case d of { DQueue(n, dn, len) -> Cons((n, (dn, len)), queueDecls rest) | _ -> queueDecls rest }) }
 
 -- The queues (capacity, message type, constructors with the integer type of each field), the
 -- bitdata types and the cells (Keel.Syntax.queueCells for a queue's) of a program.
@@ -2109,30 +2090,29 @@ def xsOf : Sig -> List Decl ->{Diverge, Panic} Xs =
     let queues = map (\qd. let (q, dn) = qd in let (d, n) = dn in
       (q, (n, (d, map (\c. (ctorName c, map (\f. case f of { TInt(it) -> it | _ -> sI64 () }) (ctorFields c))) (dataCtors s d))))) (queueDecls user) in
     let (slots, end) = foldl (\acc d. let (cs, o) = acc in case d of
-      { DCell(n, it, arr, len, v) -> (Cons((n, (it, (arr, (len, o)))), box cs), o +% (if arr then len else 1u64))
+      { DCell(n, it, arr, len, v) -> (Cons((n, (it, (arr, (len, o)))), cs), o +% (if arr then len else 1u64))
       | _ -> acc }) (Nil, 0u64) (cellDecls s user) in
     Xs(bitMap user, fromPairs slots, fromPairs queues, rangeMap user, map.Tip)
 
 -- The program's cells in declaration order, each queue's (Keel.Syntax.queueCells) in its place.
 def cellDecls : Sig -> List Decl ->{Diverge, Panic} List Decl =
   \s user. concatMap (\d. case d of
-    { DCell(n, it, arr, len, v) -> Cons(d, box Nil)
+    { DCell(n, it, arr, len, v) -> Cons(d, Nil)
     | DQueue(q, dn, n) -> queueCells q n (foldl (\m c. if length (ctorFields c) > m then length (ctorFields c) else m) 0 (dataCtors s dn))
     | _ -> Nil }) user
 
 def queueCells : u32 -> u64 -> i64 ->{Diverge, Panic} List Decl =
   \q n k. let mk = \slot it arr. DCell(queueCellSym q slot, it, arr, if arr then n else 0, 0) in
-    Cons(mk 0 (sU32 ()) false, box Cons(mk 1 (sU32 ()) false, box Cons(mk 2 (sU32 ()) false, box Cons(mk 3 (sU32 ()) false, box
-      Cons(mk 4 (sU32 ()) true, box (map (\i. mk (5 +% i) (sUsize ()) true) (range k)))))))
+    Cons(mk 0 (sU32 ()) false, Cons(mk 1 (sU32 ()) false, Cons(mk 2 (sU32 ()) false, Cons(mk 3 (sU32 ()) false, Cons(mk 4 (sU32 ()) true, map (\i. mk (5 +% i) (sUsize ()) true) (range k))))))
 
 -- Keel.Infer.taskPass: check each task, give every cell its ceiling (the highest priority of
 -- the tasks that use it), reject a use below the ceiling outside lock, and make each lock a
 -- raise and restore of the PLIC threshold. DTask stays, for checkCore's effect check.
 def taskPass : SymTab -> List Decl -> Term ->{Diverge, Panic} (List Decl, (Term, Option (Array u8))) =
   \tab ds prog.
-    let tasks = concatMap (\d. case d of { DTask(f, p, m) -> Cons((f, (p, m)), box Nil) | _ -> Nil }) ds in
+    let tasks = concatMap (\d. case d of { DTask(f, p, m) -> Cons((f, (p, m)), Nil) | _ -> Nil }) ds in
     if isNil tasks then (ds, (prog, None)) else
-    let defs = fromPairs (concatMap (\d. case d of { DDef(f, t, e) -> Cons((f, (t, e)), box Nil) | _ -> Nil }) ds) in
+    let defs = fromPairs (concatMap (\d. case d of { DDef(f, t, e) -> Cons((f, (t, e)), Nil) | _ -> Nil }) ds) in
     let cells = sFrom (concatMap (\d. case d of { DCell(n, it, arr, len, v) -> one n | _ -> Nil }) ds) in
     let bad = \msg. Some(errLine "Mismatch" msg) in
     let checkTask = \fpm. let (f, pm) = fpm in let (p, m) = pm in
@@ -2150,7 +2130,7 @@ def taskPass : SymTab -> List Decl -> Term ->{Diverge, Panic} (List Decl, (Term,
               | _ -> bad "task: its type must be Unit ->{…, !Alloc, !Recurse} Unit, without Diverge" }) } in
     let irqs = map (\fpm. let (f, pm) = fpm in let (p, m) = pm in m) tasks in
     let dupIrq = if dupU64 irqs then bad "two tasks are on the same irq" else None in
-    let ctxs = Cons((0u64, prog), box (map (\fpm. let (f, pm) = fpm in let (p, m) = pm in (p, EVar(f))) tasks)) in
+    let ctxs = Cons((0u64, prog), map (\fpm. let (f, pm) = fpm in let (p, m) = pm in (p, EVar(f))) tasks) in
     let usesOf = \root. lockUses defs cells root in
     let taskUses = concatMap (\pr. let (p, root) = pr in map (\u. let (c, ls) = u in (c, p)) (usesOf root)) (drop1 ctxs) in
     let ceiling = \c. foldl (\k cp. let (c2, p) = cp in if c2 == c && p > k then p else k) 0u64 taskUses in
@@ -2160,13 +2140,13 @@ def taskPass : SymTab -> List Decl -> Term ->{Diverge, Panic} (List Decl, (Term,
     let ds2 = map (\d. case d of { DDef(f, t, e) -> DDef(f, t, lowerLocks ceiling e) | other -> other }) ds in
     (ds2, (lowerLocks ceiling prog, err))
 
-private def drop1 : forall (a : Free). List a -> List a = \xs. case xs of { Nil -> Nil | Cons(x, rest) -> unbox rest }
+private def drop1 : forall (a : Free). List a -> List a = \xs. case xs of { Nil -> Nil | Cons(x, rest) -> rest }
 
 private def dupU64 : List u64 ->{Diverge} Bool =
-  \xs. case xs of { Nil -> false | Cons(x, rest) -> elemU64 x (unbox rest) || dupU64 (unbox rest) }
+  \xs. case xs of { Nil -> false | Cons(x, rest) -> elemU64 x rest || dupU64 rest }
 
 private def elemU64 : u64 -> List u64 ->{Diverge} Bool =
-  \x xs. case xs of { Nil -> false | Cons(y, rest) -> x == y || elemU64 x (unbox rest) }
+  \x xs. case xs of { Nil -> false | Cons(y, rest) -> x == y || elemU64 x rest }
 
 -- Every cell use (cell, locks held) reachable from a root, through the definitions it refers to.
 private def lockUses : map.Map u32 (Ty, Term) -> List u32 -> Term ->{Diverge, Panic} List (u32, List u32) =
@@ -2180,14 +2160,14 @@ private def lockReach : map.Map u32 (Ty, Term) -> List u32 -> List (u32, List u3
     { Nil -> (seen, acc)
     | Cons(fl, rest) ->
         let (f, ls) = fl in
-        if any (\sl. let (g, l2) = sl in g == f && sameSet l2 ls) seen then lockReach defs cells seen acc (unbox rest)
+        if any (\sl. let (g, l2) = sl in g == f && sameSet l2 ls) seen then lockReach defs cells seen acc rest
         else (case get f defs of
           { Some(te) ->
               let (t, e) = te in
               let (us, rs) = lockWalk defs cells Nil e in
-              lockReach defs cells (Cons(fl, box seen)) (append (map (\u. let (c, l) = u in (c, sUnion l ls)) us) acc)
-                (append (map (\r. let (g, l) = r in (g, sUnion l ls)) rs) (unbox rest))
-          | None -> lockReach defs cells seen acc (unbox rest) }) }
+              lockReach defs cells (Cons(fl, seen)) (append (map (\u. let (c, l) = u in (c, sUnion l ls)) us) acc)
+                (append (map (\r. let (g, l) = r in (g, sUnion l ls)) rs) rest)
+          | None -> lockReach defs cells seen acc rest }) }
 
 private def sameSet : List u32 -> List u32 ->{Diverge} Bool =
   \a b. isNil (sDiff a b) && isNil (sDiff b a)
@@ -2196,14 +2176,14 @@ private def sameSet : List u32 -> List u32 ->{Diverge} Bool =
 private def lockWalk : map.Map u32 (Ty, Term) -> List u32 -> List u32 -> Term ->{Diverge, Panic} (List (u32, List u32), List (u32, List u32)) =
   \defs cells ls tm. case tm of
     { ELock(c, e) -> lockWalk defs cells (sInsert c ls) (unbox e)
-    | EVar(x) -> if has x defs then (Nil, Cons((x, ls), box Nil)) else (Nil, Nil)
+    | EVar(x) -> if has x defs then (Nil, Cons((x, ls), Nil)) else (Nil, Nil)
     | EApp(f, a) ->
         let (us, rs) = lockWalkAll defs cells ls (children tm) in
         (case unbox f of
           { EVar(op) ->
               if (op == sGet ()) || (op == sSet ()) || (op == sGetAt ()) || (op == sSetAt ()) then
                 (case cellOfArg (unAt (unbox a)) of
-                  { Some(c) -> if elem c cells then (Cons((c, ls), box us), rs) else (us, rs)
+                  { Some(c) -> if elem c cells then (Cons((c, ls), us), rs) else (us, rs)
                   | None -> (us, rs) })
               else (us, rs)
           | _ -> (us, rs) })
@@ -2214,7 +2194,7 @@ private def lockWalkAll : map.Map u32 (Ty, Term) -> List u32 -> List u32 -> List
     { Nil -> (Nil, Nil)
     | Cons(t, rest) ->
         let (u1, r1) = lockWalk defs cells ls t in
-        let (u2, r2) = lockWalkAll defs cells ls (unbox rest) in
+        let (u2, r2) = lockWalkAll defs cells ls rest in
         (append u1 u2, append r1 r2) }
 
 private def cellOfArg : Term -> Option u32 =
@@ -2248,15 +2228,15 @@ private def lowerLocks : (u32 ->{Diverge, Panic} u64) -> Term ->{Diverge, Panic}
     | EVarIn(x, e, b) -> EVarIn(x, box (go (unbox e)), box (go (unbox b)))
     | EAssign(x, e) -> EAssign(x, box (go (unbox e)))
     | ESeq(a, b) -> ESeq(box (go (unbox a)), box (go (unbox b)))
-    | ECon(c, tys, args) -> ECon(c, tys, box (map go (unbox args)))
-    | ECase(e, alts) -> ECase(box (go (unbox e)), box (map (\al. case al of { Alt(k, xs, b) -> Alt(k, xs, go b) }) (unbox alts)))
+    | ECon(c, tys, args) -> ECon(c, tys, map go args)
+    | ECase(e, alts) -> ECase(box (go (unbox e)), map (\al. case al of { Alt(k, xs, b) -> Alt(k, xs, go b) }) alts)
     | EBox(e) -> EBox(box (go (unbox e)))
     | EUnbox(e) -> EUnbox(box (go (unbox e)))
     | EPair(a, b) -> EPair(box (go (unbox a)), box (go (unbox b)))
-    | EHandle(l, e, cs) -> EHandle(l, box (go (unbox e)), box (map (\al. case al of { Alt(k, xs, b) -> Alt(k, xs, go b) }) (unbox cs)))
-    | ECocase(d, tys, bs) -> ECocase(d, tys, box (map (\al. case al of { Alt(k, xs, b) -> Alt(k, xs, go b) }) (unbox bs)))
+    | EHandle(l, e, cs) -> EHandle(l, box (go (unbox e)), map (\al. case al of { Alt(k, xs, b) -> Alt(k, xs, go b) }) cs)
+    | ECocase(d, tys, bs) -> ECocase(d, tys, map (\al. case al of { Alt(k, xs, b) -> Alt(k, xs, go b) }) bs)
     | EProj(e, o) -> EProj(box (go (unbox e)), o)
-    | EBits(c, fs) -> EBits(c, box (map (\al. case al of { Alt(k, xs, b) -> Alt(k, xs, go b) }) (unbox fs)))
+    | EBits(c, fs) -> EBits(c, map (\al. case al of { Alt(k, xs, b) -> Alt(k, xs, go b) }) fs)
     | other -> other }
 
 -- Keel.Infer.queueSides: only def interrupt, and what it calls, posts to a queue; only main's
@@ -2286,13 +2266,13 @@ def sidesErr : map.Map u32 (u64, (u32, List (u32, List u32))) -> List Decl -> Te
     if wrong (sMain (), prog) || any wrong defs then Some(errLine "Mismatch" "post and receive: only def interrupt, and what it calls, posts to a queue; only main's side receives")
     else None
 
-def universe : Term ->{Diverge} List Term = \tm. Cons(tm, box (concatMap universe (children tm)))
+def universe : Term ->{Diverge} List Term = \tm. Cons(tm, concatMap universe (children tm))
 
 def reachDefs : map.Map u32 Term -> List u32 -> List u32 -> List u32 ->{Diverge} List u32 =
   \bodies names seen todo. case todo of
     { Nil -> seen
-    | Cons(f, rest) -> if elem f seen then reachDefs bodies names seen (unbox rest)
-        else reachDefs bodies names (Cons(f, box seen)) (append (sInter (freeVars (defBody bodies f)) names) (unbox rest)) }
+    | Cons(f, rest) -> if elem f seen then reachDefs bodies names seen rest
+        else reachDefs bodies names (Cons(f, seen)) (append (sInter (freeVars (defBody bodies f)) names) rest) }
 
 -- Keel.Infer.inferDecls, for a cell: its element, initial value and length.
 def cellErr : SymTab -> u32 -> u32 -> Bool -> u64 -> u64 ->{Diverge, Panic} Option (Array u8) =
@@ -2319,7 +2299,7 @@ def deflt : St -> Ty ->{Diverge, Panic} Ty =
     { TVar(v) -> if isMeta v then TUnit else t
     | TFun(p, e, r) -> TFun(box (deflt st (unbox p)), finalEff st e, box (deflt st (unbox r)))
     | TLFun(p, e, r) -> TLFun(box (deflt st (unbox p)), finalEff st e, box (deflt st (unbox r)))
-    | TData(d, ts) -> TData(d, box (map (\a. deflt st a) (unbox ts)))
+    | TData(d, ts) -> TData(d, map (\a. deflt st a) ts)
     | TBox(a) -> TBox(box (deflt st (unbox a)))
     | TPair(a, b) -> TPair(box (deflt st (unbox a)), box (deflt st (unbox b)))
     | TRef(a) -> TRef(box (deflt st (unbox a)))
@@ -2335,7 +2315,7 @@ def zonkTerm : St -> Term ->{Diverge, Panic} (Term, St) =
         if isMeta suffix then (case zonk st (TVar(suffix)) of
           { TInt(n) -> if (n == sF64 ()) then (tm, failSt st "Mismatch" "integer literal used as f64") else (ENum(neg, mag, n), st)
           | TData(r, ts) ->
-              if isNil (unbox ts) then
+              if isNil ts then
                 (case get r (stRanges st) of
                   { Some(ri) -> case ri of
                       { RangeInfo(it, ln, lv, hn, hv) ->
@@ -2358,17 +2338,17 @@ def zonkTerm : St -> Term ->{Diverge, Panic} (Term, St) =
     | ESeq(a, b) -> let (a2, st) = zonkTerm st (unbox a) in let (b2, st) = zonkTerm st (unbox b) in (ESeq(box a2, box b2), st)
     | EVarIn(x, e, b) -> let (e2, st) = zonkTerm st (unbox e) in let (b2, st) = zonkTerm st (unbox b) in (EVarIn(x, box e2, box b2), st)
     | EAssign(x, e) -> let (e2, st) = zonkTerm st (unbox e) in (EAssign(x, box e2), st)
-    | ECon(c, tys, args) -> let (args2, st) = zonkTerms st (unbox args) in (ECon(c, box (map (\t. finalTy st t) (unbox tys)), box args2), st)
+    | ECon(c, tys, args) -> let (args2, st) = zonkTerms st args in (ECon(c, map (\t. finalTy st t) tys, args2), st)
     | ECase(e, alts) ->
         let (e2, st) = zonkTerm st (unbox e) in
-        let (alts2, st) = zonkAlts st (unbox alts) in
-        (ECase(box e2, box alts2), st)
+        let (alts2, st) = zonkAlts st alts in
+        (ECase(box e2, alts2), st)
     | EHandle(l, e, cs) ->
         let (e2, st) = zonkTerm st (unbox e) in
-        let (cs2, st) = zonkAlts st (unbox cs) in
-        (EHandle(l, box e2, box cs2), st)
-    | ETyApp(f, tys) -> (ETyApp(f, box (map (\t. finalTy st t) (unbox tys))), st)
-    | ECocase(d, tys, bs) -> let (bs2, st) = zonkAlts st (unbox bs) in (ECocase(d, box (map (\t. finalTy st t) (unbox tys)), box bs2), st)
+        let (cs2, st) = zonkAlts st cs in
+        (EHandle(l, box e2, cs2), st)
+    | ETyApp(f, tys) -> (ETyApp(f, map (\t. finalTy st t) tys), st)
+    | ECocase(d, tys, bs) -> let (bs2, st) = zonkAlts st bs in (ECocase(d, map (\t. finalTy st t) tys, bs2), st)
     | EProj(e, o) -> let (e2, st) = zonkTerm st (unbox e) in (EProj(box e2, o), st)
     | EBox(e) -> let (e2, st) = zonkTerm st (unbox e) in (EBox(box e2), st)
     | EAt(f, l, c, e) -> let (e2, st) = zonkTerm st (unbox e) in (EAt(f, l, c, box e2), st)
@@ -2379,13 +2359,13 @@ def zonkTerm : St -> Term ->{Diverge, Panic} (Term, St) =
 def zonkTerms : St -> List Term ->{Diverge, Panic} (List Term, St) =
   \st ts. case ts of
     { Nil -> (Nil, st)
-    | Cons(t, rest) -> let (t2, st) = zonkTerm st t in let (rest2, st) = zonkTerms st (unbox rest) in (Cons(t2, box rest2), st) }
+    | Cons(t, rest) -> let (t2, st) = zonkTerm st t in let (rest2, st) = zonkTerms st rest in (Cons(t2, rest2), st) }
 
 def zonkAlts : St -> List Alt ->{Diverge, Panic} (List Alt, St) =
   \st alts. case alts of
     { Nil -> (Nil, st)
     | Cons(al, rest) -> case al of
-        { Alt(c, xs, b) -> let (b2, st) = zonkTerm st b in let (rest2, st) = zonkAlts st (unbox rest) in (Cons(Alt(c, xs, b2), box rest2), st) } }
+        { Alt(c, xs, b) -> let (b2, st) = zonkTerm st b in let (rest2, st) = zonkAlts st rest in (Cons(Alt(c, xs, b2), rest2), st) } }
 
 -- Pass 2: the core checker (Keel.Check) ----------------------------------------------------
 
@@ -2421,7 +2401,7 @@ def fits : u32 -> Bool -> u64 ->{Panic} Bool =
 def arith : u32 -> Option (u8, u8) = \op. symArithInfo op
 
 def registerPairOps : Unit -> List u32 =
-  \u. Cons(sWrite8 (), box Cons(sWrite32 (), box Cons(sCsrSet (), box Cons(sCellStore (), box Nil))))
+  \u. Cons(sWrite8 (), Cons(sWrite32 (), Cons(sCsrSet (), Cons(sCellStore (), Nil))))
 
 def cinfer : Sig -> List u32 -> map.Map u32 Ty -> Term ->{Diverge, Panic} Q =
   \s rec ctx tm. case tm of
@@ -2441,7 +2421,7 @@ def cinfer : Sig -> List u32 -> map.Map u32 Ty -> Term ->{Diverge, Panic} Q =
     | EFloat(neg, m, e) -> Q(TInt(sF64 ()), Nil, Nil, None)
     | EStr(bs) -> Q(tBytes (), one (sAlloc ()), Nil, None)
     | ELock(c, e) -> qErr "Mismatch" "lock outside taskPass"
-    | ETyApp(x, tys) -> if has x (sigDefs s) then ctyapp s rec x (unbox tys) else carray s rec ctx x (unbox tys) Nil
+    | ETyApp(x, tys) -> if has x (sigDefs s) then ctyapp s rec x tys else carray s rec ctx x tys Nil
     | EConvert(to, e) -> (case cinfer s rec ctx (unbox e) of
         { Q(te, ee, ue, er) -> case er of
             { Some(m) -> Q(TUnit, Nil, Nil, er)
@@ -2465,7 +2445,7 @@ def cinfer : Sig -> List u32 -> map.Map u32 Ty -> Term ->{Diverge, Panic} Q =
                               { Some(bs) -> let (base, suffix) = bs in
                                   if (base == '/' || base == '%') && suffix != 0u8 then qErr "Mismatch" "division has only the checked forms / and %"
                                   else if suffix == 0u8 then Q(ta, sUnion ea (if tyEq ta (TInt(sF64 ())) then eb else sInsert (sPanic ()) eb), u, None)
-                                  else if suffix == '?' then Q(TData(sOption (), box (ty1 ta)), sUnion ea eb, u, None)
+                                  else if suffix == '?' then Q(TData(sOption (), ty1 ta), sUnion ea eb, u, None)
                                   else Q(ta, sUnion ea eb, u, None)
                               | None -> if (op == sEq ()) || (op == sLt ()) || (op == sFGe ()) then Q(TBool, sUnion ea eb, u, None) else Q(ta, sUnion ea eb, u, None) } } } }) } })
     | EIf(c, a, b) -> (case expect s rec ctx TBool (unbox c) of
@@ -2482,7 +2462,7 @@ def cinfer : Sig -> List u32 -> map.Map u32 Ty -> Term ->{Diverge, Panic} Q =
                                 else let (u, er) = join2 (sigTab s) uc ua in Q(ta, sUnion ec (sUnion ea eb), u, er) } } } } } })
     | ELam(x, t, b) -> (case wfTy s t of
         { Some(m) -> Q(TUnit, Nil, Nil, Some(m))
-        | None -> case bindIn s rec ctx (Cons((x, t), box Nil)) (unbox b) of
+        | None -> case bindIn s rec ctx (Cons((x, t), Nil)) (unbox b) of
             { Q(tb, eb, u, er) -> case er of
                 { Some(m) -> Q(TUnit, Nil, Nil, er)
                 | None ->
@@ -2492,7 +2472,7 @@ def cinfer : Sig -> List u32 -> map.Map u32 Ty -> Term ->{Diverge, Panic} Q =
     | ELet(x, e, b) -> (case cinfer s rec ctx (unbox e) of
         { Q(te, ee, ue, er) -> case er of
             { Some(m) -> Q(TUnit, Nil, Nil, er)
-            | None -> case bindIn s rec ctx (Cons((x, te), box Nil)) (unbox b) of
+            | None -> case bindIn s rec ctx (Cons((x, te), Nil)) (unbox b) of
                 { Q(tb, eb, ub, er) -> case er of
                     { Some(m) -> Q(TUnit, Nil, Nil, er)
                     | None -> let (u, er) = join2 (sigTab s) ue ub in Q(tb, sUnion ee eb, u, er) } } } })
@@ -2503,8 +2483,8 @@ def cinfer : Sig -> List u32 -> map.Map u32 Ty -> Term ->{Diverge, Panic} Q =
                 { Q(tb, eb, ub, er) -> case er of
                     { Some(m) -> Q(TUnit, Nil, Nil, er)
                     | None -> let (u, er) = join2 (sigTab s) ua ub in Q(tb, sUnion ea eb, u, er) } } } })
-    | ECon(c, tys, args) -> ccon s rec ctx c (unbox tys) (unbox args)
-    | ECase(e, alts) -> ccase s rec ctx (unbox e) (unbox alts)
+    | ECon(c, tys, args) -> ccon s rec ctx c tys args
+    | ECase(e, alts) -> ccase s rec ctx (unbox e) alts
     | EBox(e) -> (case cinfer s rec ctx (unbox e) of { Q(t, eff, u, er) -> Q(TBox(box t), eff, u, er) })
     | EUnbox(e) -> (case cinfer s rec ctx (unbox e) of
         { Q(t, eff, u, er) -> case er of
@@ -2521,7 +2501,7 @@ def cinfer : Sig -> List u32 -> map.Map u32 Ty -> Term ->{Diverge, Panic} Q =
         { Q(te, ee, ue, er) -> case er of
             { Some(m) -> Q(TUnit, Nil, Nil, er)
             | None -> case te of
-                { TPair(ta, tb) -> (case bindIn s rec ctx (Cons((x, unbox ta), box Cons((y, unbox tb), box Nil))) (unbox b) of
+                { TPair(ta, tb) -> (case bindIn s rec ctx (Cons((x, unbox ta), Cons((y, unbox tb), Nil))) (unbox b) of
                     { Q(tr, eb, ub, er) -> case er of
                         { Some(m) -> Q(TUnit, Nil, Nil, er)
                         | None -> let (u, er) = join2 (sigTab s) ue ub in Q(tr, sUnion ee eb, u, er) } })
@@ -2530,24 +2510,24 @@ def cinfer : Sig -> List u32 -> map.Map u32 Ty -> Term ->{Diverge, Panic} Q =
         { None -> qErr "Unbound" (string.concat "effect " (string.concat (symStr (sigTab s) l) " cannot be handled"))
         | Some(ops) ->
             let names = map (\o. case o of { Ctor(op, ts) -> op }) ops in
-            if not (namesEq (sortL (map (\c. case c of { Alt(op, xs, e) -> op }) (unbox cs))) (sortL names)) then
+            if not (namesEq (sortL (map (\c. case c of { Alt(op, xs, e) -> op }) cs)) (sortL names)) then
               qErr "NonExhaustive" (string.concat "handler for " (string.concat (symStr (sigTab s) l) " must handle each operation exactly once"))
             else case cinfer s rec ctx (unbox b) of
               { Q(tb, eb, ub, er) -> case er of
                   { Some(m) -> Q(TUnit, Nil, Nil, er)
-                  | None -> case handled s rec ctx (unbox cs) of
+                  | None -> case handled s rec ctx cs of
                       { Q(t0, ecs, u0, er) -> Q(tb, sUnion (sInsert (sAlloc ()) (sDelete l eb)) ecs, ub, er) } } } })
     | ECocase(d, tys, bs) -> (case get d (sigCodata s) of
         { None -> qErr "Unbound" (string.concat "codata " (symStr (sigTab s) d))
         | Some(po) -> let (ps, obs) = po in
-            if length (unbox tys) != length ps then qErr "Mismatch" (string.concat (symStr (sigTab s) d) ": wrong number of type arguments")
-            else case firstErr (\t. wfTy s t) (unbox tys) of
+            if length tys != length ps then qErr "Mismatch" (string.concat (symStr (sigTab s) d) ": wrong number of type arguments")
+            else case firstErr (\t. wfTy s t) tys of
               { Some(m) -> Q(TUnit, Nil, Nil, Some(m))
               | None ->
-                  if not (namesEq (sortL (map (\b. case b of { Alt(o, xs, e) -> o }) (unbox bs))) (sortL (map ctorName obs))) then
+                  if not (namesEq (sortL (map (\b. case b of { Alt(o, xs, e) -> o }) bs)) (sortL (map ctorName obs))) then
                     qErr "NonExhaustive" (string.concat "cocase must define each observation of " (string.concat (symStr (sigTab s) d) " exactly once"))
                   else
-                    let tv = fromPairs (zipL ps (unbox tys)) in
+                    let tv = fromPairs (zipL ps tys) in
                     case firstErr (\b. case b of
                         { Alt(o, xs, e) -> case cinfer s rec ctx e of
                             { Q(te, ee0, ue, er) -> case er of
@@ -2558,7 +2538,7 @@ def cinfer : Sig -> List u32 -> map.Map u32 Ty -> Term ->{Diverge, Panic} Q =
                                     if not (isNil ue) then Some(errLine "LinearCapture" (string.concat "cocase branch " (string.concat (symStr (sigTab s) o) " captures linear values")))
                                     else if not (isNil ee) then Some(errLine "EffectMismatch" (string.concat "cocase branch " (string.concat (symStr (sigTab s) o) (string.concat " has effects " (showSet (sigTab s) ee)))))
                                     else if not (sub te want) then Some(mismatch (sigTab s) want te)
-                                    else None } } }) (unbox bs) of
+                                    else None } } }) bs of
                       { Some(m) -> Q(TUnit, Nil, Nil, Some(m))
                       | None -> Q(TData(d, tys), one (sAlloc ()), Nil, None) } } })
     | EProj(e, o) -> (case cinfer s rec ctx (unbox e) of
@@ -2568,7 +2548,7 @@ def cinfer : Sig -> List u32 -> map.Map u32 Ty -> Term ->{Diverge, Panic} Q =
                 { TData(d, tys) -> (case get d (sigCodata s) of
                     { Some(po) -> let (ps, obs) = po in
                         (case firstOf (\c. case c of { Ctor(n, ts) -> if eq n o then Some(nth 0 ts) else None }) obs of
-                          { Some(ot) -> let t2 = substTy (fromPairs (zipL ps (unbox tys))) map.Tip ot in Q(t2, sUnion ee (allocOf s t2), ue, None)
+                          { Some(ot) -> let t2 = substTy (fromPairs (zipL ps tys)) map.Tip ot in Q(t2, sUnion ee (allocOf s t2), ue, None)
                           | None -> qErr "Mismatch" (string.concat "no observation " (symStr (sigTab s) o)) })
                     | None -> qErr "Mismatch" (string.concat "no observation " (symStr (sigTab s) o)) })
                 | _ -> qErr "Mismatch" (string.concat "no observation " (symStr (sigTab s) o)) } } })
@@ -2582,13 +2562,13 @@ def handled : Sig -> List u32 -> map.Map u32 Ty -> List Alt ->{Diverge, Panic} Q
         { Alt(op, xs, e) -> case get op (sigOps s) of
             { None -> qErr "Unbound" (string.concat "operation " (symStr (sigTab s) op))
             | Some(info) -> let (l, ar) = info in let (targ, tres) = ar in
-                case bindIn s rec ctx (zipL xs (Cons(targ, box Nil))) e of
+                case bindIn s rec ctx (zipL xs (Cons(targ, Nil))) e of
                   { Q(tc, ec, uc, er) -> case er of
                       { Some(m) -> Q(TUnit, Nil, Nil, er)
                       | None ->
                           if not (isNil uc) then qErr "LinearCapture" (string.concat "handler clause " (string.concat (symStr (sigTab s) op) " captures linear values"))
                           else if not (sub tc tres) then Q(TUnit, Nil, Nil, Some(mismatch (sigTab s) tres tc))
-                          else case handled s rec ctx (unbox more) of
+                          else case handled s rec ctx more of
                             { Q(t0, er2, u0, er) -> Q(TUnit, sUnion ec er2, Nil, er) } } } } } }
 
 def branches : SymTab -> List u32 -> List u32 ->{Diverge, Panic} Array u8 =
@@ -2618,7 +2598,7 @@ def bindIn : Sig -> List u32 -> map.Map u32 Ty -> List (u32, Ty) -> Term ->{Dive
 
 -- The head and arguments of an application.
 def spine : Term -> List Term ->{Diverge} (Term, List Term) =
-  \tm args. case tm of { EApp(f, a) -> spine (unbox f) (Cons(unbox a, box args)) | EAt(f, l, c, b) -> spine (unbox b) args | _ -> (tm, args) }
+  \tm args. case tm of { EApp(f, a) -> spine (unbox f) (Cons(unbox a, args)) | EAt(f, l, c, b) -> spine (unbox b) args | _ -> (tm, args) }
 
 def capp : Sig -> List u32 -> map.Map u32 Ty -> Term -> Term -> Term ->{Diverge, Panic} Q =
   \s rec ctx tm f a.
@@ -2633,8 +2613,8 @@ def capp : Sig -> List u32 -> map.Map u32 Ty -> Term -> Term -> Term ->{Diverge,
     case h of
       { ETyApp(x, tys) ->
           if has x (sigDefs s) then cappOp s rec ctx tm f a h args known
-          else if (x == sParMap ()) then cparMap s rec ctx (unbox tys) args
-          else carray s rec ctx x (unbox tys) args
+          else if (x == sParMap ()) then cparMap s rec ctx tys args
+          else carray s rec ctx x tys args
       | EVar(x) ->
           if (x == sPar ()) && not (has x ctx) && not (has x (sigDefs s)) then cpar s rec ctx args
           else if (x == sThreadSpawn ()) && not (has x ctx) && not (has x (sigDefs s)) then cthreadSpawn s rec ctx args
@@ -2673,15 +2653,15 @@ def ctyapp : Sig -> List u32 -> u32 -> List Ty ->{Diverge, Panic} Q =
     | None -> qErr "Unbound" (symStr (sigTab s) f) }
 
 def takeL : forall (a : Free). i64 -> List a ->{Diverge} List a =
-  \n xs. if n <= 0 then Nil else (case xs of { Nil -> Nil | Cons(x, rest) -> Cons(x, box (takeL (n -% 1) (unbox rest))) })
+  \n xs. if n <= 0 then Nil else (case xs of { Nil -> Nil | Cons(x, rest) -> Cons(x, takeL (n -% 1) rest) })
 
 def pureParEffs : Unit -> List u32 =
-  \u. Cons(sAlloc (), box Cons(sRecurse (), box (Cons(sPanic (), box (one (sDiverge ()))))))
+  \u. Cons(sAlloc (), Cons(sRecurse (), Cons(sPanic (), one (sDiverge ()))))
 
 def cpar : Sig -> List u32 -> map.Map u32 Ty -> List Term ->{Diverge, Panic} Q =
   \s rec ctx args. case args of
-    { Cons(f, r1) -> (case unbox r1 of
-        { Cons(g, r2) -> if isNil (unbox r2) then
+    { Cons(f, r1) -> (case r1 of
+        { Cons(g, r2) -> if isNil r2 then
             (case cinfer s rec ctx (EApp(box f, box EUnit)) of
               { Q(ta, ef, uf, er) -> case er of
                   { Some(m) -> Q(TUnit, Nil, Nil, er)
@@ -2700,20 +2680,20 @@ def cpar : Sig -> List u32 -> map.Map u32 Ty -> List Term ->{Diverge, Panic} Q =
 
 def cparMap : Sig -> List u32 -> map.Map u32 Ty -> List Ty -> List Term ->{Diverge, Panic} Q =
   \s rec ctx tys args. case tys of
-    { Cons(a, r1) -> (case unbox r1 of
-        { Cons(b, r2) -> if not (isNil (unbox r2)) then qErr "Mismatch" "parMap: wrong type arguments" else
+    { Cons(a, r1) -> (case r1 of
+        { Cons(b, r2) -> if not (isNil r2) then qErr "Mismatch" "parMap: wrong type arguments" else
             (case orErr (wfTy s a) (wfTy s b) of
               { Some(m) -> Q(TUnit, Nil, Nil, Some(m))
               | None ->
                   if isLin s a then qErr "KindMismatch" (string.concat "parMap elements must be Free, got linear " (showTy (sigTab s) a))
                   else if isLin s b then qErr "KindMismatch" (string.concat "parMap elements must be Free, got linear " (showTy (sigTab s) b))
                   else case args of
-                    { Cons(f, a1) -> (case unbox a1 of
-                        { Cons(xs, a2) -> if not (isNil (unbox a2)) then qErr "Mismatch" "parMap: wrong number of arguments" else
+                    { Cons(f, a1) -> (case a1 of
+                        { Cons(xs, a2) -> if not (isNil a2) then qErr "Mismatch" "parMap: wrong number of arguments" else
                             (case cinfer s rec ctx f of
                               { Q(tf, ef, uf, er) -> case er of
                                   { Some(m) -> Q(TUnit, Nil, Nil, er)
-                                  | None -> case expect s rec ctx (TData(sArray (), box (ty1 a))) xs of
+                                  | None -> case expect s rec ctx (TData(sArray (), ty1 a)) xs of
                                       { Q(txs, exs, uxs, er) -> case er of
                                           { Some(m) -> Q(TUnit, Nil, Nil, er)
                                           | None -> case tf of
@@ -2723,7 +2703,7 @@ def cparMap : Sig -> List u32 -> map.Map u32 Ty -> List Ty -> List Term ->{Diver
                                                   else if not (isNil (sDiff e (pureParEffs ()))) then qErr "EffectMismatch" "parMap: only pure effects (Alloc, Panic, Diverge) are allowed"
                                                   else let (u, er2) = join2 (sigTab s) uf uxs in case er2 of
                                                     { Some(m) -> Q(TUnit, Nil, Nil, er2)
-                                                    | None -> Q(TData(sArray (), box (ty1 b)), sInsert (sAlloc ()) (sUnion e (sUnion ef exs)), u, None) }
+                                                    | None -> Q(TData(sArray (), ty1 b), sInsert (sAlloc ()) (sUnion e (sUnion ef exs)), u, None) }
                                               | TLFun(p, e, r) -> qErr "KindMismatch" "parMap: function must be Free (not linear -o)"
                                               | _ -> qErr "Mismatch" "parMap: expected a function" } } } } })
                         | Nil -> qErr "Mismatch" "parMap: wrong number of arguments" })
@@ -2732,20 +2712,20 @@ def cparMap : Sig -> List u32 -> map.Map u32 Ty -> List Ty -> List Term ->{Diver
     | Nil -> qErr "Mismatch" "parMap: wrong type arguments" }
 
 def threadAllowedEffs : Unit ->{Diverge} List u32 =
-  \u. sFrom (Cons(sAlloc (), box Cons(sRecurse (), box Cons(sPanic (), box Cons(sDiverge (), box Cons(sThread (), box Cons(sIO (), box Cons(sInput (), box Cons(sFiles (), box Cons(sNet (), box Nil))))))))))
+  \u. sFrom (Cons(sAlloc (), Cons(sRecurse (), Cons(sPanic (), Cons(sDiverge (), Cons(sThread (), Cons(sIO (), Cons(sInput (), Cons(sFiles (), Cons(sNet (), Nil))))))))))
 
 def isThreadChanOp : u32 -> Bool =
   \x. (x == sThreadJoin ()) || (x == sChanNew ()) || (x == sChanSend ()) || (x == sChanClose ()) || (x == sChanRecv ())
 
 def cthreadSpawn : Sig -> List u32 -> map.Map u32 Ty -> List Term ->{Diverge, Panic} Q =
   \s rec ctx args. case args of
-    { Cons(f, r1) -> if isNil (unbox r1) then
+    { Cons(f, r1) -> if isNil r1 then
         (case cinfer s rec ctx (EApp(box f, box EUnit)) of
           { Q(ta, ef, uf, er) -> case er of
               { Some(m) -> Q(TUnit, Nil, Nil, er)
               | None ->
                   if not (isNil (sDiff ef (threadAllowedEffs ()))) then qErr "EffectMismatch" "threadSpawn: user effects and Shared/MMIO/Hart are not allowed across threads"
-                  else Q(TData(sTask (), box (ty1 ta)), sInsert (sAlloc ()) (sInsert (sThread ()) ef), uf, None) } })
+                  else Q(TData(sTask (), ty1 ta), sInsert (sAlloc ()) (sInsert (sThread ()) ef), uf, None) } })
         else qErr "Mismatch" "threadSpawn: wrong number of arguments"
     | Nil -> qErr "Mismatch" "threadSpawn: wrong number of arguments" }
 
@@ -2797,7 +2777,7 @@ def steps : Sig -> List u32 -> map.Map u32 Ty -> i64 -> Ty -> List u32 -> List u
                     { Some(m) -> Q(TUnit, Nil, Nil, er)
                     | None -> let (u, er) = join2 (sigTab s) us ua in case er of
                         { Some(m) -> Q(TUnit, Nil, Nil, er)
-                        | None -> steps s rec ctx n r (sUnion effs (sUnion ea (if i >= n then latent else Nil))) u (i + 1) (unbox rest) } } } } }
+                        | None -> steps s rec ctx n r (sUnion effs (sUnion ea (if i >= n then latent else Nil))) u (i + 1) rest } } } } }
 
 def capp1 : Sig -> List u32 -> map.Map u32 Ty -> Term -> Term ->{Diverge, Panic} Q =
   \s rec ctx f a. case cinfer s rec ctx f of
@@ -2848,7 +2828,7 @@ def ccon : Sig -> List u32 -> map.Map u32 Ty -> u32 -> List Ty -> List Term ->{D
           | None ->
               if length fields != length args then qErr "Mismatch" (string.concat (symStr (sigTab s) c) ": wrong number of fields")
               else case expectAll s rec ctx (instFields s d tys fields) args of
-                { Q(t0, eff, u, er) -> Q(TData(d, box tys), sUnion (if isNil args then Nil else one (sAlloc ())) eff, u, er) } } }
+                { Q(t0, eff, u, er) -> Q(TData(d, tys), sUnion (if isNil args then Nil else one (sAlloc ())) eff, u, er) } } }
 
 -- Arguments against types, in order, with disjoint usage.
 def expectAll : Sig -> List u32 -> map.Map u32 Ty -> List Ty -> List Term ->{Diverge, Panic} Q =
@@ -2856,7 +2836,7 @@ def expectAll : Sig -> List u32 -> map.Map u32 Ty -> List Ty -> List Term ->{Div
     { (Cons(t, tr), Cons(a, ar)) -> (case expect s rec ctx t a of
         { Q(t0, ea, ua, er) -> case er of
             { Some(m) -> Q(TUnit, Nil, Nil, er)
-            | None -> case expectAll s rec ctx (unbox tr) (unbox ar) of
+            | None -> case expectAll s rec ctx tr ar of
                 { Q(t1, er2, ur, er) -> case er of
                     { Some(m) -> Q(TUnit, Nil, Nil, er)
                     | None -> let (u, er) = join2 (sigTab s) ua ur in Q(TUnit, sUnion ea er2, u, er) } } } })
@@ -2867,21 +2847,21 @@ def sortL : List u32 -> List u32 = \xs. foldl (\acc x. insertDup x acc) Nil xs
 
 def insertDup : u32 -> List u32 -> List u32 =
   \x xs. case xs of
-    { Nil -> Cons(x, box Nil)
+    { Nil -> Cons(x, Nil)
     | Cons(y, rest) -> case symCmp x y of
-        { Greater -> Cons(y, box (insertDup x (unbox rest))) | _ -> Cons(x, box Cons(y, rest)) } }
+        { Greater -> Cons(y, insertDup x rest) | _ -> Cons(x, Cons(y, rest)) } }
 
 def namesEq : List u32 -> List u32 -> Bool =
   \a b. case a of
     { Nil -> isNil b
-    | Cons(x, xr) -> case b of { Nil -> false | Cons(y, yr) -> eq x y && namesEq (unbox xr) (unbox yr) } }
+    | Cons(x, xr) -> case b of { Nil -> false | Cons(y, yr) -> eq x y && namesEq xr yr } }
 
 def ccase : Sig -> List u32 -> map.Map u32 Ty -> Term -> List Alt ->{Diverge, Panic} Q =
   \s rec ctx e alts. case cinfer s rec ctx e of
     { Q(te, ee, ue, er) -> case er of
         { Some(m) -> Q(TUnit, Nil, Nil, er)
         | None ->
-            let dt = case te of { TData(d, tys) -> if has d (sigData s) then Some((d, unbox tys)) else None | _ -> None } in
+            let dt = case te of { TData(d, tys) -> if has d (sigData s) then Some((d, tys)) else None | _ -> None } in
             case dt of
               { None -> qErr "Mismatch" (string.concat "case on non-data type " (showTy (sigTab s) te))
               | Some(dt) -> let (d, tys) = dt in
@@ -2895,7 +2875,7 @@ def ccase : Sig -> List u32 -> map.Map u32 Ty -> Term -> List Alt ->{Diverge, Pa
                   let shape = case defaults of
                     { Nil -> if exact then None else Some(errLine "NonExhaustive" (string.concat "case must match each of " (string.join ", " (map (\x. symStr (sigTab s) x) cnames))))
                     | Cons(d1, more) ->
-                        let ok = isNil (unbox more) && (case d1 of { Alt(c, xs, b) -> isNil xs }) && covered && namesEq names (append listed (one (sUnderscore ()))) in
+                        let ok = isNil more && (case d1 of { Alt(c, xs, b) -> isNil xs }) && covered && namesEq names (append listed (one (sUnderscore ()))) in
                         if ok then None else Some(errLine "NonExhaustive" (string.concat "case must match some of " (string.join ", " (map (\x. symStr (sigTab s) x) cnames)))) } in
                   case shape of
                     { Some(m) -> Q(TUnit, Nil, Nil, Some(m))
@@ -2915,7 +2895,7 @@ def ccase : Sig -> List u32 -> map.Map u32 Ty -> Term -> List Alt ->{Diverge, Pa
                                                     case er2 of
                                                       { Some(m) -> Some(m)
                                                       | None -> if not (tyEq t2 t) then Some(errLine "Mismatch" (string.concat "case branches (sigTab s) have types " (string.concat (showTy (sigTab s) t) (string.concat " and " (showTy (sigTab s) t2)))))
-                                                                else if not (sEqual u2 u) then Some(errLine "BranchMismatch" (branches (sigTab s) u u2)) else None } }) (unbox more) of
+                                                                else if not (sEqual u2 u) then Some(errLine "BranchMismatch" (branches (sigTab s) u u2)) else None } }) more of
                                           { Some(m) -> Q(TUnit, Nil, Nil, Some(m))
                                           | None ->
                                               let effs = foldl (\acc q. case q of { Q(t2, e2, u2, er2) -> sUnion acc e2 }) ee (Cons(q0, more)) in
@@ -2930,7 +2910,7 @@ def caseAlts : Sig -> List u32 -> map.Map u32 Ty -> u32 -> List Ty -> List Ctor 
             let fields = if (c == sUnderscore ()) then Nil else (case filterL (\k. eq (ctorName k) c) ctors of { Cons(k, more) -> ctorFields k | Nil -> Nil }) in
             let q = if length xs != length fields then qErr "Mismatch" (string.concat (symStr (sigTab s) c) ": wrong number of pattern variables")
                     else bindIn s rec ctx (zipL xs (instFields s d tys fields)) body in
-            case qFail q of { Some(m) -> Cons(q, box Nil) | None -> Cons(q, box (caseAlts s rec ctx d tys ctors (unbox rest))) } } }
+            case qFail q of { Some(m) -> Cons(q, Nil) | None -> Cons(q, caseAlts s rec ctx d tys ctors rest) } } }
 
 -- Recursion and termination (Keel.Check.recursiveGroups, Keel.Termination) ------------------
 
@@ -2939,28 +2919,28 @@ def children : Term -> List Term =
   \tm. case tm of
     { EAt(f, l, c, e) -> ty1T (unbox e)
     | EConvert(t, e) -> ty1T (unbox e)
-    | EPrim(op, a, b) -> Cons(unbox a, box (ty1T (unbox b)))
-    | EIf(c, a, b) -> Cons(unbox c, box Cons(unbox a, box (ty1T (unbox b))))
+    | EPrim(op, a, b) -> Cons(unbox a, ty1T (unbox b))
+    | EIf(c, a, b) -> Cons(unbox c, Cons(unbox a, ty1T (unbox b)))
     | ELam(x, t, b) -> ty1T (unbox b)
-    | EApp(f, a) -> Cons(unbox f, box (ty1T (unbox a)))
-    | ELet(x, e, b) -> Cons(unbox e, box (ty1T (unbox b)))
-    | ELetPair(x, y, e, b) -> Cons(unbox e, box (ty1T (unbox b)))
-    | EVarIn(x, e, b) -> Cons(unbox e, box (ty1T (unbox b)))
+    | EApp(f, a) -> Cons(unbox f, ty1T (unbox a))
+    | ELet(x, e, b) -> Cons(unbox e, ty1T (unbox b))
+    | ELetPair(x, y, e, b) -> Cons(unbox e, ty1T (unbox b))
+    | EVarIn(x, e, b) -> Cons(unbox e, ty1T (unbox b))
     | EAssign(x, e) -> ty1T (unbox e)
-    | ESeq(a, b) -> Cons(unbox a, box (ty1T (unbox b)))
-    | ECon(c, tys, args) -> unbox args
-    | ECase(e, alts) -> Cons(unbox e, box (map altBody (unbox alts)))
+    | ESeq(a, b) -> Cons(unbox a, ty1T (unbox b))
+    | ECon(c, tys, args) -> args
+    | ECase(e, alts) -> Cons(unbox e, map altBody alts)
     | EBox(e) -> ty1T (unbox e)
     | EUnbox(e) -> ty1T (unbox e)
-    | EPair(a, b) -> Cons(unbox a, box (ty1T (unbox b)))
-    | EHandle(l, e, cs) -> Cons(unbox e, box (map altBody (unbox cs)))
-    | ECocase(d, tys, bs) -> map altBody (unbox bs)
+    | EPair(a, b) -> Cons(unbox a, ty1T (unbox b))
+    | EHandle(l, e, cs) -> Cons(unbox e, map altBody cs)
+    | ECocase(d, tys, bs) -> map altBody bs
     | EProj(e, o) -> ty1T (unbox e)
-    | EBits(c, fs) -> map altBody (unbox fs)
+    | EBits(c, fs) -> map altBody fs
     | ELock(c, e) -> ty1T (unbox e)
     | _ -> Nil }
 
-def ty1T : Term -> List Term = \t. Cons(t, box Nil)
+def ty1T : Term -> List Term = \t. Cons(t, Nil)
 def altBody : Alt -> Term = \a. case a of { Alt(c, xs, b) -> b }
 
 -- Free variables (Keel.Infer.freeVars), as a sorted set.
@@ -2971,9 +2951,9 @@ def freeVars : Term ->{Diverge} List u32 =
     | ELam(x, t, b) -> sDelete x (freeVars (unbox b))
     | ELet(x, e, b) -> sUnion (freeVars (unbox e)) (sDelete x (freeVars (unbox b)))
     | EVarIn(x, e, b) -> sUnion (freeVars (unbox e)) (sDelete x (freeVars (unbox b)))
-    | ELetPair(x, y, e, b) -> sUnion (freeVars (unbox e)) (sDiff (freeVars (unbox b)) (Cons(x, box Cons(y, box Nil))))
-    | ECase(e, alts) -> sUnion (freeVars (unbox e)) (unions (map (\a. case a of { Alt(c, xs, b) -> sDiff (freeVars b) xs }) (unbox alts)))
-    | EHandle(l, e, cs) -> sUnion (freeVars (unbox e)) (unions (map (\a. case a of { Alt(c, xs, b) -> sDiff (freeVars b) xs }) (unbox cs)))
+    | ELetPair(x, y, e, b) -> sUnion (freeVars (unbox e)) (sDiff (freeVars (unbox b)) (Cons(x, Cons(y, Nil))))
+    | ECase(e, alts) -> sUnion (freeVars (unbox e)) (unions (map (\a. case a of { Alt(c, xs, b) -> sDiff (freeVars b) xs }) alts))
+    | EHandle(l, e, cs) -> sUnion (freeVars (unbox e)) (unions (map (\a. case a of { Alt(c, xs, b) -> sDiff (freeVars b) xs }) cs))
     | EAssign(x, e) -> sInsert x (freeVars (unbox e))
     | EBorrow(x) -> one x
     | EBorrowMut(x) -> one x
@@ -2985,7 +2965,7 @@ private def intCmp : i64 -> i64 -> Ordering =
   \a b. if a < b then Less else if a == b then Equal else Greater
 
 private def hasInt : i64 -> List i64 -> Bool =
-  \x xs. case xs of { Nil -> false | Cons(y, rest) -> if x == y then true else hasInt x (unbox rest) }
+  \x xs. case xs of { Nil -> false | Cons(y, rest) -> if x == y then true else hasInt x rest }
 
 -- Free variables of tm that appear in nameIds (and aren't in bound), accumulated into an i64 Map.
 private def freeDefIds : map.Map u32 i64 -> map.Map u32 Bool -> Term -> map.Map i64 Bool ->{Diverge} map.Map i64 Bool =
@@ -3000,10 +2980,10 @@ private def freeDefIds : map.Map u32 i64 -> map.Map u32 Bool -> Term -> map.Map 
     | ELetPair(x, y, e, b) -> freeDefIds nameIds (put y true (put x true bound)) (unbox b) (freeDefIds nameIds bound (unbox e) acc)
     | ECase(e, alts) ->
         let acc1 = freeDefIds nameIds bound (unbox e) acc in
-        foldl (\a al. case al of { Alt(c, xs, b) -> freeDefIds nameIds (foldl (\m x. put x true m) bound xs) b a }) acc1 (unbox alts)
+        foldl (\a al. case al of { Alt(c, xs, b) -> freeDefIds nameIds (foldl (\m x. put x true m) bound xs) b a }) acc1 alts
     | EHandle(l, e, cs) ->
         let acc1 = freeDefIds nameIds bound (unbox e) acc in
-        foldl (\a al. case al of { Alt(c, xs, b) -> freeDefIds nameIds (foldl (\m x. put x true m) bound xs) b a }) acc1 (unbox cs)
+        foldl (\a al. case al of { Alt(c, xs, b) -> freeDefIds nameIds (foldl (\m x. put x true m) bound xs) b a }) acc1 cs
     | EAssign(x, e) ->
         let acc1 = if has x bound then acc else (case get x nameIds of { Some(id) -> map.insert intCmp id true acc | None -> acc }) in
         freeDefIds nameIds bound (unbox e) acc1
@@ -3017,12 +2997,12 @@ private def dfs1 : Array (List i64) -> Array Bool -> List i64 -> i64 ->{Diverge,
     else
       let vis1 = arraySet vis u true in
       let (vis2, ord2) = dfs1List adj vis1 order (arrayGet adj u) in
-      (vis2, Cons(u, box ord2))
+      (vis2, Cons(u, ord2))
 
 private def dfs1List : Array (List i64) -> Array Bool -> List i64 -> List i64 ->{Diverge, Panic} (Array Bool, List i64) =
   \adj vis order us. case us of
     { Nil -> (vis, order)
-    | Cons(u, rest) -> let (vis1, ord1) = dfs1 adj vis order u in dfs1List adj vis1 ord1 (unbox rest) }
+    | Cons(u, rest) -> let (vis1, ord1) = dfs1 adj vis order u in dfs1List adj vis1 ord1 rest }
 
 private def dfs1All : Array (List i64) -> i64 -> i64 -> Array Bool -> List i64 ->{Diverge, Panic} List i64 =
   \adj i n vis order.
@@ -3034,17 +3014,17 @@ private def dfs2 : Array (List i64) -> Array Bool -> List i64 -> i64 ->{Diverge,
     if arrayGet vis u then (vis, comp)
     else
       let vis1 = arraySet vis u true in
-      dfs2List rev vis1 (Cons(u, box comp)) (arrayGet rev u)
+      dfs2List rev vis1 (Cons(u, comp)) (arrayGet rev u)
 
 private def dfs2List : Array (List i64) -> Array Bool -> List i64 -> List i64 ->{Diverge, Panic} (Array Bool, List i64) =
   \rev vis comp us. case us of
     { Nil -> (vis, comp)
-    | Cons(u, rest) -> let (vis1, comp1) = dfs2 rev vis comp u in dfs2List rev vis1 comp1 (unbox rest) }
+    | Cons(u, rest) -> let (vis1, comp1) = dfs2 rev vis comp u in dfs2List rev vis1 comp1 rest }
 
 private def addRevEdges : Array (List i64) -> i64 -> List i64 ->{Diverge, Panic} Array (List i64) =
   \rev u vs. case vs of
     { Nil -> rev
-    | Cons(v, rest) -> addRevEdges (arraySet rev v (Cons(u, box (arrayGet rev v)))) u (unbox rest) }
+    | Cons(v, rest) -> addRevEdges (arraySet rev v (Cons(u, arrayGet rev v))) u rest }
 
 private def buildRev : Array (List i64) -> i64 -> i64 -> Array (List i64) ->{Diverge, Panic} Array (List i64) =
   \adj i n rev.
@@ -3055,21 +3035,21 @@ private def collectSCCs : Array (List i64) -> Array (List i64) -> Array u32 -> A
   \adj rev idxToName vis order acc. case order of
     { Nil -> acc
     | Cons(u, rest) ->
-        if arrayGet vis u then collectSCCs adj rev idxToName vis (unbox rest) acc
+        if arrayGet vis u then collectSCCs adj rev idxToName vis rest acc
         else
           let (vis1, comp) = dfs2 rev vis Nil u in
           let group = case comp of
             { Nil -> Nil
             | Cons(only, more) ->
-                if isNil (unbox more) then (if hasInt only (arrayGet adj only) then one (arrayGet idxToName only) else Nil)
+                if isNil more then (if hasInt only (arrayGet adj only) then one (arrayGet idxToName only) else Nil)
                 else sFrom (map (\i. arrayGet idxToName i) comp) } in
           let acc1 = foldl (\m i. put (arrayGet idxToName i) group m) acc comp in
-          collectSCCs adj rev idxToName vis1 (unbox rest) acc1 }
+          collectSCCs adj rev idxToName vis1 rest acc1 }
 
 private def indexNames : List u32 -> i64 -> map.Map u32 i64 -> Array u32 ->{Diverge} (map.Map u32 i64, Array u32) =
   \ns i m arr. case ns of
     { Nil -> (m, arr)
-    | Cons(x, rest) -> indexNames (unbox rest) (i +% 1) (put x i m) (arrayPush arr x) }
+    | Cons(x, rest) -> indexNames rest (i +% 1) (put x i m) (arrayPush arr x) }
 
 -- Strongly connected components of the call graph (Kosaraju, O(V + E)): each def maps to the
 -- sorted list of defs mutually reachable with it in one or more steps.
@@ -3101,7 +3081,7 @@ private def stTail : u32 -> i64 -> (Term ->{Diverge, Panic} Bool) -> Term ->{Div
   \f n clean tm. case tm of
     { EAt(p, l, c, b) -> stTail f n clean (unbox b)
     | EIf(c, a, b) -> clean (unbox c) && stTail f n clean (unbox a) && stTail f n clean (unbox b)
-    | ECase(x, alts) -> clean (unbox x) && all (\al. case al of { Alt(k, xs, b) -> stTail f n clean b }) (unbox alts)
+    | ECase(x, alts) -> clean (unbox x) && all (\al. case al of { Alt(k, xs, b) -> stTail f n clean b }) alts
     | ELet(x, a, b) -> clean (unbox a) && stTail f n clean (unbox b)
     | ELetPair(x, y, a, b) -> clean (unbox a) && stTail f n clean (unbox b)
     | ESeq(a, b) -> clean (unbox a) && stTail f n clean (unbox b)
@@ -3112,7 +3092,7 @@ private def stTail : u32 -> i64 -> (Term ->{Diverge, Panic} Bool) -> Term ->{Div
 
 private def stSpine : Term -> List Term ->{Diverge} (Term, List Term) =
   \tm acc. case tm of
-    { EApp(a, b) -> stSpine (unbox a) (Cons(unbox b, box acc))
+    { EApp(a, b) -> stSpine (unbox a) (Cons(unbox b, acc))
     | EAt(p, l, c, b) -> stSpine (unbox b) acc
     | _ -> (tm, acc) }
 
@@ -3125,18 +3105,18 @@ def reachable : map.Map u32 (List u32) -> u32 ->{Diverge} List u32 =
 def reachGo : map.Map u32 (List u32) -> map.Map u32 Bool -> List u32 ->{Diverge} map.Map u32 Bool =
   \refs seen todo. case todo of
     { Nil -> seen
-    | Cons(f, rest) -> if has f seen then reachGo refs seen (unbox rest)
-        else reachGo refs (put f true seen) (append (lookupNames f refs) (unbox rest)) }
+    | Cons(f, rest) -> if has f seen then reachGo refs seen rest
+        else reachGo refs (put f true seen) (append (lookupNames f refs) rest) }
 
 -- Membership in a set, stopping at the first larger name.
 def setHas : u32 -> List u32 ->{Diverge} Bool =
   \x xs. case xs of
     { Nil -> false
-    | Cons(y, rest) -> case symCmp x y of { Less -> false | Equal -> true | Greater -> setHas x (unbox rest) } }
+    | Cons(y, rest) -> case symCmp x y of { Less -> false | Equal -> true | Greater -> setHas x rest } }
 
 -- A definition's parameters (its leading λs) and body.
 def params : Term -> (List u32, Term) =
-  \tm. case tm of { ELam(x, t, b) -> let (ps, e) = params (unbox b) in (Cons(x, box ps), e) | EAt(f, l, c, b) -> params (unbox b) | _ -> (Nil, tm) }
+  \tm. case tm of { ELam(x, t, b) -> let (ps, e) = params (unbox b) in (Cons(x, ps), e) | EAt(f, l, c, b) -> params (unbox b) | _ -> (Nil, tm) }
 
 -- What a local is: VPart(part?, k) for parameter k or a part of it, else VNone.
 data V = VNone | VPart(Bool, i64)
@@ -3148,10 +3128,10 @@ data TEnv = TEnv(map.Map u32 V, map.Map u32 u32, List u32, List u32)
 -- The recursive groups, with every group that provably terminates made empty.
 def terminatingGroups : List u32 -> List (u32, Term) -> map.Map u32 (List u32) ->{Diverge, Panic} map.Map u32 (List u32) =
   \fields defs groups.
-    let gs = foldl (\acc fg. let (f, g) = fg in if isNil g || any (\h. namesEq h g) acc then acc else Cons(g, box acc)) Nil (map.toList groups) in
+    let gs = foldl (\acc fg. let (f, g) = fg in if isNil g || any (\h. namesEq h g) acc then acc else Cons(g, acc)) Nil (map.toList groups) in
     let bodies = fromPairs defs in
     let checked = parMapList (\g. (g, terminates fields bodies g)) gs in
-    let total = concatMap (\gb. let (g, ok) = gb in if ok then Cons(g, box Nil) else Nil) checked in
+    let total = concatMap (\gb. let (g, ok) = gb in if ok then Cons(g, Nil) else Nil) checked in
     fromPairs (map (\fg. let (f, g) = fg in (f, if any (\t. namesEq t g) total then Nil else g)) (map.toList groups))
 
 def defBody : map.Map u32 Term -> u32 ->{Diverge} Term =
@@ -3165,14 +3145,14 @@ def terminates : List u32 -> map.Map u32 Term -> List u32 ->{Diverge, Panic} Boo
     else any (\c. all (\f. decreases fields defs g c f) g) (choices (map (\f. (f, range (arityOf f))) g))
 
 def range : i64 ->{Diverge, Panic} List i64 = \n. rangeFrom 0 n
-def rangeFrom : i64 -> i64 ->{Diverge, Panic} List i64 = \i n. if i < n then Cons(i, box (rangeFrom (i + 1) n)) else Nil
+def rangeFrom : i64 -> i64 ->{Diverge, Panic} List i64 = \i n. if i < n then Cons(i, rangeFrom (i + 1) n) else Nil
 
 -- Every way to pick one position for each member.
 def choices : List (u32, List i64) ->{Diverge} List (map.Map u32 i64) =
   \opts. case opts of
-    { Nil -> Cons(map.Tip, box Nil)
+    { Nil -> Cons(map.Tip, Nil)
     | Cons(fo, rest) -> let (f, is) = fo in
-        let tails = choices (unbox rest) in
+        let tails = choices rest in
         concatMap (\i. map (\m. put f i m) tails) is }
 
 def idxOf : map.Map u32 i64 -> u32 ->{Diverge} i64 = \m f. case get f m of { Some(i) -> i | None -> 0 }
@@ -3202,14 +3182,14 @@ def walk : List u32 -> map.Map u32 i64 -> i64 -> TEnv -> Term ->{Diverge, Panic}
     | ECase(s, alts) ->
         let part = case valueOf env (unbox s) of { VPart(p, k) -> VPart(true, k) | VNone -> VNone } in
         walk g idx self env (unbox s)
-          && all (\al. case al of { Alt(c, xs, b) -> walk g idx self (foldl (\en x. bindV x part en) env xs) b }) (unbox alts)
+          && all (\al. case al of { Alt(c, xs, b) -> walk g idx self (foldl (\en x. bindV x part en) env xs) b }) alts
     | EHandle(l, e, cs) ->
         walk g idx self env (unbox e)
-          && all (\al. case al of { Alt(c, xs, b) -> walk g idx self (foldl (\en x. bindV x (VNone) en) env xs) b }) (unbox cs)
+          && all (\al. case al of { Alt(c, xs, b) -> walk g idx self (foldl (\en x. bindV x (VNone) en) env xs) b }) cs
     | _ -> all (\x. walk g idx self env x) (children tm) }
 
 def dropL : forall (a : Free). i64 -> List a ->{Diverge} List a =
-  \n xs. if n <= 0 then xs else (case xs of { Nil -> Nil | Cons(x, rest) -> dropL (n -% 1) (unbox rest) })
+  \n xs. if n <= 0 then xs else (case xs of { Nil -> Nil | Cons(x, rest) -> dropL (n -% 1) rest })
 
 -- A reference to a member of the group (directly, or through a let-bound name).
 def memberOf : List u32 -> TEnv -> Term ->{Diverge} Option u32 =
@@ -3228,10 +3208,10 @@ def valueOf : TEnv -> Term ->{Diverge} V =
     | EVar(x) -> (case env of { TEnv(vals, funs, assigned, rf) -> case get x vals of { Some(v) -> v | None -> VNone } })
     -- A record field (e.f before inference, a one-alternative case returning a field after).
     | EProj(e, o) -> (case env of { TEnv(vals, funs, assigned, rf) -> if elem o rf then asPart (valueOf env (unbox e)) else VNone })
-    | ECase(s, alts) -> (case unbox alts of
+    | ECase(s, alts) -> (case alts of
         { Cons(al, more) -> (case al of
             { Alt(c, xs, b) -> case fieldVar b of
-                { Some(x) -> if isNil (unbox more) && elem x xs then asPart (valueOf env (unbox s)) else VNone
+                { Some(x) -> if isNil more && elem x xs then asPart (valueOf env (unbox s)) else VNone
                 | None -> VNone } })
         | Nil -> VNone })
     | _ -> VNone }
@@ -3261,9 +3241,9 @@ def bindFun : u32 -> u32 -> TEnv ->{Diverge} TEnv =
 -- Names a declaration introduces (Keel.Prelude.declared).
 def declared : Decl ->{Diverge} List u32 =
   \d. case d of
-    { DData(lin, n, ps, cs) -> sFrom (Cons(n, box (map ctorName cs)))
-    | DCodata(n, ps, os) -> sFrom (Cons(n, box (map ctorName os)))
-    | DEffect(l, ops) -> sFrom (Cons(l, box (map ctorName ops)))
+    { DData(lin, n, ps, cs) -> sFrom (Cons(n, map ctorName cs))
+    | DCodata(n, ps, os) -> sFrom (Cons(n, map ctorName os))
+    | DEffect(l, ops) -> sFrom (Cons(l, map ctorName ops))
     | DDef(f, t, e) -> one f
     | DBitdata(n, it, fs) -> one n
     | DCell(n, it, isArr, len, v) -> one n
@@ -3274,7 +3254,7 @@ def declared : Decl ->{Diverge} List u32 =
 
 def tyNames : Ty ->{Diverge} List u32 =
   \t. case t of
-    { TData(n, ts) -> sInsert n (unions (map tyNames (unbox ts)))
+    { TData(n, ts) -> sInsert n (unions (map tyNames ts))
     | TFun(a, e, b) -> sUnion (tyNames (unbox a)) (tyNames (unbox b))
     | TLFun(a, e, b) -> sUnion (tyNames (unbox a)) (tyNames (unbox b))
     | TBox(a) -> tyNames (unbox a)
@@ -3285,7 +3265,7 @@ def tyNames : Ty ->{Diverge} List u32 =
 def conNames : Term ->{Diverge} List u32 =
   \tm. let here = case tm of
       { ECon(c, tys, args) -> one c
-      | ECase(e, alts) -> sFrom (map (\a. case a of { Alt(c, xs, b) -> c }) (unbox alts))
+      | ECase(e, alts) -> sFrom (map (\a. case a of { Alt(c, xs, b) -> c }) alts)
       | _ -> Nil } in
     sUnion here (unions (map conNames (children tm)))
 
@@ -3326,28 +3306,28 @@ private def boxFlags : Sig -> List Decl ->{Diverge} List (u32, List Bool) =
     { DData(lin, n, ps, cs) -> concatMap (\c. case c of
         { Ctor(k, fs) ->
             let bs = map (\f. closesCycle s n f) fs in
-            if any (\b. b) bs then Cons((k, bs), box Nil) else Nil }) cs
+            if any (\b. b) bs then Cons((k, bs), Nil) else Nil }) cs
     | _ -> Nil }) ds
 
 private def boxFields : List Bool -> List Ty ->{Diverge} List Ty =
   \bs fs. case (bs, fs) of
-    { (Cons(b, br), Cons(f, fr)) -> Cons(if b then TBox(box f) else f, box (boxFields (unbox br) (unbox fr)))
+    { (Cons(b, br), Cons(f, fr)) -> Cons(if b then TBox(box f) else f, boxFields br fr)
     | _ -> fs }
 
 private def boxArgs : List Bool -> List Term ->{Diverge} List Term =
   \bs args. case (bs, args) of
-    { (Cons(b, br), Cons(a, ar)) -> Cons(if b then EBox(box a) else a, box (boxArgs (unbox br) (unbox ar)))
+    { (Cons(b, br), Cons(a, ar)) -> Cons(if b then EBox(box a) else a, boxArgs br ar)
     | _ -> args }
 
 private def boxBinders : List Bool -> List u32 ->{Diverge} List u32 =
   \bs xs. case (bs, xs) of
-    { (Cons(b, br), Cons(x, xr)) -> Cons(if b && x != sUnderscore () then mkBoxed x else x, box (boxBinders (unbox br) (unbox xr)))
+    { (Cons(b, br), Cons(x, xr)) -> Cons(if b && x != sUnderscore () then mkBoxed x else x, boxBinders br xr)
     | _ -> xs }
 
 private def unboxBinders : List Bool -> List u32 -> Term ->{Diverge} Term =
   \bs xs body. case (bs, xs) of
     { (Cons(b, br), Cons(x, xr)) ->
-        let rest = unboxBinders (unbox br) (unbox xr) body in
+        let rest = unboxBinders br xr body in
         if b && x != sUnderscore () then ELet(x, box EUnbox(box EVar(mkBoxed x)), box rest) else rest
     | _ -> body }
 
@@ -3382,18 +3362,18 @@ def boxTerm : map.Map u32 (List Bool) -> Term ->{Diverge, Panic} Term =
     | EAssign(x, e) -> EAssign(x, box (go (unbox e)))
     | ESeq(a, b) -> ESeq(box (go (unbox a)), box (go (unbox b)))
     | ECon(c, tys, args) ->
-        let xs = map go (unbox args) in
+        let xs = map go args in
         (case flagsOf auto c xs of
-          { Some(bs) -> ECon(c, tys, box (boxArgs bs xs))
-          | None -> ECon(c, tys, box xs) })
-    | ECase(e, alts) -> ECase(box (go (unbox e)), box (map (\a. boxAlt auto a) (unbox alts)))
+          { Some(bs) -> ECon(c, tys, boxArgs bs xs)
+          | None -> ECon(c, tys, xs) })
+    | ECase(e, alts) -> ECase(box (go (unbox e)), map (\a. boxAlt auto a) alts)
     | EBox(e) -> EBox(box (go (unbox e)))
     | EUnbox(e) -> EUnbox(box (go (unbox e)))
     | EPair(a, b) -> EPair(box (go (unbox a)), box (go (unbox b)))
-    | EHandle(l, e, cs) -> EHandle(l, box (go (unbox e)), box (map (\a. boxRaw auto a) (unbox cs)))
-    | ECocase(d, tys, bs) -> ECocase(d, tys, box (map (\a. boxRaw auto a) (unbox bs)))
+    | EHandle(l, e, cs) -> EHandle(l, box (go (unbox e)), map (\a. boxRaw auto a) cs)
+    | ECocase(d, tys, bs) -> ECocase(d, tys, map (\a. boxRaw auto a) bs)
     | EProj(e, o) -> EProj(box (go (unbox e)), o)
-    | EBits(c, fs) -> EBits(c, box (map (\a. boxRaw auto a) (unbox fs)))
+    | EBits(c, fs) -> EBits(c, map (\a. boxRaw auto a) fs)
     | _ -> tm }
 
 private def boxDecl : map.Map u32 (List Bool) -> Decl ->{Diverge, Panic} Decl =
@@ -3406,8 +3386,8 @@ private def boxDecl : map.Map u32 (List Bool) -> Decl ->{Diverge, Panic} Decl =
 -- A record is also a data type with one constructor named like it (Keel.Syntax.recordData).
 def recordData : List Decl ->{Diverge} List Decl =
   \ds. concatMap (\d. case d of
-    { DRecord(lin, n, ps, fs) -> Cons(d, box Cons(DData(lin, n, ps, Cons(Ctor(n, concatMap ctorFields fs), box Nil)), box Nil))
-    | _ -> Cons(d, box Nil) }) ds
+    { DRecord(lin, n, ps, fs) -> Cons(d, Cons(DData(lin, n, ps, Cons(Ctor(n, concatMap ctorFields fs), Nil)), Nil))
+    | _ -> Cons(d, Nil) }) ds
 
 -- The declarations and main with implicit boxes made explicit.
 def implicitBox : SymTab -> List Decl -> Term ->{Diverge, Panic} (List Decl, Term) =
@@ -3471,7 +3451,7 @@ private def linKindOf : map.Map u32 Bool -> map.Map u32 Bool -> Ty ->{Diverge} B
     | TVar(a) -> (case get a tv of { Some(b) -> b | None -> true })
     | TData(d, ts) ->
         let dLin = case get d dataLin of { Some(b) -> b | None -> false } in
-        dLin || any (\x. linKindOf dataLin tv x) (unbox ts)
+        dLin || any (\x. linKindOf dataLin tv x) ts
     | _ -> false }
 
 private def linearizeArrows : map.Map u32 Bool -> map.Map u32 Bool -> Bool -> Ty -> Term ->{Diverge} Ty =
@@ -3503,11 +3483,11 @@ private def linearizeDecls : List Decl ->{Diverge} List Decl =
 def allocCtor : Ctor ->{Diverge} Ctor = \c. case c of { Ctor(n, fs) -> Ctor(n, map allocTy fs) }
 
 def defsOf : List Decl ->{Diverge} List (u32, Term) =
-  \ds. concatMap (\d. case d of { DDef(f, t, e) -> Cons((f, e), box Nil) | _ -> Nil }) ds
+  \ds. concatMap (\d. case d of { DDef(f, t, e) -> Cons((f, e), Nil) | _ -> Nil }) ds
 
 -- Effects main may leave unhandled (Keel.Check.topLevelEffects).
 def topLevelEffects : Unit ->{Diverge} List u32 =
-  \u. sFrom (Cons(sIO (), box Cons(sInput (), box Cons(sMMIO (), box Cons(sHart (), box Cons(sShared (), box Cons(sFiles (), box Cons(sNet (), box Cons(sThread (), box Cons(sPanic (), box Cons(sDiverge (), box Cons(sAlloc (), box Cons(sRecurse (), box Nil)))))))))))))
+  \u. sFrom (Cons(sIO (), Cons(sInput (), Cons(sMMIO (), Cons(sHart (), Cons(sShared (), Cons(sFiles (), Cons(sNet (), Cons(sThread (), Cons(sPanic (), Cons(sDiverge (), Cons(sAlloc (), Cons(sRecurse (), Nil)))))))))))))
 
 -- A definition's type variables (↦ linear?) and effect variables, and the type under its ∀.
 def unForall : Ty ->{Diverge} (map.Map u32 Bool, (List u32, Ty)) =
@@ -3516,10 +3496,10 @@ def unForall : Ty ->{Diverge} (map.Map u32 Bool, (List u32, Ty)) =
     | _ -> (map.Tip, (Nil, t)) }
 
 private def listToArr : forall (a : Free). Array a -> List a -> Array a =
-  \acc xs. case xs of { Nil -> acc | Cons(x, rest) -> listToArr (arrayPush acc x) (unbox rest) }
+  \acc xs. case xs of { Nil -> acc | Cons(x, rest) -> listToArr (arrayPush acc x) rest }
 
 private def mapSlice : forall (a : Free) (b : Free). (a ->{Diverge, Panic} b) -> Array a -> i64 -> i64 -> List b ->{Diverge, Panic} List b =
-  \f xs lo hi acc. if hi <= lo then acc else mapSlice f xs lo (hi - 1) (Cons(f (arrayGet xs (hi - 1)), box acc))
+  \f xs lo hi acc. if hi <= lo then acc else mapSlice f xs lo (hi - 1) (Cons(f (arrayGet xs (hi - 1)), acc))
 
 private def parSlice : forall (a : Free) (b : Free). (a ->{Diverge, Panic} b) -> Array a -> i64 -> i64 ->{Diverge, Panic} List b =
   \f xs lo hi.
@@ -3550,16 +3530,16 @@ def inferAll : Sig -> List Decl -> Term ->{Diverge, Panic} (List Decl, (Term, Op
           let env = Env(withVars tv ev s, map.Tip, lookupNames f groups, xs) in
           (case check (freshSt ()) env e body of { C(e2, eff, st) ->
              let st = if elem (sPanic ()) eff then withErr st (stOv st) else st in
-             let (e3, st) = finish st e2 in (Cons(DDef(f, resolveSurface bm rm t, e3), box Nil), stErr st) })
+             let (e3, st) = finish st e2 in (Cons(DDef(f, resolveSurface bm rm t, e3), Nil), stErr st) })
       | DBitdata(n, it, fs) -> (Nil, None)
       | DRecord(lin, n, ps, fs) -> (Nil, None)
       | DRange(n, it, ln, lv, hn, hv) -> (Nil, rangeErr tab d)
-      | DQueue(n, dn, len) -> (cellDecls s (Cons(d, box Nil)), None)
-      | DTask(f, p, m) -> (Cons(d, box Nil), None)
-      | DCell(n, it, arr, len, v) -> (Cons(d, box Nil), cellErr tab n it arr len v)
-      | DData(lin, n, ps, cs) -> (Cons(DData(lin, n, ps, map (\c. resolveCtor bm rm c) cs), box Nil), None)
-      | DCodata(n, ps, os) -> (Cons(DCodata(n, ps, map (\c. resolveCtor bm rm c) os), box Nil), None)
-      | DEffect(l, os) -> (Cons(DEffect(l, map (\c. resolveCtor bm rm c) os), box Nil), None) } in
+      | DQueue(n, dn, len) -> (cellDecls s (Cons(d, Nil)), None)
+      | DTask(f, p, m) -> (Cons(d, Nil), None)
+      | DCell(n, it, arr, len, v) -> (Cons(d, Nil), cellErr tab n it arr len v)
+      | DData(lin, n, ps, cs) -> (Cons(DData(lin, n, ps, map (\c. resolveCtor bm rm c) cs), Nil), None)
+      | DCodata(n, ps, os) -> (Cons(DCodata(n, ps, map (\c. resolveCtor bm rm c) os), Nil), None)
+      | DEffect(l, os) -> (Cons(DEffect(l, map (\c. resolveCtor bm rm c) os), Nil), None) } in
     let err0 = firstErr (\qd. let (q, dn) = qd in let (d, n) = dn in queueErr s q d n) (queueDecls user) in
     let err0 = case xs of { Xs(b, c, q, r, ivs) -> orErr err0 (sidesErr q user prog) } in
     let res = parMapList inferOne user in
@@ -3617,7 +3597,7 @@ def checkCore : SymTab -> List Decl -> Term ->{Diverge, Panic} Core =
 -- A task runs inside main too: main must have its effects (Keel.Check.checkProgram).
 def taskEffErr : SymTab -> List Decl -> List u32 ->{Diverge, Panic} Option (Array u8) =
   \tab user eff.
-    let types = fromPairs (concatMap (\d. case d of { DDef(f, t, e) -> Cons((f, t), box Nil) | _ -> Nil }) user) in
+    let types = fromPairs (concatMap (\d. case d of { DDef(f, t, e) -> Cons((f, t), Nil) | _ -> Nil }) user) in
     firstErr (\d. case d of
       { DTask(f, p, m) -> (case get f types of
           { Some(t) -> (case t of
@@ -3652,7 +3632,7 @@ def polyRecursion : SymTab -> List Decl ->{Diverge, Panic} Option (Array u8) =
 
 def polyRecursionWith : SymTab -> map.Map u32 (List u32) -> List Decl ->{Diverge, Panic} Option (Array u8) =
   \tab groups user.
-    let nvars = fromPairs (concatMap (\d. case d of { DDef(f, t, e) -> (case t of { TForall(vs, es, b) -> Cons((f, length vs), box Nil) | _ -> Nil }) | _ -> Nil }) user) in
+    let nvars = fromPairs (concatMap (\d. case d of { DDef(f, t, e) -> (case t of { TForall(vs, es, b) -> Cons((f, length vs), Nil) | _ -> Nil }) | _ -> Nil }) user) in
     firstErr (\m. m) (parMapList (\d. case d of
       { DDef(f, t, e) -> (case t of
           { TForall(vs, es, b) ->
@@ -3666,7 +3646,7 @@ def polyRecursionWith : SymTab -> map.Map u32 (List u32) -> List Decl ->{Diverge
       | _ -> None }) user)
 
 def tyApps : Term ->{Diverge} List (u32, List Ty) =
-  \tm. append (case tm of { ETyApp(f, tys) -> Cons((f, unbox tys), box Nil) | _ -> Nil }) (concatMap (\c. tyApps c) (children tm))
+  \tm. append (case tm of { ETyApp(f, tys) -> Cons((f, tys), Nil) | _ -> Nil }) (concatMap (\c. tyApps c) (children tm))
 
 -- Errors about a definition as a whole point at its body (Keel.Check.atPos').
 def atBody : SymTab -> Term -> Option (Array u8) ->{Diverge, Panic} Option (Array u8) =
@@ -3691,7 +3671,7 @@ def tyOk : Ty ->{Diverge, Panic} Option (Array u8) =
     | TLFun(a, e, b) -> orErr (paramOk (unbox a)) (tyOk (unbox b))
     | TBox(a) -> tyOk (unbox a)
     | TPair(a, b) -> orErr (tyOk (unbox a)) (tyOk (unbox b))
-    | TData(d, ts) -> firstErr tyOk (unbox ts)
+    | TData(d, ts) -> firstErr tyOk ts
     | TForall(vs, es, b) -> tyOk (unbox b)
     | _ -> None }
 
@@ -3747,7 +3727,7 @@ private def peelLams : Term ->{Diverge} (List (u32, Ty), Term) =
         if isNil ps then (Nil, tm) else res
     | ELam(x, t, b) ->
         let (ps, body) = peelLams (unbox b) in
-        (Cons((x, t), box ps), body)
+        (Cons((x, t), ps), body)
     | _ -> (Nil, tm) }
 
 private def withAtErr : SymTab -> Term -> Option (Array u8) ->{Diverge, Panic} Option (Array u8) =
@@ -3762,10 +3742,10 @@ private def peelRefArrows : Ty ->{Diverge} (List (Bool, (Ty, List u32)), Ty) =
   \t. case t of
     { TFun(a, e, b) ->
         let (ars, r) = peelRefArrows (unbox b) in
-        (Cons((false, (unbox a, e)), box ars), r)
+        (Cons((false, (unbox a, e)), ars), r)
     | TLFun(a, e, b) ->
         let (ars, r) = peelRefArrows (unbox b) in
-        (Cons((true, (unbox a, e)), box ars), r)
+        (Cons((true, (unbox a, e)), ars), r)
     | _ -> (Nil, t) }
 
 private def hasAnyRefArrow : List (Bool, (Ty, List u32)) ->{Diverge} Bool =
@@ -3796,7 +3776,7 @@ private def checkAliasAgainst : SymTab -> u32 -> i64 -> i64 -> List Term ->{Dive
             { EBorrowMut(y) -> if eq y x then withAtErr tab b (refErr "AliasConflict" (string.concat (symStr tab x) " cannot be borrowed mutably twice in the same call")) else None
             | EBorrow(y) -> if eq y x then withAtErr tab b (refErr "AliasConflict" (string.concat (symStr tab x) " cannot be borrowed both mutably and immutably in the same call")) else None
             | _ -> if elem x (freeVars b) then withAtErr tab b (refErr "AliasConflict" (string.concat (symStr tab x) " cannot be read while mutably borrowed in the same call")) else None } in
-        orErr err1 (checkAliasAgainst tab x i (j +% 1) (unbox rest)) }
+        orErr err1 (checkAliasAgainst tab x i (j +% 1) rest) }
 
 private def checkAliases : SymTab -> List u32 -> List Term -> i64 -> List Term ->{Diverge, Panic} Option (Array u8) =
   \tab hFree allArgs i cur. case cur of
@@ -3807,7 +3787,7 @@ private def checkAliases : SymTab -> List u32 -> List Term -> i64 -> List Term -
           | Some(x) ->
               let eH = if elem x hFree then withAtErr tab a (refErr "AliasConflict" (string.concat (symStr tab x) " cannot be read while mutably borrowed in the same call")) else None in
               orErr eH (checkAliasAgainst tab x i 0 allArgs) } in
-        orErr err1 (checkAliases tab hFree allArgs (i +% 1) (unbox rest)) }
+        orErr err1 (checkAliases tab hFree allArgs (i +% 1) rest) }
 
 private def checkAppArgs : SymTab -> map.Map u32 i64 -> map.Map u32 Acc -> List Term ->{Diverge, Panic} Option (Array u8) =
   \tab refDefs env args. case args of
@@ -3817,7 +3797,7 @@ private def checkAppArgs : SymTab -> map.Map u32 i64 -> map.Map u32 Acc -> List 
           { EBorrow(x) -> withAtErr tab a (orErr (readable tab env x) (rebindable tab env x))
           | EBorrowMut(x) -> withAtErr tab a (writable tab env x)
           | _ -> places tab refDefs env a } in
-        orErr err1 (checkAppArgs tab refDefs env (unbox rest)) }
+        orErr err1 (checkAppArgs tab refDefs env rest) }
 
 private def enterParams : map.Map u32 Acc -> List (u32, Ty) ->{Diverge} map.Map u32 Acc =
   \env ps. foldl (\m xt.
@@ -3854,14 +3834,14 @@ def places : SymTab -> map.Map u32 i64 -> map.Map u32 Acc -> Term ->{Diverge, Pa
         orErr ePs (places tab refDefs (enterParams env ps) body)
     | EVarIn(x, e, b) -> orErr (places tab refDefs env (unbox e)) (places tab refDefs (put x AMut env) (unbox b))
     | EHandle(l, b, cs) ->
-        orErr (places tab refDefs (mapAcc freeze env) (unbox b)) (placesAll tab refDefs (mapAcc (\a. ACaptured) env) (map altBody (unbox cs)))
-    | ECocase(d, tys, bs) -> placesAll tab refDefs (mapAcc (\a. ACaptured) env) (map altBody (unbox bs))
+        orErr (places tab refDefs (mapAcc freeze env) (unbox b)) (placesAll tab refDefs (mapAcc (\a. ACaptured) env) (map altBody cs))
+    | ECocase(d, tys, bs) -> placesAll tab refDefs (mapAcc (\a. ACaptured) env) (map altBody bs)
     | _ -> placesAll tab refDefs env (children tm) }
 
 def placesAll : SymTab -> map.Map u32 i64 -> map.Map u32 Acc -> List Term ->{Diverge, Panic} Option (Array u8) =
   \tab refDefs env ts. case ts of
     { Nil -> None
-    | Cons(t, rest) -> orErr (places tab refDefs env t) (placesAll tab refDefs env (unbox rest)) }
+    | Cons(t, rest) -> orErr (places tab refDefs env t) (placesAll tab refDefs env rest) }
 
 def declRefs : SymTab -> map.Map u32 i64 -> Decl ->{Diverge, Panic} Option (Array u8) =
   \tab refDefs d. case d of
@@ -3881,9 +3861,9 @@ def checkRefs : SymTab -> List Decl -> Term ->{Diverge, Panic} Option (Array u8)
 private def packPairTys : List Ty ->{Diverge} Ty =
   \ts. case ts of
     { Nil -> TUnit
-    | Cons(a, rest) -> case unbox rest of
+    | Cons(a, rest) -> case rest of
         { Nil -> a
-        | _ -> tPair a (packPairTys (unbox rest)) } }
+        | _ -> tPair a (packPairTys rest) } }
 
 private def wrapRefArrows : List (Bool, (Ty, List u32)) -> Ty ->{Diverge} Ty =
   \ars ret. case ars of
@@ -3891,7 +3871,7 @@ private def wrapRefArrows : List (Bool, (Ty, List u32)) -> Ty ->{Diverge} Ty =
     | Cons(item, rest) ->
         let (lin, pe) = item in
         let (p, e) = pe in
-        let r = wrapRefArrows (unbox rest) ret in
+        let r = wrapRefArrows rest ret in
         if lin then TLFun(box (elabTy p), e, box r) else TFun(box (elabTy p), e, box r) }
 
 def elabTy : Ty ->{Diverge} Ty =
@@ -3900,18 +3880,18 @@ def elabTy : Ty ->{Diverge} Ty =
     | TFun(_, _, _) ->
         let (ars, ret) = peelRefArrows t in
         if hasAnyRefArrow ars then
-          let refs = concatMap (\item. let (_, pe) = item in let (p, _) = pe in if isRefTy p then Cons(elabTy (refInnerTy p), box Nil) else Nil) ars in
+          let refs = concatMap (\item. let (_, pe) = item in let (p, _) = pe in if isRefTy p then Cons(elabTy (refInnerTy p), Nil) else Nil) ars in
           wrapRefArrows ars (tPair (elabTy ret) (packPairTys refs))
         else wrapRefArrows ars (elabTy ret)
     | TLFun(_, _, _) ->
         let (ars, ret) = peelRefArrows t in
         if hasAnyRefArrow ars then
-          let refs = concatMap (\item. let (_, pe) = item in let (p, _) = pe in if isRefTy p then Cons(elabTy (refInnerTy p), box Nil) else Nil) ars in
+          let refs = concatMap (\item. let (_, pe) = item in let (p, _) = pe in if isRefTy p then Cons(elabTy (refInnerTy p), Nil) else Nil) ars in
           wrapRefArrows ars (tPair (elabTy ret) (packPairTys refs))
         else wrapRefArrows ars (elabTy ret)
     | TBox(a) -> TBox(box (elabTy (unbox a)))
     | TPair(a, b) -> TPair(box (elabTy (unbox a)), box (elabTy (unbox b)))
-    | TData(d, ts) -> TData(d, box (map elabTy (unbox ts)))
+    | TData(d, ts) -> TData(d, map elabTy ts)
     | TRef(a) -> elabTy (unbox a)
     | TMut(a) -> elabTy (unbox a)
     | _ -> t }
@@ -3924,7 +3904,7 @@ def hasRef : Ty ->{Diverge} Bool =
     | TLFun(a, e, b) -> hasRef (unbox a) || hasRef (unbox b)
     | TBox(a) -> hasRef (unbox a)
     | TPair(a, b) -> hasRef (unbox a) || hasRef (unbox b)
-    | TData(d, ts) -> any hasRef (unbox ts)
+    | TData(d, ts) -> any hasRef ts
     | TForall(vs, es, b) -> hasRef (unbox b)
     | _ -> false }
 
@@ -3952,13 +3932,13 @@ def renameTm : map.Map u32 u32 -> Term ->{Diverge} Term =
     | ELet(x, e, b) -> ELet(x, box (renameTm ps (unbox e)), box (renameTm ps (unbox b)))
     | ELetPair(x, y, e, b) -> ELetPair(x, y, box (renameTm ps (unbox e)), box (renameTm ps (unbox b)))
     | ESeq(a, b) -> ESeq(box (renameTm ps (unbox a)), box (renameTm ps (unbox b)))
-    | ECon(c, tys, args) -> ECon(c, tys, box (map (\a. renameTm ps a) (unbox args)))
-    | ECase(e, alts) -> ECase(box (renameTm ps (unbox e)), box (map (\a. renameAlt ps a) (unbox alts)))
+    | ECon(c, tys, args) -> ECon(c, tys, map (\a. renameTm ps a) args)
+    | ECase(e, alts) -> ECase(box (renameTm ps (unbox e)), map (\a. renameAlt ps a) alts)
     | EBox(e) -> EBox(box (renameTm ps (unbox e)))
     | EUnbox(e) -> EUnbox(box (renameTm ps (unbox e)))
     | EPair(a, b) -> EPair(box (renameTm ps (unbox a)), box (renameTm ps (unbox b)))
-    | EHandle(l, e, cs) -> EHandle(l, box (renameTm ps (unbox e)), box (map (\a. renameAlt ps a) (unbox cs)))
-    | ECocase(d, tys, bs) -> ECocase(d, tys, box (map (\a. renameAlt ps a) (unbox bs)))
+    | EHandle(l, e, cs) -> EHandle(l, box (renameTm ps (unbox e)), map (\a. renameAlt ps a) cs)
+    | ECocase(d, tys, bs) -> ECocase(d, tys, map (\a. renameAlt ps a) bs)
     | EProj(e, o) -> EProj(box (renameTm ps (unbox e)), o)
     | _ -> tm }
 
@@ -3976,42 +3956,42 @@ def idK : map.Map u32 u32 -> Term -> i64 -> (Term, i64) = \ps v n. (v, n)
 private def mutatedPlaces : Term ->{Diverge} List u32 =
   \tm. case tm of
     { EAssign(x, e) -> sInsert x (mutatedPlaces (unbox e))
-    | EBorrow(x) -> Cons(x, box Nil)
-    | EBorrowMut(x) -> Cons(x, box Nil)
+    | EBorrow(x) -> Cons(x, Nil)
+    | EBorrowMut(x) -> Cons(x, Nil)
     | EVarIn(x, e, b) -> sUnion (mutatedPlaces (unbox e)) (sDelete x (mutatedPlaces (unbox b)))
     | ELet(x, e, b) -> sUnion (mutatedPlaces (unbox e)) (sDelete x (mutatedPlaces (unbox b)))
     | ELetPair(x, y, e, b) -> sUnion (mutatedPlaces (unbox e)) (sDelete x (sDelete y (mutatedPlaces (unbox b))))
     | ELam(_, _, _) -> Nil
     | ECocase(_, _, _) -> Nil
     | EHandle(_, b, _) -> mutatedPlaces (unbox b)
-    | ECase(e, alts) -> sUnion (mutatedPlaces (unbox e)) (unions (map (\al. case al of { Alt(_, xs, b) -> sDiff (mutatedPlaces b) xs }) (unbox alts)))
+    | ECase(e, alts) -> sUnion (mutatedPlaces (unbox e)) (unions (map (\al. case al of { Alt(_, xs, b) -> sDiff (mutatedPlaces b) xs }) alts))
     | _ -> unions (map mutatedPlaces (children tm)) }
 
 private def packVarTerms : List u32 ->{Diverge} Term =
   \vs. case vs of
     { Nil -> EUnit
-    | Cons(v, rest) -> case unbox rest of
+    | Cons(v, rest) -> case rest of
         { Nil -> EVar(v)
-        | _ -> EPair(box (EVar(v)), box (packVarTerms (unbox rest))) } }
+        | _ -> EPair(box (EVar(v)), box (packVarTerms rest)) } }
 
 private def freshPairs : List u32 -> i64 ->{Diverge} (List (u32, u32), i64) =
   \xs n. case xs of
     { Nil -> (Nil, n)
     | Cons(x, rest) ->
         let x2 = freshN x n in
-        let (more, n2) = freshPairs (unbox rest) (n +% 1) in
-        (Cons((x, x2), box more), n2) }
+        let (more, n2) = freshPairs rest (n +% 1) in
+        (Cons((x, x2), more), n2) }
 
 private def unpackVars : Term -> List (u32, u32) -> map.Map u32 u32 -> i64 -> (map.Map u32 u32 -> i64 ->{Diverge, Panic} (Term, i64)) ->{Diverge, Panic} (Term, i64) =
   \src pairs ps n k. case pairs of
     { Nil -> k ps n
     | Cons(p1, rest) ->
         let (o1, n1) = p1 in
-        case unbox rest of
+        case rest of
           { Nil ->
               let (body, n2) = k (put o1 n1 ps) n in
               (ELet(n1, box src, box body), n2)
-          | Cons(p2, rest2) -> case unbox rest2 of
+          | Cons(p2, rest2) -> case rest2 of
               { Nil ->
                   let (o2, n2v) = p2 in
                   let (body, n3) = k (put o2 n2v (put o1 n1 ps)) n in
@@ -4026,7 +4006,7 @@ private def unpackJoin : Term -> List u32 -> map.Map u32 u32 -> i64 -> (map.Map 
     let r = freshN (symTemp 9) n in
     let (pairs, n1) = freshPairs muts (n +% 1) in
     case pairs of
-      { Cons(p1, rest) -> case unbox rest of
+      { Cons(p1, rest) -> case rest of
           { Nil ->
               let (o1, v1) = p1 in
               let (body, n2) = k (put o1 v1 ps) (EVar(r)) n1 in
@@ -4038,7 +4018,7 @@ private def unpackJoin : Term -> List u32 -> map.Map u32 u32 -> i64 -> (map.Map 
       | Nil -> k ps tm n }
 
 private def mutatedKeys : map.Map u32 u32 -> List u32 ->{Diverge} List u32 =
-  \ps mset. concatMap (\kv. let (p, _) = kv in if elem p mset then Cons(p, box Nil) else Nil) (map.toList ps)
+  \ps mset. concatMap (\kv. let (p, _) = kv in if elem p mset then Cons(p, Nil) else Nil) (map.toList ps)
 
 private def joinIf : map.Map u32 u32 -> Term -> Term -> Term -> i64 -> (map.Map u32 u32 -> Term -> i64 ->{Diverge, Panic} (Term, i64)) ->{Diverge, Panic} (Term, i64) =
   \ps1 vc a b n1 k.
@@ -4063,28 +4043,28 @@ private def joinCase : map.Map u32 u32 -> Term -> List Alt -> i64 -> (map.Map u3
       let (alts2, n2) = exprAlts ps1 alts n1 idK in
       let r = freshN (symTemp 9) n2 in
       let (body, n3) = k ps1 (EVar(r)) (n2 +% 1) in
-      (ELet(r, box (ECase(box ve, box alts2)), box body), n3)
+      (ELet(r, box (ECase(box ve, alts2)), box body), n3)
     else
       let brK = \psB v nb. (EPair(box v, box (packVarTerms (map (\p. curName psB p) muts))), nb) in
       let (alts2, n2) = exprAlts ps1 alts n1 brK in
-      unpackJoin (ECase(box ve, box alts2)) muts ps1 n2 k
+      unpackJoin (ECase(box ve, alts2)) muts ps1 n2 k
 
 private def elabBorrowArgs : map.Map u32 u32 -> List Term -> i64 -> (map.Map u32 u32 -> List Term -> i64 ->{Diverge, Panic} (Term, i64)) ->{Diverge, Panic} (Term, i64) =
   \ps0 args n k. case args of
     { Nil -> k ps0 Nil n
     | Cons(a, rest) -> case anyBorrowOf a of
-        { Some(x) -> elabBorrowArgs ps0 (unbox rest) n (\ps1 vs n1. k ps1 (Cons(EVar(curName ps0 x), box vs)) n1)
+        { Some(x) -> elabBorrowArgs ps0 rest n (\ps1 vs n1. k ps1 (Cons(EVar(curName ps0 x), vs)) n1)
         | None -> expr ps0 a n (\ps1 v n1.
-            if any (\t. (case anyBorrowOf t of { Some(_) -> true | None -> false }) || usesRefs t) (unbox rest) then
+            if any (\t. (case anyBorrowOf t of { Some(_) -> true | None -> false }) || usesRefs t) rest then
               let tmp = freshN (sA ()) n1 in
-              let (r, n2) = elabBorrowArgs ps1 (unbox rest) (n1 +% 1) (\ps2 vs n3. k ps2 (Cons(EVar(tmp), box vs)) n3) in
+              let (r, n2) = elabBorrowArgs ps1 rest (n1 +% 1) (\ps2 vs n3. k ps2 (Cons(EVar(tmp), vs)) n3) in
               (ELet(tmp, box v, box r), n2)
-            else elabBorrowArgs ps1 (unbox rest) n1 (\ps2 vs n2. k ps2 (Cons(v, box vs)) n2)) } }
+            else elabBorrowArgs ps1 rest n1 (\ps2 vs n2. k ps2 (Cons(v, vs)) n2)) } }
 
 private def wrapElabLams : List (u32, Ty) -> Term ->{Diverge} Term =
   \psL body. case psL of
     { Nil -> body
-    | Cons(xt, rest) -> let (x, t) = xt in ELam(x, elabTy t, box (wrapElabLams (unbox rest) body)) }
+    | Cons(xt, rest) -> let (x, t) = xt in ELam(x, elabTy t, box (wrapElabLams rest body)) }
 
 -- expr ps tm n k: tm elaborated, its value and the places' new names given to k; n numbers
 -- the fresh names. Uses O(N) join points on mutating branches and multi-ref spines.
@@ -4101,7 +4081,7 @@ def expr : map.Map u32 u32 -> Term -> i64 -> (map.Map u32 u32 -> Term -> i64 ->{
           { EIf(c, t, f) -> expr ps (unbox c) n (\ps1 vc n1.
               let muts = mutatedKeys ps1 (sUnion (mutatedPlaces (unbox t)) (mutatedPlaces (unbox f))) in
               case muts of
-                { Cons(p, rest) -> (case unbox rest of
+                { Cons(p, rest) -> (case rest of
                     { Nil ->
                         let brK = \psB v nb. let u = freshN (symTemp 8) nb in (ELet(u, box v, box (EVar(curName psB p))), nb +% 1) in
                         let (t2, n2) = expr ps1 (unbox t) n1 brK in
@@ -4118,21 +4098,21 @@ def expr : map.Map u32 u32 -> Term -> i64 -> (map.Map u32 u32 -> Term -> i64 ->{
                     let (r, n3) = expr ps2 (unbox b) (n2 +% 1) k in
                     (ELet(u, box v, box r), n3)) })
           | ECase(e, alts) -> expr ps (unbox e) n (\ps1 ve n1.
-              let mset = unions (map (\al. case al of { Alt(_, xs, br) -> sDiff (mutatedPlaces br) xs }) (unbox alts)) in
+              let mset = unions (map (\al. case al of { Alt(_, xs, br) -> sDiff (mutatedPlaces br) xs }) alts) in
               let muts = mutatedKeys ps1 mset in
               case muts of
-                { Cons(p, rest) -> (case unbox rest of
+                { Cons(p, rest) -> (case rest of
                     { Nil ->
                         let brK = \psB v nb. let u = freshN (symTemp 8) nb in (ELet(u, box v, box (EVar(curName psB p))), nb +% 1) in
-                        let (alts2, n2) = exprAlts ps1 (unbox alts) n1 brK in
+                        let (alts2, n2) = exprAlts ps1 alts n1 brK in
                         let p2 = freshN p n2 in
                         let (r, n3) = expr (put p p2 ps1) (unbox b) (n2 +% 1) k in
-                        (ELet(p2, box (ECase(box ve, box alts2)), box r), n3)
-                    | _ -> joinCase ps1 ve (unbox alts) n1 (\ps2 v n2.
+                        (ELet(p2, box (ECase(box ve, alts2)), box r), n3)
+                    | _ -> joinCase ps1 ve alts n1 (\ps2 v n2.
                         let u = freshN (symTemp 8) n2 in
                         let (r, n3) = expr ps2 (unbox b) (n2 +% 1) k in
                         (ELet(u, box v, box r), n3)) })
-                | Nil -> joinCase ps1 ve (unbox alts) n1 (\ps2 v n2.
+                | Nil -> joinCase ps1 ve alts n1 (\ps2 v n2.
                     let u = freshN (symTemp 8) n2 in
                     let (r, n3) = expr ps2 (unbox b) (n2 +% 1) k in
                     (ELet(u, box v, box r), n3)) })
@@ -4149,7 +4129,7 @@ def expr : map.Map u32 u32 -> Term -> i64 -> (map.Map u32 u32 -> Term -> i64 ->{
           (ELet(x, box v, box r), n2))
       | EApp(f, a) ->
           let (h, args) = spine tm Nil in
-          let borrows = concatMap (\arg. case anyBorrowOf arg of { Some(x) -> Cons(x, box Nil) | None -> Nil }) args in
+          let borrows = concatMap (\arg. case anyBorrowOf arg of { Some(x) -> Cons(x, Nil) | None -> Nil }) args in
           (if not (isNil borrows) then
              expr ps h n (\ps1 vh n1.
                if any usesRefs args then
@@ -4165,35 +4145,35 @@ def expr : map.Map u32 u32 -> Term -> i64 -> (map.Map u32 u32 -> Term -> i64 ->{
            else if builtinHead h then
              exprs ps args n (\ps1 vs n1. k ps1 (foldl (\acc v. EApp(box acc, box v)) h vs) n1)
            else
-             exprs ps (Cons(unbox f, box (Cons(unbox a, box Nil)))) n (\ps1 vs n1. k ps1 (appOf vs) n1))
+             exprs ps (Cons(unbox f, Cons(unbox a, Nil))) n (\ps1 vs n1. k ps1 (appOf vs) n1))
       | ELam(_, _, _) ->
           let (psL, body) = peelLams tm in
-          let refs = concatMap (\xt. let (x, t) = xt in if isRefTy t then Cons(x, box Nil) else Nil) psL in
+          let refs = concatMap (\xt. let (x, t) = xt in if isRefTy t then Cons(x, Nil) else Nil) psL in
           let (body2, n1) =
             (if isNil refs then expr map.Tip body n idK
              else
                let ps0 = foldl (\m x. put x x m) map.Tip refs in
                expr ps0 body n (\ps1 v n2. (EPair(box v, box (packVarTerms (map (\x. curName ps1 x) refs))), n2))) in
           k ps (wrapElabLams psL body2) n1
-      | EPrim(op, a, b) -> exprs ps (Cons(unbox a, box (Cons(unbox b, box Nil)))) n (\ps1 vs n1. k ps1 (primOf op vs) n1)
-      | ECon(c, tys, args) -> exprs ps (unbox args) n (\ps1 vs n1. k ps1 (ECon(c, box (map elabTy (unbox tys)), box vs)) n1)
+      | EPrim(op, a, b) -> exprs ps (Cons(unbox a, Cons(unbox b, Nil))) n (\ps1 vs n1. k ps1 (primOf op vs) n1)
+      | ECon(c, tys, args) -> exprs ps args n (\ps1 vs n1. k ps1 (ECon(c, map elabTy tys, vs)) n1)
       | ECocase(d, tys, bs) ->
-          let (bs2, n1) = exprAlts map.Tip (unbox bs) n idK in
-          k ps (ECocase(d, box (map elabTy (unbox tys)), box bs2)) n1
+          let (bs2, n1) = exprAlts map.Tip bs n idK in
+          k ps (ECocase(d, map elabTy tys, bs2)) n1
       | EProj(e, o) -> expr ps (unbox e) n (\ps1 v n1. k ps1 (EProj(box v, o)) n1)
-      | EPair(a, b) -> exprs ps (Cons(unbox a, box (Cons(unbox b, box Nil)))) n (\ps1 vs n1. k ps1 (pairOf vs) n1)
+      | EPair(a, b) -> exprs ps (Cons(unbox a, Cons(unbox b, Nil))) n (\ps1 vs n1. k ps1 (pairOf vs) n1)
       | EBox(e) -> expr ps (unbox e) n (\ps1 v n1. k ps1 (EBox(box v)) n1)
       | EUnbox(e) -> expr ps (unbox e) n (\ps1 v n1. k ps1 (EUnbox(box v)) n1)
       | ELetPair(x, y, e, b) -> expr ps (unbox e) n (\ps1 v n1.
           let (r, n2) = expr ps1 (unbox b) n1 k in
           (ELetPair(x, y, box v, box r), n2))
       | EIf(c, a, b) -> expr ps (unbox c) n (\ps1 vc n1. joinIf ps1 vc (unbox a) (unbox b) n1 k)
-      | ECase(e, alts) -> expr ps (unbox e) n (\ps1 ve n1. joinCase ps1 ve (unbox alts) n1 k)
+      | ECase(e, alts) -> expr ps (unbox e) n (\ps1 ve n1. joinCase ps1 ve alts n1 k)
       -- The handled expression only reads outer places, so their names don't change.
       | EHandle(l, b, cs) ->
           let (b2, n1) = expr ps (unbox b) n idK in
-          let (cs2, n2) = exprAlts map.Tip (unbox cs) n1 idK in
-          k ps (EHandle(l, box b2, box cs2)) n2
+          let (cs2, n2) = exprAlts map.Tip cs n1 idK in
+          k ps (EHandle(l, box b2, cs2)) n2
       | _ -> k ps (renameTm ps tm) n }
 
 def builtinHead : Term -> Bool =
@@ -4202,9 +4182,9 @@ def builtinHead : Term -> Bool =
     | ETyApp(x, tys) -> isSpecial x
     | _ -> false }
 
-def appOf :List Term -> Term = \vs. case vs of { Cons(a, r) -> (case unbox r of { Cons(b, more) -> EApp(box a, box b) | Nil -> a }) | Nil -> EUnit }
-def pairOf : List Term -> Term = \vs. case vs of { Cons(a, r) -> (case unbox r of { Cons(b, more) -> EPair(box a, box b) | Nil -> a }) | Nil -> EUnit }
-def primOf : u32 -> List Term -> Term = \op vs. case vs of { Cons(a, r) -> (case unbox r of { Cons(b, more) -> EPrim(op, box a, box b) | Nil -> a }) | Nil -> EUnit }
+def appOf :List Term -> Term = \vs. case vs of { Cons(a, r) -> (case r of { Cons(b, more) -> EApp(box a, box b) | Nil -> a }) | Nil -> EUnit }
+def pairOf : List Term -> Term = \vs. case vs of { Cons(a, r) -> (case r of { Cons(b, more) -> EPair(box a, box b) | Nil -> a }) | Nil -> EUnit }
+def primOf : u32 -> List Term -> Term = \op vs. case vs of { Cons(a, r) -> (case r of { Cons(b, more) -> EPrim(op, box a, box b) | Nil -> a }) | Nil -> EUnit }
 
 -- f(&x) or f(&mut x): pass x, get (result, new x) back.
 def exprCall : map.Map u32 u32 -> Term -> u32 -> i64 -> (map.Map u32 u32 -> Term -> i64 ->{Diverge, Panic} (Term, i64)) ->{Diverge, Panic} (Term, i64) =
@@ -4220,8 +4200,8 @@ def exprAlts : map.Map u32 u32 -> List Alt -> i64 -> (map.Map u32 u32 -> Term ->
     | Cons(al, rest) -> (case al of
         { Alt(c, xs, b) ->
             let (b2, n1) = expr ps b n k in
-            let (more, n2) = exprAlts ps (unbox rest) n1 k in
-            (Cons(Alt(c, xs, b2), box more), n2) }) }
+            let (more, n2) = exprAlts ps rest n1 k in
+            (Cons(Alt(c, xs, b2), more), n2) }) }
 
 -- Terms elaborated left to right. A value is let-bound when a later term needs elaboration,
 -- so it is evaluated before that term's emitted code (call-by-value order).
@@ -4229,11 +4209,11 @@ def exprs : map.Map u32 u32 -> List Term -> i64 -> (map.Map u32 u32 -> List Term
   \ps ts n k. case ts of
     { Nil -> k ps Nil n
     | Cons(t, rest) -> expr ps t n (\ps1 v n1.
-        if any usesRefs (unbox rest) then
+        if any usesRefs rest then
           (let a = freshN (sA ()) n1 in
-           let (r, n2) = exprs ps1 (unbox rest) (n1 +% 1) (\ps2 vs n3. k ps2 (Cons(EVar(a), box vs)) n3) in
+           let (r, n2) = exprs ps1 rest (n1 +% 1) (\ps2 vs n3. k ps2 (Cons(EVar(a), vs)) n3) in
            (ELet(a, box v, box r), n2))
-        else exprs ps1 (unbox rest) n1 (\ps2 vs n2. k ps2 (Cons(v, box vs)) n2)) }
+        else exprs ps1 rest n1 (\ps2 vs n2. k ps2 (Cons(v, vs)) n2)) }
 
 def elabCtor : Ctor ->{Diverge} Ctor = \c. case c of { Ctor(nm, fs) -> Ctor(nm, map elabTy fs) }
 

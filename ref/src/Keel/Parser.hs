@@ -6,12 +6,12 @@
 -- producing the surface program that "Keel.Infer" completes. Grammar summary (spec/surface.md
 -- has the full description):
 --
--- > [linear] data List a = Nil | Cons(a, Box (List a))
+-- > [linear] data List a = Nil | Cons(a, List a)
 -- > codata Ord a { lt : a -> a -> Bool }
 -- > effect MMIO { read : i64 => i64 ; write : W => Unit }
 -- > bitdata LineStatus : u8 { ready @ 0 ; thr_empty @ 5 ; parity @ 1..2 }
 -- > def map : forall a b 'e. (a ->{'e} b) -> List a ->{'e, Diverge} List b =
--- >   \f xs. case xs of { Nil -> Nil | Cons(x, rest) -> Cons(f x, box (map f (unbox rest))) }
+-- >   \f xs. case xs of { Nil -> Nil | Cons(x, rest) -> Cons(f x, map f rest) }
 -- > main = ...
 module Keel.Parser (parseProgram, parseModule, parseModuleBS, parseLibrary) where
 

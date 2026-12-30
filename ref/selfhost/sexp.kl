@@ -16,7 +16,7 @@ def showModule : Module ->{IO, Diverge, Panic} i64 =
         length imps + length ds + length tests + (case entry of { None -> 0 | Some(e) -> 1 }) }
 
 def each : forall a 'e. (a ->{'e} Unit) -> List a ->{'e, Diverge} Unit =
-  \f xs. case xs of { Nil -> () | Cons(x, rest) -> f x; each f (unbox rest) }
+  \f xs. case xs of { Nil -> () | Cons(x, rest) -> f x; each f rest }
 
 -- " x" for each x, then ")".
 def items : forall a 'e. (a ->{'e} Unit) -> List a ->{'e, IO, Diverge} Unit =
@@ -24,7 +24,7 @@ def items : forall a 'e. (a ->{'e} Unit) -> List a ->{'e, IO, Diverge} Unit =
 
 -- (x y z)
 def plist : forall a 'e. (a ->{'e} Unit) -> List a ->{'e, IO, Diverge} Unit =
-  \f xs. putc('('); (case xs of { Nil -> () | Cons(x, rest) -> f x; each (\y. putc(' '); f y) (unbox rest) }); putc(')')
+  \f xs. putc('('); (case xs of { Nil -> () | Cons(x, rest) -> f x; each (\y. putc(' '); f y) rest }); putc(')')
 
 def names : List (Array u8) ->{IO, Diverge, Panic} Unit = \ns. plist (\n. printB n) ns
 
@@ -63,7 +63,7 @@ def pTy : Ty ->{IO, Diverge, Panic} Unit =
     | THole -> print "_"
     | TFun(a, e, b) -> print "(-> "; pTy (unbox a); putc(' '); names e; putc(' '); pTy (unbox b); putc(')')
     | TLFun(a, e, b) -> print "(-o "; pTy (unbox a); putc(' '); names e; putc(' '); pTy (unbox b); putc(')')
-    | TData(n, ts) -> (case unbox ts of { Nil -> printB n | more -> putc('('); printB n; items pTy more })
+    | TData(n, ts) -> (case ts of { Nil -> printB n | more -> putc('('); printB n; items pTy more })
     | TBox(a) -> print "(Box "; pTy (unbox a); putc(')')
     | TPair(a, b) -> print "(, "; pTy (unbox a); putc(' '); pTy (unbox b); putc(')')
     | TForall(vs, es, a) ->
@@ -87,38 +87,38 @@ def pTerm : Term ->{IO, Diverge, Panic} Unit =
     | ENum(neg, v, w) -> if arrayLength w == 0 then pNum neg v else (print "(int "; printB w; putc(' '); pNum neg v; putc(')'))
     | EFloat(neg, v, x) -> print "(float "; pNum neg v; putc(' '); printInt x; putc(')')
     | EConvert(t, a) -> print "(as "; printB t; putc(' '); pTerm (unbox a); putc(')')
-    | EPrim(o, a, b) -> putc('('); printB o; terms (Cons(unbox a, box Cons(unbox b, box Nil)))
-    | EIf(c, a, b) -> print "(if"; terms (Cons(unbox c, box Cons(unbox a, box Cons(unbox b, box Nil))))
-    | ELam(x, t, b) -> print "(\\ "; printB x; putc(' '); pTy t; terms (Cons(unbox b, box Nil))
-    | EApp(f, a) -> print "(app"; terms (Cons(unbox f, box Cons(unbox a, box Nil)))
-    | ELet(x, a, b) -> print "(let "; printB x; terms (Cons(unbox a, box Cons(unbox b, box Nil)))
-    | ELetPair(x, y, a, b) -> print "(letpair "; printB x; putc(' '); printB y; terms (Cons(unbox a, box Cons(unbox b, box Nil)))
-    | EVarIn(x, a, b) -> print "(var "; printB x; terms (Cons(unbox a, box Cons(unbox b, box Nil)))
-    | EAssign(x, a) -> print "(:= "; printB x; terms (Cons(unbox a, box Nil))
-    | ESeq(a, b) -> print "(seq"; terms (Cons(unbox a, box Cons(unbox b, box Nil)))
+    | EPrim(o, a, b) -> putc('('); printB o; terms (Cons(unbox a, Cons(unbox b, Nil)))
+    | EIf(c, a, b) -> print "(if"; terms (Cons(unbox c, Cons(unbox a, Cons(unbox b, Nil))))
+    | ELam(x, t, b) -> print "(\\ "; printB x; putc(' '); pTy t; terms (Cons(unbox b, Nil))
+    | EApp(f, a) -> print "(app"; terms (Cons(unbox f, Cons(unbox a, Nil)))
+    | ELet(x, a, b) -> print "(let "; printB x; terms (Cons(unbox a, Cons(unbox b, Nil)))
+    | ELetPair(x, y, a, b) -> print "(letpair "; printB x; putc(' '); printB y; terms (Cons(unbox a, Cons(unbox b, Nil)))
+    | EVarIn(x, a, b) -> print "(var "; printB x; terms (Cons(unbox a, Cons(unbox b, Nil)))
+    | EAssign(x, a) -> print "(:= "; printB x; terms (Cons(unbox a, Nil))
+    | ESeq(a, b) -> print "(seq"; terms (Cons(unbox a, Cons(unbox b, Nil)))
     | EAt(f, l, c, b) -> pTerm (unbox b)
     | EStr(bs) -> print "(string"; pBytes bs 0; putc(')')
-    | ELock(c, e) -> print "(lock "; printB c; terms (Cons(unbox e, box Nil))
-    | ECon(c, ts, xs) -> print "(con "; printB c; putc(' '); plist pTy (unbox ts); terms (unbox xs)
+    | ELock(c, e) -> print "(lock "; printB c; terms (Cons(unbox e, Nil))
+    | ECon(c, ts, xs) -> print "(con "; printB c; putc(' '); plist pTy ts; terms xs
     | ECase(a, alts) ->
         print "(case "; pTerm (unbox a);
-        items (\alt. case alt of { Alt(c, xs, b) -> putc('('); printB c; putc(' '); names xs; terms (Cons(b, box Nil)) }) (unbox alts)
-    | EBox(a) -> print "(box"; terms (Cons(unbox a, box Nil))
-    | EUnbox(a) -> print "(unbox"; terms (Cons(unbox a, box Nil))
-    | EPair(a, b) -> print "(pair"; terms (Cons(unbox a, box Cons(unbox b, box Nil)))
+        items (\alt. case alt of { Alt(c, xs, b) -> putc('('); printB c; putc(' '); names xs; terms (Cons(b, Nil)) }) alts
+    | EBox(a) -> print "(box"; terms (Cons(unbox a, Nil))
+    | EUnbox(a) -> print "(unbox"; terms (Cons(unbox a, Nil))
+    | EPair(a, b) -> print "(pair"; terms (Cons(unbox a, Cons(unbox b, Nil)))
     | EHandle(l, a, cs) ->
         print "(handle "; printB l; putc(' '); pTerm (unbox a);
-        items (\cl. case cl of { Alt(o, xs, b) -> putc('('); printB o; each (\x. putc(' '); printB x) xs; terms (Cons(b, box Nil)) }) (unbox cs)
+        items (\cl. case cl of { Alt(o, xs, b) -> putc('('); printB o; each (\x. putc(' '); printB x) xs; terms (Cons(b, Nil)) }) cs
     | ECocase(d, ts, bs) ->
-        print "(cocase "; printB d; putc(' '); plist pTy (unbox ts);
-        items (\br. case br of { Alt(o, xs, b) -> putc('('); printB o; terms (Cons(b, box Nil)) }) (unbox bs)
-    | ETyApp(f, ts) -> print "(tyapp "; printB f; putc(' '); plist pTy (unbox ts); putc(')')
+        print "(cocase "; printB d; putc(' '); plist pTy ts;
+        items (\br. case br of { Alt(o, xs, b) -> putc('('); printB o; terms (Cons(b, Nil)) }) bs
+    | ETyApp(f, ts) -> print "(tyapp "; printB f; putc(' '); plist pTy ts; putc(')')
     | EProj(a, o) -> print "(proj "; pTerm (unbox a); putc(' '); printB o; putc(')')
     | EBorrow(x) -> print "(& "; printB x; putc(')')
     | EBorrowMut(x) -> print "(&mut "; printB x; putc(')')
     | EBits(c, fs) ->
         print "(bits "; printB c;
-        items (\f. case f of { Alt(k, xs, b) -> putc('('); printB k; terms (Cons(b, box Nil)) }) (unbox fs) }
+        items (\f. case f of { Alt(k, xs, b) -> putc('('); printB k; terms (Cons(b, Nil)) }) fs }
 
 -- " t" for each term, then ")".
 def terms : List Term ->{IO, Diverge, Panic} Unit = \ts. items pTerm ts

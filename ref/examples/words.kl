@@ -8,12 +8,12 @@ def count : List (Array u8) -> map.Map (Array u8) i64 ->{Diverge, Panic} map.Map
     { Nil -> m
     | Cons(w, rest) ->
         let n = case map.lookup string.compare w m of { None -> 0 | Some(k) -> k } in
-        count (unbox rest) (map.insert string.compare w (n + 1) m) }
+        count rest (map.insert string.compare w (n + 1) m) }
 
 def show : List (Array u8, i64) ->{IO, Diverge, Panic} Unit =
   \xs. case xs of
     { Nil -> ()
-    | Cons(e, rest) -> let (w, n) = e in print w; putc(32); println (string.fromInt n); show (unbox rest) }
+    | Cons(e, rest) -> let (w, n) = e in print w; putc(32); println (string.fromInt n); show rest }
 
 main =
   let ls = string.lines (readAll ()) in

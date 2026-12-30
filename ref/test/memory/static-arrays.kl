@@ -22,10 +22,10 @@ def countTrue : Array Bool -> i64 -> i64 ->{Panic, Diverge} i64 =
 main =
   -- EByte (u8): empty, short, exact 8 bytes with high bit in byte 7, >8 bytes.
   let emptyB = "" in
-  let hi8 = bytes.fromList (Cons(1, box Cons(2, box Cons(3, box Cons(4, box Cons(5, box Cons(6, box Cons(7, box Cons(255, box Nil))))))))) in
+  let hi8 = bytes.fromList (Cons(1, Cons(2, Cons(3, Cons(4, Cons(5, Cons(6, Cons(7, Cons(255, Nil))))))))) in
   let longB = "abcdefghijk" in
   out(sumU8 hi8 0 0);
-  out(if bytes.equal hi8 (bytes.fromList (Cons(1, box Cons(2, box Cons(3, box Cons(4, box Cons(5, box Cons(6, box Cons(7, box Cons(255, box Nil)))))))))) then 1 else 0);
+  out(if bytes.equal hi8 (bytes.fromList (Cons(1, Cons(2, Cons(3, Cons(4, Cons(5, Cons(6, Cons(7, Cons(255, Nil)))))))))) then 1 else 0);
   out(bytes.length emptyB);
   -- Cloning static byte arrays (including empty) twice must leave the static blocks intact.
   let p1 = array.push emptyB ('Z' as u8) in
@@ -40,22 +40,22 @@ main =
   -- Inside an arena: cloning a static array at run time works and frees the copy on close.
   out(arena (\u. bytes.length (array.push "abcdefghijk" ('!' as u8))));
   -- EByte (i8): negative bytes sign-extend properly.
-  let s8 = array.fromList (Cons((-128) as i8, box Cons((-1) as i8, box Cons(127 as i8, box Cons((-5) as i8, box Cons(10 as i8, box Nil)))))) in
+  let s8 = array.fromList (Cons((-128) as i8, Cons((-1) as i8, Cons(127 as i8, Cons((-5) as i8, Cons(10 as i8, Nil)))))) in
   out(sumI8 s8 0 0);
   -- ENarrow (i32, Bool): odd length, negative values, cloning on set.
-  let s32 = array.fromList (Cons((-1) as i32, box Cons((-1000000) as i32, box Cons(42 as i32, box Nil)))) in
+  let s32 = array.fromList (Cons((-1) as i32, Cons((-1000000) as i32, Cons(42 as i32, Nil)))) in
   let s32b = array.set s32 1 (500 as i32) in
   out(sumI32 s32 0 0);
   out(sumI32 s32b 0 0);
-  let bs = array.fromList (Cons(true, box Cons(false, box Cons(true, box Nil)))) in
+  let bs = array.fromList (Cons(true, Cons(false, Cons(true, Nil)))) in
   out(countTrue bs 0 0);
   -- EWord (i64): >32-bit and negative values (two-word split on RV32).
-  let s64 = array.fromList (Cons((-1) as i64, box Cons(5000000000, box Cons((-5000000000), box Nil)))) in
+  let s64 = array.fromList (Cons((-1) as i64, Cons(5000000000, Cons((-5000000000), Nil)))) in
   let s64b = array.push s64 7 in
   out(sumI64 s64 0 0);
   out(sumI64 s64b 0 0);
   -- EPtr (Array u8, including the empty one): read and clone.
-  let ws = array.fromList (Cons("", box Cons("keel", box Cons("bytes", box Nil)))) in
+  let ws = array.fromList (Cons("", Cons("keel", Cons("bytes", Nil)))) in
   let ws2 = array.set ws 0 "ok" in
   let ws3 = array.push ws "!" in
   println (array.get ws 1);

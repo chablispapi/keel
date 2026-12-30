@@ -76,7 +76,7 @@ main = printInt (area (Rect(3, 4))); putc('\n'); 0
   - `Panic`: checked arithmetic (`+ - *` panic on overflow), `/`, array indexing.
   - `Diverge`: recursion that isn't on a part of a parameter (a variable a `case` bound from
     it), such as counting an integer down or reading until end of input. Recursion on a list
-    or tree (`length (unbox rest)`), and calling `map`, `length` or `foldl`, needs none.
+    or tree (`length rest`), and calling `map`, `length` or `foldl`, needs none.
   - `IO`: output. `Input`: reading stdin. `Files` and `Net`: files and sockets.
   - `Thread`: OS threads and linear channels (`import std.thread` for `thread.spawn`,
     `thread.join`, `thread.channel`, `thread.send`, `thread.close`, `thread.recv`; linear
@@ -102,14 +102,14 @@ main = printInt (area (Rect(3, 4))); putc('\n'); 0
     (`test/cells/queue.kl`).
   - User effects: `effect E { op : A => B }`.
   `keelc check` prints the effects a definition actually has, so copy them from the error.
-- **Lists:** `Cons(x, box rest)` builds one, and `case xs of { Nil -> … | Cons(x, rest) -> … }`
-  takes it apart; `rest` is a `Box (List a)`. `'a'` is a `u8`.
+- **Lists:** `Cons(x, rest)` builds one, and `case xs of { Nil -> … | Cons(x, rest) -> … }`
+  takes it apart; `rest` is a `List a`. `'a'` is a `u8`.
 - **Strings** are `Array u8`: a literal `"text"` is a static byte array. `string.concat a b`,
   `string.equal`, `string.compare`, `string.split`; `bytes.length s` or `arrayGet s i` to read
   one; `bytes.toList s` gives a `List u8` to take apart with `case` (`bytes.fromList` back).
-- **Your own recursive data needs no `Box`:** `data Tree = Leaf | Node(Tree, i64, Tree)` builds
+- **Recursive data needs no `Box`:** `data Tree = Leaf | Node(Tree, i64, Tree)` builds
   with `Node(l, v, r)` and matches with `Node(l, v, r) -> sum l + v + sum r`; keelc adds the
-  boxes. Only fields written with `Box` (like the prelude's `List`) need `box`/`unbox`.
+  boxes. Only fields written with `Box` need `box`/`unbox`.
 - **Records:** `record Point { x : i64, y : i64 }`, built with
   `Point { x = 1, y = 2 }`, read with `p.x`, copied with `p { x = 3 }`, and still
   matched by position: `case p of { Point(a, b) -> … }`. `linear record` for resources.
@@ -134,7 +134,7 @@ Each of these has tripped up someone who had the spec open:
 | You write | What happens | Write instead |
 |---|---|---|
 | a def recursing on an integer (`f (n - 1)`) or a rebuilt value, typed `i64 -> i64` | `EffectMismatch … got i64 →{Diverge, Panic} i64` | the effects from the error: `i64 ->{Panic, Diverge} i64`. Recursion on a `case`-bound part of a parameter needs no `Diverge` |
-| `f (unbox rest)` forgotten, as in `f rest` | `expected List[…], got Box List[…]` | `f (unbox rest)`: pattern variables of `Box` fields stay boxes |
+| `f (unbox rest)` or `Cons(x, box ys)` on a `List` | `expected Box …, got List[…]`, or `expected List[…], got Box List[…]` | `f rest`, `Cons(x, ys)`: only fields declared with `Box` hold boxes |
 | `box f x` | `applying a non-function of type Box (…)` | `box (f x)` |
 | a variable named `as`, `main`, `linear`, `in`, `of`, `with`, `mut`, `land` or another keyword | `parse error … unexpected reserved word "as"` | another name: `ts`, `prog`, `isLin` |
 | `def n : i64 = twice 3`, or any top-level value that isn't a λ (a list, a call) | `keelc check` accepts it, but `keelc run` can end in `<<loop>>` and `keelc build` says `not supported yet: top-level definition n that is neither a λ nor a cocase` | a function of Unit, `def n : Unit -> i64 = \u. twice 3`, called as `n ()` |

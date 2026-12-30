@@ -17,21 +17,21 @@ private def isNilL : forall (a : Free). List a -> Bool =
   \xs. case xs of { Nil -> true | Cons(x, rest) -> false }
 
 def any : forall (a : Free) 'e. (a ->{'e} Bool) -> List a ->{'e} Bool =
-  \f xs. case xs of { Nil -> false | Cons(x, rest) -> if f x then true else any f (unbox rest) }
+  \f xs. case xs of { Nil -> false | Cons(x, rest) -> if f x then true else any f rest }
 
 private def concatMapL : forall (a : Free) (b : Free) 'e. (a ->{'e} List b) -> List a ->{'e} List b =
-  \f xs. case xs of { Nil -> Nil | Cons(x, rest) -> append (f x) (concatMapL f (unbox rest)) }
+  \f xs. case xs of { Nil -> Nil | Cons(x, rest) -> append (f x) (concatMapL f rest) }
 
 private def elemName : Array u8 -> List (Array u8) -> Bool =
-  \x xs. case xs of { Nil -> false | Cons(y, rest) -> if nEq x y then true else elemName x (unbox rest) }
+  \x xs. case xs of { Nil -> false | Cons(y, rest) -> if nEq x y then true else elemName x rest }
 
 private def sInsertU32 : u32 -> List u32 -> List u32 =
   \x xs. case xs of
-    { Nil -> Cons(x, box Nil)
+    { Nil -> Cons(x, Nil)
     | Cons(y, rest) ->
-        if x < y then Cons(x, box Cons(y, rest))
+        if x < y then Cons(x, Cons(y, rest))
         else if x == y then Cons(y, rest)
-        else Cons(y, box (sInsertU32 x (unbox rest))) }
+        else Cons(y, sInsertU32 x rest) }
 
 private def sFromU32 : List u32 -> List u32 =
   \xs. foldl (\acc x. sInsertU32 x acc) Nil xs
@@ -41,15 +41,15 @@ private def dedupNames : List (Array u8) -> List (Array u8) =
 
 private def declaredP : ps.Decl -> List (Array u8) =
   \d. case d of
-    { ps.DData(lin, n, ps0, cs) -> Cons(n, box (map (\c. case c of { ps.Ctor(cn, ts) -> cn }) cs))
-    | ps.DCodata(n, ps0, os) -> Cons(n, box Nil)
-    | ps.DEffect(l, ops) -> Cons(l, box (map (\c. case c of { ps.Ctor(on, ts) -> on }) ops))
-    | ps.DDef(f, t, e) -> Cons(f, box Nil)
-    | ps.DBitdata(n, it, fs) -> Cons(n, box Nil)
-    | ps.DCell(n, it, isArr, len, v) -> Cons(n, box Nil)
-    | ps.DQueue(n, dn, len) -> Cons(n, box Nil)
-    | ps.DRange(n, it, loNeg, lo, hiNeg, hi) -> Cons(n, box Nil)
-    | ps.DRecord(lin, n, ps0, fs) -> Cons(n, box Nil)
+    { ps.DData(lin, n, ps0, cs) -> Cons(n, map (\c. case c of { ps.Ctor(cn, ts) -> cn }) cs)
+    | ps.DCodata(n, ps0, os) -> Cons(n, Nil)
+    | ps.DEffect(l, ops) -> Cons(l, map (\c. case c of { ps.Ctor(on, ts) -> on }) ops)
+    | ps.DDef(f, t, e) -> Cons(f, Nil)
+    | ps.DBitdata(n, it, fs) -> Cons(n, Nil)
+    | ps.DCell(n, it, isArr, len, v) -> Cons(n, Nil)
+    | ps.DQueue(n, dn, len) -> Cons(n, Nil)
+    | ps.DRange(n, it, loNeg, lo, hiNeg, hi) -> Cons(n, Nil)
+    | ps.DRecord(lin, n, ps0, fs) -> Cons(n, Nil)
     | ps.DTask(f, p, m) -> Nil }
 
 -- The path before the first newline.
@@ -91,9 +91,9 @@ def visit : Array u8 -> List (Array u8) -> Array u8 -> Array u8 -> List (Array u
     else case load path of
       { Err(e) -> Err(e)
       | Ok(m) -> case m of
-          { ps.Module(imps, ds, entry, tests) -> case visitAll root (Cons(name, box stack)) imps done of
+          { ps.Module(imps, ds, entry, tests) -> case visitAll root (Cons(name, stack)) imps done of
               { Err(e) -> Err(e)
-              | Ok(done) -> Ok(append done (Cons((name, (path, ps.Module(imps, ds, entry, tests))), box Nil))) } } }
+              | Ok(done) -> Ok(append done (Cons((name, (path, ps.Module(imps, ds, entry, tests))), Nil))) } } }
 
 def visitAll : Array u8 -> List (Array u8) -> List (Array u8, Array u8) -> List (Array u8, (Array u8, ps.Module)) ->{Files, Diverge, Panic} Result (List (Array u8, (Array u8, ps.Module))) (Array u8) =
   \root stack imps done. case imps of
@@ -101,7 +101,7 @@ def visitAll : Array u8 -> List (Array u8) -> List (Array u8, Array u8) -> List 
     | Cons(iq, rest) -> let (imp, q) = iq in
         case visit root stack imp (importPath root imp) done of
           { Err(e) -> Err(e)
-          | Ok(done) -> visitAll root stack (unbox rest) done } }
+          | Ok(done) -> visitAll root stack rest done } }
 
 -- Scope(public names by module, duplicated public names, the prelude's names, entry module).
 data Scope = Scope(map.Map (Array u8) (List (Array u8)), map.Map (Array u8) Bool, map.Map (Array u8) Bool, Array u8)
@@ -156,8 +156,8 @@ private def mapTab : forall (a : Free) (b : Free) 'e. (SymTab -> a ->{'e} (b, Sy
     { Nil -> (Nil, tab)
     | Cons(x, rest) ->
         let (y, tab1) = f tab x in
-        let (ys, tab2) = mapTab f tab1 (unbox rest) in
-        (Cons(y, box ys), tab2) }
+        let (ys, tab2) = mapTab f tab1 rest in
+        (Cons(y, ys), tab2) }
 
 private def ty : SymTab -> Res -> ps.Ty ->{Diverge, Panic} (ir.Ty, SymTab) =
   \tab r t. case t of
@@ -168,8 +168,8 @@ private def ty : SymTab -> Res -> ps.Ty ->{Diverge, Panic} (ir.Ty, SymTab) =
     | ps.TVar(v) -> let (id, tab1) = intern tab v in (ir.TVar(id), tab1)
     | ps.TData(n, args) ->
         let (id, tab1) = nameSym tab r n in
-        let (as2, tab2) = mapTab (\tb a. ty tb r a) tab1 (unbox args) in
-        (ir.TData(id, box as2), tab2)
+        let (as2, tab2) = mapTab (\tb a. ty tb r a) tab1 args in
+        (ir.TData(id, as2), tab2)
     | ps.TFun(a, e, b) ->
         let (a2, tab1) = ty tab r (unbox a) in
         let (e2, tab2) = effs tab1 r e in
@@ -208,8 +208,8 @@ private def bindVars : SymTab -> map.Map (Array u8) u32 -> List (Array u8) ->{Pa
     { Nil -> (Nil, (bound, tab))
     | Cons(x, rest) ->
         let (id, bt1) = bindVar tab bound x in let (b1, tab1) = bt1 in
-        let (ids, bt2) = bindVars tab1 b1 (unbox rest) in let (b2, tab2) = bt2 in
-        (Cons(id, box ids), (b2, tab2)) }
+        let (ids, bt2) = bindVars tab1 b1 rest in let (b2, tab2) = bt2 in
+        (Cons(id, ids), (b2, tab2)) }
 
 -- Global names in a term; local variables (bound) may shadow them.
 private def term : SymTab -> Res -> map.Map (Array u8) u32 -> ps.Term ->{Diverge, Panic} (ir.Term, SymTab) =
@@ -300,9 +300,9 @@ private def term : SymTab -> Res -> map.Map (Array u8) u32 -> ps.Term ->{Diverge
         (ir.EPair(box a2, box b2), tab2)
     | ps.ECon(c, tys, args) ->
         let (cid, tab1) = nameSym tab r c in
-        let (tys2, tab2) = mapTab (\tb t. ty tb r t) tab1 (unbox tys) in
-        let (args2, tab3) = mapTab (\tb a. term tb r bound a) tab2 (unbox args) in
-        (ir.ECon(cid, box tys2, box args2), tab3)
+        let (tys2, tab2) = mapTab (\tb t. ty tb r t) tab1 tys in
+        let (args2, tab3) = mapTab (\tb a. term tb r bound a) tab2 args in
+        (ir.ECon(cid, tys2, args2), tab3)
     | ps.ECase(e, alts) ->
         let (e2, tab1) = term tab r bound (unbox e) in
         let (alts2, tab2) = mapTab (\tb al. case al of
@@ -310,8 +310,8 @@ private def term : SymTab -> Res -> map.Map (Array u8) u32 -> ps.Term ->{Diverge
               let (cid, tb1) = if nEqL c "_" then (sUnderscore (), tb) else nameSym tb r c in
               let (xids, bt) = bindVars tb1 bound xs in let (bound2, tb2) = bt in
               let (b2, tb3) = term tb2 r bound2 b in
-              (ir.Alt(cid, xids, b2), tb3) }) tab1 (unbox alts) in
-        (ir.ECase(box e2, box alts2), tab2)
+              (ir.Alt(cid, xids, b2), tb3) }) tab1 alts in
+        (ir.ECase(box e2, alts2), tab2)
     | ps.EHandle(l, e, cs) ->
         let (lid, tab1) = nameSym tab r l in
         let (e2, tab2) = term tab1 r bound (unbox e) in
@@ -320,22 +320,22 @@ private def term : SymTab -> Res -> map.Map (Array u8) u32 -> ps.Term ->{Diverge
               let (oid, tb1) = plainSym tb r op in
               let (xids, bt) = bindVars tb1 bound xs in let (bound2, tb2) = bt in
               let (b2, tb3) = term tb2 r bound2 b in
-              (ir.Alt(oid, xids, b2), tb3) }) tab2 (unbox cs) in
-        (ir.EHandle(lid, box e2, box cs2), tab3)
+              (ir.Alt(oid, xids, b2), tb3) }) tab2 cs in
+        (ir.EHandle(lid, box e2, cs2), tab3)
     | ps.ECocase(d, tys, bs) ->
         let (did, tab1) = nameSym tab r d in
-        let (tys2, tab2) = mapTab (\tb t. ty tb r t) tab1 (unbox tys) in
+        let (tys2, tab2) = mapTab (\tb t. ty tb r t) tab1 tys in
         let (bs2, tab3) = mapTab (\tb al. case al of
           { ps.Alt(o, xs, b) ->
               let (oid, tb1) = intern tb o in
               let (xids, tb2) = internList tb1 xs in
               let (b2, tb3) = term tb2 r bound b in
-              (ir.Alt(oid, xids, b2), tb3) }) tab2 (unbox bs) in
-        (ir.ECocase(did, box tys2, box bs2), tab3)
+              (ir.Alt(oid, xids, b2), tb3) }) tab2 bs in
+        (ir.ECocase(did, tys2, bs2), tab3)
     | ps.ETyApp(f, tys) ->
         let (fid, tab1) = nameSym tab r f in
-        let (tys2, tab2) = mapTab (\tb t. ty tb r t) tab1 (unbox tys) in
-        (ir.ETyApp(fid, box tys2), tab2)
+        let (tys2, tab2) = mapTab (\tb t. ty tb r t) tab1 tys in
+        (ir.ETyApp(fid, tys2), tab2)
     | ps.EBorrow(x) ->
         let (xid, tab1) = case mapGet x bound of { Some(id) -> (id, tab) | None -> intern tab x } in
         (ir.EBorrow(xid), tab1)
@@ -349,8 +349,8 @@ private def term : SymTab -> Res -> map.Map (Array u8) u32 -> ps.Term ->{Diverge
               let (fid, tb1) = intern tb f in
               let (xids, tb2) = internList tb1 xs in
               let (e2, tb3) = term tb2 r bound e in
-              (ir.Alt(fid, xids, e2), tb3) }) tab1 (unbox fs) in
-        (ir.EBits(bid, box fs2), tab2) }
+              (ir.Alt(fid, xids, e2), tb3) }) tab1 fs in
+        (ir.EBits(bid, fs2), tab2) }
 
 private def ctors : SymTab -> Res -> Bool -> List ps.Ctor ->{Diverge, Panic} (List ir.Ctor, SymTab) =
   \tab r rename cs. mapTab (\tb c. case c of
@@ -418,10 +418,10 @@ private def addPlainNames : SymTab -> Scope -> Array u8 -> Bool -> List (Array u
     { Nil -> (acc, tab)
     | Cons(n, rest) ->
         let (id, tab1) = intern tab (internal sc modName priv n) in
-        addPlainNames tab1 sc modName priv (unbox rest) (mapPut n id acc) }
+        addPlainNames tab1 sc modName priv rest (mapPut n id acc) }
 
 private def filterL : forall (a : Free) 'e. (a ->{'e} Bool) -> List a ->{'e} List a =
-  \f xs. case xs of { Nil -> Nil | Cons(x, rest) -> if f x then Cons(x, box (filterL f (unbox rest))) else filterL f (unbox rest) }
+  \f xs. case xs of { Nil -> Nil | Cons(x, rest) -> if f x then Cons(x, filterL f rest) else filterL f rest }
 
 private def addImportedNames : SymTab -> Scope -> map.Map (Array u8) Bool -> map.Map (Array u8) i64 -> map.Map (Array u8) (List (Array u8)) -> List (Array u8) -> map.Map (Array u8) u32 ->{Diverge, Panic} (map.Map (Array u8) u32, SymTab) =
   \tab sc pre counts pubs mods acc. case mods of
@@ -429,7 +429,7 @@ private def addImportedNames : SymTab -> Scope -> map.Map (Array u8) Bool -> map
     | Cons(modName, rest) ->
         let filtered = filterL (\n. not (mapHas n pre) && (case mapGet n counts of { Some(k) -> k == 1 | None -> false })) (namesOf modName pubs) in
         let (acc1, tab1) = addPlainNames tab sc modName false filtered acc in
-        addImportedNames tab1 sc pre counts pubs (unbox rest) acc1 }
+        addImportedNames tab1 sc pre counts pubs rest acc1 }
 
 private def addOwnDecls : SymTab -> Scope -> Array u8 -> List (Bool, ps.Decl) -> map.Map (Array u8) u32 ->{Diverge, Panic} (map.Map (Array u8) u32, SymTab) =
   \tab sc self ds acc. case ds of
@@ -437,7 +437,7 @@ private def addOwnDecls : SymTab -> Scope -> Array u8 -> List (Bool, ps.Decl) ->
     | Cons(pd, rest) ->
         let (p, d) = pd in
         let (acc1, tab1) = addPlainNames tab sc self p (declaredP d) acc in
-        addOwnDecls tab1 sc self (unbox rest) acc1 }
+        addOwnDecls tab1 sc self rest acc1 }
 
 -- A module's declarations and main, under program-wide interned u32 names.
 private def resolve : SymTab -> Scope -> (Array u8, (Array u8, ps.Module)) ->{Diverge, Panic} ((List ir.Decl, Option ir.Term), SymTab) =
@@ -484,7 +484,7 @@ private def programFrom : Array u8 -> (ps.Module ->{Diverge, Panic} ps.Module) -
     | Ok(pre) -> case pre of
         { ps.Module(pimps, pds, pentry, ptests) ->
             let entry = if nIsEmpty path then "repl" else baseName path in
-            let found = if nIsEmpty path then Ok(Cons(("repl", ("repl.kl", ps.Module(Nil, Nil, None, Nil))), box Nil)) else visit (dirOf path) Nil entry path Nil in
+            let found = if nIsEmpty path then Ok(Cons(("repl", ("repl.kl", ps.Module(Nil, Nil, None, Nil))), Nil)) else visit (dirOf path) Nil entry path Nil in
             case found of
             { Err(e) -> Err(e)
             | Ok(ms0) ->
@@ -502,7 +502,7 @@ private def programFrom : Array u8 -> (ps.Module ->{Diverge, Panic} ps.Module) -
                 let (lib, tab2) = mapTab (\tb d. decl tb preRes d) tab1 libP in
                 let (resolved, tab3) = mapTab (\tb nm. resolve tb sc nm) tab2 ms in
                 let decls = concatMapL (\dm. let (ds, m) = dm in map (\d. (false, d)) ds) resolved in
-                let mains = concatMapL (\dm. let (ds, m) = dm in case m of { Some(e) -> Cons(e, box Nil) | None -> Nil }) resolved in
+                let mains = concatMapL (\dm. let (ds, m) = dm in case m of { Some(e) -> Cons(e, Nil) | None -> Nil }) resolved in
                 Ok((freezeSymTab tab3, (lib, (decls, case mains of { Cons(e, rest) -> Some(e) | Nil -> None })))) } } }
 
 -- The entry file's tests as one program (Keel.Modules.finalizeTests): its main reads a test's
@@ -519,7 +519,7 @@ private def pickTest : u64 -> List (Array u8, ps.Term) -> ps.Term ->{Panic} ps.T
   \i tests last. case tests of
     { Nil -> last
     | Cons(t, rest) -> let (n, e) = t in
-        ps.EIf(box ps.EPrim("==", box ps.EVar("test%"), box ps.ENum(false, i, "i64")), box e, box (pickTest (i + 1) (unbox rest) last)) }
+        ps.EIf(box ps.EPrim("==", box ps.EVar("test%"), box ps.ENum(false, i, "i64")), box e, box (pickTest (i + 1) rest last)) }
 
 -- How many tests a file has, and whether it has a main.
 def testCount : Array u8 ->{Files, Diverge, Panic} Result (i64, Bool) (Array u8) =
@@ -533,7 +533,7 @@ private def dupTest : List (Array u8, ps.Term) ->{Diverge} Option (Array u8) =
   \ts. case ts of
     { Nil -> None
     | Cons(t, rest) -> let (n, e) = t in
-        if any (\t2. let (n2, e2) = t2 in nEq n n2) (unbox rest) then Some(n) else dupTest (unbox rest) }
+        if any (\t2. let (n2, e2) = t2 in nEq n n2) rest then Some(n) else dupTest rest }
 
 -- Source text typed at a prompt, parsed as a module, or the parse error.
 def parseText : Array u8 ->{Diverge, Panic} Result ps.Module (Array u8) = \text. parseTextAt text 1

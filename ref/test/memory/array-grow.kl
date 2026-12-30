@@ -10,11 +10,11 @@ def pushes : i64 -> i64 -> Array i64 ->{Panic, Diverge} Array i64 =
 def total : Array i64 -> i64 -> i64 ->{Panic, Diverge} i64 =
   \xs i acc. if i == array.length xs then acc else total xs (i + 1) (acc + array.get xs i)
 
-def len : List i64 ->{Panic, Diverge} i64 = \l. case l of { Nil -> 0 | Cons(_, rest) -> 1 + len (unbox rest) }
+def len : List i64 ->{Panic, Diverge} i64 = \l. case l of { Nil -> 0 | Cons(_, rest) -> 1 + len rest }
 
 main =
   let a = pushes 0 100 array.empty in
-  let l = Cons(7, box Nil) in
+  let l = Cons(7, Nil) in
   let b = pushes 100 300 a in
   let c = pushes 0 4 array.empty in
   let d = array.push c 9 in

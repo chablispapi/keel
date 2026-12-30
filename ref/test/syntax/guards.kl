@@ -51,7 +51,7 @@ main =
   out(lex (bytes.toList ""));
   out(size (Rect(3, 3))); out(size (Circle(10))); out(size (Rect(3, 4))); out(size (Circle(9))); out(size Dot);
   out(sign (-4)); out(sign 0); out(sign 7); out(sign 8);
-  out(outer 42 (Cons(1, box Nil))); out(outer 42 (Cons(2, box Nil)));
+  out(outer 42 (Cons(1, Nil))); out(outer 42 (Cons(2, Nil)));
   out(order (Some(5))); out(alone 6);
   out(spend (Tok(0))); out(spend (End(1))); out(spend (Tok(5)));
   out(held (Held(Tok(5), 0))); out(held (Held(Tok(5), 1)));

@@ -10,7 +10,7 @@ def tally : List (Array u8) -> map.Map (Array u8) i64 ->{Diverge, Panic} map.Map
     { Nil -> m
     | Cons(w, rest) ->
         let n = case map.lookup string.compare w m of { None -> 0 | Some(k) -> k } in
-        tally (unbox rest) (map.insert string.compare w (n + 1) m) }
+        tally rest (map.insert string.compare w (n + 1) m) }
 
 -- Arrays are values; threading one through push updates it in place.
 def squares : i64 -> Array i64 ->{Panic, Diverge} Array i64 =

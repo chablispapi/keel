@@ -254,8 +254,8 @@ def symArithInfo : u32 -> Option (u8, u8) =
 -- Table initialization, interning, and display ------------------------------------------------
 
 private def initBuiltinList : Unit ->{Diverge, Panic} List (Array u8) =
-  \u. Cons(nEmpty (), box (nSplit
-    "i8 i16 i32 i64 u8 u16 u32 u64 usize f64 == < %ge >= + - * / % +% -% *% +| -| *| +? -? *? land lor lxor lsl lsr asr Alloc !Alloc Panic Diverge IO Input Files Net Shared Thread MMIO Hart Array Option None Some List Nil Cons Task Sender Receiver Unit Bool Free Lin _ main interrupt a out putc getc read8 read32 write8 write32 csrRead csrSet wfi %cellLoad %cellStore openFile readByte closeFile createFile appendFile writeBytes readAllBytes tcpListen sockPort tcpAccept tcpConnect sockSend sockRecv sockClose pollWait clockMs arena par parMap threadSpawn threadJoin chanNew chanSend chanClose chanRecv arrayEmpty arrayNew arrayLength arrayGet arraySet arrayPush arrayPop arrayCompare floatSqrt floatToBits floatFromBits floatExp floatLog floatPow floatSin floatCos floatFloor get set getAt setAt post receive Lost Empty raw putBytes Recurse !Recurse"))
+  \u. Cons(nEmpty (), nSplit
+    "i8 i16 i32 i64 u8 u16 u32 u64 usize f64 == < %ge >= + - * / % +% -% *% +| -| *| +? -? *? land lor lxor lsl lsr asr Alloc !Alloc Panic Diverge IO Input Files Net Shared Thread MMIO Hart Array Option None Some List Nil Cons Task Sender Receiver Unit Bool Free Lin _ main interrupt a out putc getc read8 read32 write8 write32 csrRead csrSet wfi %cellLoad %cellStore openFile readByte closeFile createFile appendFile writeBytes readAllBytes tcpListen sockPort tcpAccept tcpConnect sockSend sockRecv sockClose pollWait clockMs arena par parMap threadSpawn threadJoin chanNew chanSend chanClose chanRecv arrayEmpty arrayNew arrayLength arrayGet arraySet arrayPush arrayPop arrayCompare floatSqrt floatToBits floatFromBits floatExp floatLog floatPow floatSin floatCos floatFloor get set getAt setAt post receive Lost Empty raw putBytes Recurse !Recurse")
 
 private def internRaw : SymTab -> Array u8 ->{Panic} (u32, SymTab) =
   \tab s. case tab of
@@ -277,13 +277,13 @@ def internList : SymTab -> List (Array u8) ->{Panic} (List u32, SymTab) =
     { Nil -> (Nil, tab)
     | Cons(x, rest) ->
         let (id, tab1) = internRaw tab x in
-        let (ids, tab2) = internList tab1 (unbox rest) in
-        (Cons(id, box ids), tab2) }
+        let (ids, tab2) = internList tab1 rest in
+        (Cons(id, ids), tab2) }
 
 private def seedTab : SymTab -> List (Array u8) ->{Panic} SymTab =
   \tab xs. case xs of
     { Nil -> tab
-    | Cons(x, rest) -> let (id, tab1) = internRaw tab x in seedTab tab1 (unbox rest) }
+    | Cons(x, rest) -> let (id, tab1) = internRaw tab x in seedTab tab1 rest }
 
 def emptySymTab : Unit ->{Diverge, Panic} SymTab =
   \u. seedTab (SymTab(arrayEmpty, map.Tip)) (initBuiltinList ())

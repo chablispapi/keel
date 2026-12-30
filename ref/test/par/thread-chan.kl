@@ -8,10 +8,10 @@ def spend : Token ->{Panic} i64 = \t. case t of { Tok(n) -> n * 3 }
 def sendNums : i64 -> i64 -> Sender (List i64) ->{Thread, Panic, Diverge} Unit =
   \i n tx.
     if i >= n then thread.close tx
-    else sendNums (i + 1) n (thread.send tx (Cons(i, box Cons(i * 2, box Nil))))
+    else sendNums (i + 1) n (thread.send tx (Cons(i, Cons(i * 2, Nil))))
 
 def sumList : List i64 -> i64 ->{Panic} i64 =
-  \xs acc. case xs of { Nil -> acc | Cons(x, rest) -> sumList (unbox rest) (acc + x) }
+  \xs acc. case xs of { Nil -> acc | Cons(x, rest) -> sumList rest (acc + x) }
 
 def recvNums : Receiver (List i64) -> i64 ->{Thread, Panic, Diverge} i64 =
   \rx acc. case thread.recv rx of

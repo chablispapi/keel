@@ -5,7 +5,7 @@ def wait : i64 ->{MMIO, Diverge, Panic} i64 =
   \n. if read8(0x1000_0005) == 0 then wait (n + 1) else n
 
 test "length of append" =
-  length (append (Cons(1, box Nil)) (Cons(2, box Nil))) == 2
+  length (append (Cons(1, Nil)) (Cons(2, Nil))) == 2
 
 -- A mock keeps its state in a cell; each test starts with it at 0.
 test "waits while the device is busy" =

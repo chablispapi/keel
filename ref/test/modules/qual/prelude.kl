@@ -2,4 +2,4 @@
 -- Importing std.array leaves the prelude's length alone (it used to hide it everywhere).
 import std.array
 
-main = (prelude.length (Cons(7, box Cons(8, box Nil))), array.length (array.make 3 0))
+main = (prelude.length (Cons(7, Cons(8, Nil))), array.length (array.make 3 0))

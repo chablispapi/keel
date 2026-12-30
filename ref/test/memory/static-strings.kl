@@ -9,7 +9,7 @@ def show : List u8 ->{IO, Diverge, Panic} Unit = \s. println (bytes.fromList s)
 def up : List u8 ->{Panic, Diverge} List u8 =
   \s. case s of {
     Nil -> Nil
-    | Cons(c, cs) -> Cons(if c >= 'a' && c <= 'z' then c - 32 else c, box (up (unbox cs)))
+    | Cons(c, cs) -> Cons(if c >= 'a' && c <= 'z' then c - 32 else c, up cs)
   }
 
 main =

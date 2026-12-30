@@ -4,8 +4,8 @@
 --
 --   import std.loop
 --   def step : i64 -> loop.Event -> (i64, List loop.Command) = \n e. case e of
---     { Start -> (n, Cons(loop.After(10, 1), box Nil))
---     | Timer(t) -> (n +% 1, Cons(loop.Stop, box Nil))
+--     { Start -> (n, Cons(loop.After(10, 1), Nil))
+--     | Timer(t) -> (n +% 1, Cons(loop.Stop, Nil))
 --     | _ -> (n, Nil) }
 --   main = loop.run 0 step
 --
@@ -51,18 +51,18 @@ private data Next = Going(Drv, List Event) | Stopped(Drv)
 -- Run a state machine from Start until it says Stop or has nothing left to wait for (no
 -- sockets, no timers); the final state.
 def run : forall (s : Free) 'e. s -> (s -> Event ->{'e} (s, List Command)) ->{Net, 'e, Diverge, Panic} s =
-  \s step. go step s (Cons(Start, box Nil)) (Drv(1, map.Tip, Nil, 0))
+  \s step. go step s (Cons(Start, Nil)) (Drv(1, map.Tip, Nil, 0))
 
 private def go : forall (s : Free) 'e. (s -> Event ->{'e} (s, List Command)) -> s -> List Event -> Drv ->{Net, 'e, Diverge, Panic} s =
   \step s queue d. case queue of
     { Cons(ev, rest) ->
         let (s2, cmds) = step s ev in
-        case exec cmds d (unbox rest) of
+        case exec cmds d rest of
           { Going(d2, q2) -> go step s2 q2 d2
           | Stopped(d2) -> shutdown d2; s2 }
     | Nil -> case wait d of
         { None -> s
-        | Some(p) -> let (ev, d2) = p in go step s (Cons(ev, box Nil)) d2 } }
+        | Some(p) -> let (ev, d2) = p in go step s (Cons(ev, Nil)) d2 } }
 
 -- Carry out the commands in order; the events they cause go after those already waiting.
 private def exec : List Command -> Drv -> List Event ->{Net, Panic} Next =
@@ -72,21 +72,21 @@ private def exec : List Command -> Drv -> List Event ->{Net, Panic} Next =
         { Stop -> Stopped(d)
         | Listen(tag, addr, port) ->
             let fd = tcpListen(addr, port) in
-            if fd < 0 then exec (unbox rest) d (later queue (Failed(tag)))
+            if fd < 0 then exec rest d (later queue (Failed(tag)))
             else let (d2, conn) = add d (Listener(fd, tag)) in
-                 exec (unbox rest) d2 (later queue (Listening(tag, sockPort(fd))))
+                 exec rest d2 (later queue (Listening(tag, sockPort(fd))))
         | Connect(tag, addr, port) ->
             let fd = tcpConnect(addr, port) in
-            if fd < 0 then exec (unbox rest) d (later queue (Failed(tag)))
+            if fd < 0 then exec rest d (later queue (Failed(tag)))
             else let (d2, conn) = add d (Conn(fd, Nil, 0, false)) in
-                 exec (unbox rest) d2 (later queue (Connected(tag, conn)))
-        | Send(conn, bytes) -> exec (unbox rest) (enqueue d conn bytes) queue
-        | Close(conn) -> exec (unbox rest) (closing d conn) queue
+                 exec rest d2 (later queue (Connected(tag, conn)))
+        | Send(conn, bytes) -> exec rest (enqueue d conn bytes) queue
+        | Close(conn) -> exec rest (closing d conn) queue
         | After(ms, tag) ->
             let at = clockMs () + ms in
-            (case d of { Drv(next, socks, timers, rot) -> exec (unbox rest) (Drv(next, socks, insertTimer at tag timers, rot)) queue }) } }
+            (case d of { Drv(next, socks, timers, rot) -> exec rest (Drv(next, socks, insertTimer at tag timers, rot)) queue }) } }
 
-private def later : List Event -> Event -> List Event = \q e. append q (Cons(e, box Nil))
+private def later : List Event -> Event -> List Event = \q e. append q (Cons(e, Nil))
 
 -- Number a new socket.
 private def add : Drv -> Socket ->{Panic} (Drv, i64) =
@@ -102,7 +102,7 @@ private def enqueue : Drv -> i64 -> Array u8 ->{Net, Panic} Drv =
     { Drv(next, socks, timers, rot) -> case map.lookup compareInt conn socks of
         { Some(sock) -> (case sock of
             { Conn(fd, out, from, shut) ->
-                if shut then d else flush (update d conn (Conn(fd, append out (Cons(bytes, box Nil)), from, shut))) conn
+                if shut then d else flush (update d conn (Conn(fd, append out (Cons(bytes, Nil)), from, shut))) conn
             | Listener(fd, tag) -> d })
         | None -> d } }
 
@@ -139,7 +139,7 @@ private def sendQueue : i64 -> List (Array u8) -> i64 ->{Net, Panic} Sending =
     | Cons(bytes, rest) ->
         let n = sockSend(fd, (bytes, from)) in
         if n < 0 then Broken
-        else if from + n == array.length bytes then sendQueue fd (unbox rest) 0
+        else if from + n == array.length bytes then sendQueue fd rest 0
         else Sent(Cons(bytes, rest), from + n) }
 
 -- Close a socket and forget its number.
@@ -153,10 +153,10 @@ private def socketFd : Socket -> i64 = \sock. case sock of { Listener(fd, tag) -
 
 private def insertTimer : i64 -> i64 -> List (i64, i64) -> List (i64, i64) =
   \at tag ts. case ts of
-    { Nil -> Cons((at, tag), box Nil)
+    { Nil -> Cons((at, tag), Nil)
     | Cons(t, rest) -> let (at2, tag2) = t in
-        if at < at2 then Cons((at, tag), box Cons((at2, tag2), rest))
-        else Cons((at2, tag2), box (insertTimer at tag (unbox rest))) }
+        if at < at2 then Cons((at, tag), Cons((at2, tag2), rest))
+        else Cons((at2, tag2), insertTimer at tag rest) }
 
 -- Wait for the next event: a timer that is due, a connection on a listener, or bytes or a
 -- close on a connection. None when there is nothing left to wait for.
@@ -166,7 +166,7 @@ private def wait : Drv ->{Net, Diverge, Panic} Option (Event, Drv) =
         { Cons(t, rest) ->
             let (at, tag) = t in
             let now = clockMs () in
-            if now < at then poll d (at - now) else Some((Timer(tag), Drv(next, socks, unbox rest, rot)))
+            if now < at then poll d (at - now) else Some((Timer(tag), Drv(next, socks, rest, rot)))
         | Nil -> case socks of { Tip -> None | _ -> poll d (-1) } } }
 
 -- Poll the sockets (for reading unless being closed, for writing if bytes are queued),
@@ -205,16 +205,16 @@ private def fdsOf : List (i64, Socket) -> Array i32 ->{Panic} Array i32 =
         let wants = case sock of
           { Conn(fd, out, from, shut) -> (if shut then 0 else 1) + (case out of { Nil -> 0 | _ -> 2 })
           | Listener(fd, tag) -> 1 } in
-        fdsOf (unbox rest) (array.push acc ((socketFd sock * 4 + wants) as i32)) }
+        fdsOf rest (array.push acc ((socketFd sock * 4 + wants) as i32)) }
 
 private def nth : forall (a : Free). i64 -> List a ->{Panic} Option a =
-  \i xs. case xs of { Nil -> None | Cons(x, rest) -> if i == 0 then Some(x) else nth (i - 1) (unbox rest) }
+  \i xs. case xs of { Nil -> None | Cons(x, rest) -> if i == 0 then Some(x) else nth (i - 1) rest }
 
 private def drop : forall (a : Free). i64 -> List a ->{Panic} List a =
-  \k xs. if k == 0 then xs else case xs of { Nil -> Nil | Cons(x, rest) -> drop (k - 1) (unbox rest) }
+  \k xs. if k == 0 then xs else case xs of { Nil -> Nil | Cons(x, rest) -> drop (k - 1) rest }
 
 private def take : forall (a : Free). i64 -> List a ->{Panic} List a =
-  \k xs. if k == 0 then Nil else case xs of { Nil -> Nil | Cons(x, rest) -> Cons(x, box (take (k - 1) (unbox rest))) }
+  \k xs. if k == 0 then Nil else case xs of { Nil -> Nil | Cons(x, rest) -> Cons(x, take (k - 1) rest) }
 
 private def rotate : forall (a : Free). i64 -> List a ->{Panic} List a =
   \k xs. let n = prelude.length xs in if n == 0 then xs else (let r = k % n in append (drop r xs) (take r xs))
@@ -224,4 +224,4 @@ private def shutdown : Drv ->{Net} Unit =
   \d. case d of { Drv(next, socks, timers, rot) -> closeAll (map.toList socks) }
 
 private def closeAll : List (i64, Socket) ->{Net} Unit =
-  \xs. case xs of { Nil -> () | Cons(p, rest) -> let (conn, sock) = p in sockClose(socketFd sock); closeAll (unbox rest) }
+  \xs. case xs of { Nil -> () | Cons(p, rest) -> let (conn, sock) = p in sockClose(socketFd sock); closeAll rest }

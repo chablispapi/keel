@@ -21,6 +21,6 @@ main =
   let shared = small in
   let other = array.set (array.pop shared) 0 1 in
   out(sum small 0 0 + sum other 0 0);
-  let signed = array.fromList (Cons((-128) as i8, box Cons(127 as i8, box Cons((-1) as i8, box Nil)))) in
+  let signed = array.fromList (Cons((-128) as i8, Cons(127 as i8, Cons((-1) as i8, Nil)))) in
   out(sumI signed 0 0);
   (small, (other, signed))

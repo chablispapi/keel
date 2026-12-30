@@ -88,7 +88,7 @@ def delete : forall (k : Free) (v : Free) 'e. (k -> k ->{'e} Ordering) -> k -> M
 private def toListOnto : forall (k : Free) (v : Free). Map k v -> List (k, v) -> List (k, v) =
   \m acc. case m of
     { Tip -> acc
-    | Node(h, k, v, l, r) -> toListOnto (unbox l) (Cons((k, v), box (toListOnto (unbox r) acc))) }
+    | Node(h, k, v, l, r) -> toListOnto (unbox l) (Cons((k, v), toListOnto (unbox r) acc)) }
 
 -- The entries in key order.
 def toList : forall (k : Free) (v : Free). Map k v -> List (k, v) = \m. toListOnto m Nil

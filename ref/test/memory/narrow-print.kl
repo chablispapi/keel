@@ -2,4 +2,4 @@
 
 data R = R(i32, i64, Bool, u16) | E
 
-main = Cons(R(-12, -5000000000, true, 65535), box Cons(E, box Nil))
+main = Cons(R(-12, -5000000000, true, 65535), Cons(E, Nil))

@@ -12,15 +12,15 @@ data State = State(i64, Array u8)
 
 def step : State -> loop.Event ->{Diverge, Panic} (State, List loop.Command) =
   \s e. case s of { State(client, got) -> case e of
-    { Start -> (s, Cons(loop.Listen(1, loop.ipv4 127 0 0 1, 0), box Nil))
-    | Listening(tag, port) -> (s, Cons(loop.Connect(2, loop.ipv4 127 0 0 1, port as u16), box Nil))
-    | Connected(tag, conn) -> (State(conn, got), Cons(loop.Send(conn, line ()), box Nil))
+    { Start -> (s, Cons(loop.Listen(1, loop.ipv4 127 0 0 1, 0), Nil))
+    | Listening(tag, port) -> (s, Cons(loop.Connect(2, loop.ipv4 127 0 0 1, port as u16), Nil))
+    | Connected(tag, conn) -> (State(conn, got), Cons(loop.Send(conn, line ()), Nil))
     | Received(conn, bs) ->
         if conn == client then
           let got2 = bytes.append got bs in
-          (State(client, got2), if bytes.length got2 == bytes.length (line ()) then Cons(loop.Stop, box Nil) else Nil)
-        else (s, Cons(loop.Send(conn, bs), box Nil))
-    | Failed(tag) -> (s, Cons(loop.Stop, box Nil))
+          (State(client, got2), if bytes.length got2 == bytes.length (line ()) then Cons(loop.Stop, Nil) else Nil)
+        else (s, Cons(loop.Send(conn, bs), Nil))
+    | Failed(tag) -> (s, Cons(loop.Stop, Nil))
     | _ -> (s, Nil) } }
 
 main = case loop.run (State(0, arrayEmpty)) step of { State(client, got) -> print got; bytes.length got }

@@ -33,7 +33,7 @@ def fromInt : i64 ->{Diverge, Panic} Array u8 =
 
 -- Digits for fromFloat, as lists.
 private def digitsOnto : u64 -> List u8 ->{Diverge, Panic} List u8 =
-  \n acc. let d = Cons((n % 10 + 48) as u8, box acc) in if n < 10 then d else digitsOnto (n / 10) d
+  \n acc. let d = Cons((n % 10 + 48) as u8, acc) in if n < 10 then d else digitsOnto (n / 10) d
 
 -- Decimal, to 17 significant digits (enough to read the same f64 back) without trailing
 -- zeros: 1.5, -0.25, 100, 0.001, 1.2345e-7, 6.02214076e23, inf, nan. Plain notation from
@@ -47,8 +47,8 @@ def fromFloat : f64 ->{Diverge, Panic} Array u8 =
       else bytes.fromList (magnitude x)
 
 private def magnitude : f64 ->{Diverge, Panic} List u8 =
-  \x. if x == 0.0 then Cons(48, box Nil)
-      else if x == floatFromBits 0x7ff0_0000_0000_0000 then Cons(105, box Cons(110, box Cons(102, box Nil)))
+  \x. if x == 0.0 then Cons(48, Nil)
+      else if x == floatFromBits 0x7ff0_0000_0000_0000 then Cons(105, Cons(110, Cons(102, Nil)))
       else
         let (m, e) = digitsAt x (estimate x 0) in
         layout (reverse (dropZeros (reverse (digitsOnto m Nil)))) e
@@ -74,7 +74,7 @@ private def scaleBy : f64 -> i64 ->{Diverge, Panic} f64 =
 private def pow10 : i64 -> f64 ->{Diverge, Panic} f64 = \k acc. if k < 1 then acc else pow10 (k - 1) (acc * 10.0)
 
 private def dropZeros : List u8 -> List u8 =
-  \s. case s of { Nil -> Nil | Cons(c, rest) -> if c == 48 then dropZeros (unbox rest) else Cons(c, rest) }
+  \s. case s of { Nil -> Nil | Cons(c, rest) -> if c == 48 then dropZeros rest else Cons(c, rest) }
 
 -- Digits d₁d₂… with d₁ in the 10^e place.
 private def layout : List u8 -> i64 ->{Diverge, Panic} List u8 =
@@ -83,10 +83,10 @@ private def layout : List u8 -> i64 ->{Diverge, Panic} List u8 =
       (case ds of
         { Nil -> Nil
         | Cons(d, rest) ->
-            let r = unbox rest in
-            let tail = Cons(101, box (bytes.toList (fromInt e))) in
-            case r of { Nil -> Cons(d, box tail) | _ -> Cons(d, box Cons(46, box (prelude.append r tail))) } })
-    else if e < 0 then Cons(48, box Cons(46, box (zerosOnto (0 - e - 1) ds)))
+            let r = rest in
+            let tail = Cons(101, bytes.toList (fromInt e)) in
+            case r of { Nil -> Cons(d, tail) | _ -> Cons(d, Cons(46, prelude.append r tail)) } })
+    else if e < 0 then Cons(48, Cons(46, zerosOnto (0 - e - 1) ds))
     else whole ds e
 
 -- The digits for 10^e down to 10^0 (zeros past the end), then a point and the rest, if any.
@@ -94,11 +94,11 @@ private def whole : List u8 -> i64 ->{Diverge, Panic} List u8 =
   \ds e. case ds of
     { Nil -> zerosOnto (e + 1) Nil
     | Cons(d, rest) ->
-        if e == 0 then (case unbox rest of { Nil -> Cons(d, box Nil) | r -> Cons(d, box Cons(46, box r)) })
-        else Cons(d, box (whole (unbox rest) (e - 1))) }
+        if e == 0 then (case rest of { Nil -> Cons(d, Nil) | r -> Cons(d, Cons(46, r)) })
+        else Cons(d, whole rest (e - 1)) }
 
 private def zerosOnto : i64 -> List u8 ->{Diverge, Panic} List u8 =
-  \n acc. if n < 1 then acc else zerosOnto (n - 1) (Cons(48, box acc))
+  \n acc. if n < 1 then acc else zerosOnto (n - 1) (Cons(48, acc))
 
 private def digitsValue : i64 -> Array u8 -> i64 -> i64 ->{Diverge, Panic} Option i64 =
   \acc s i n.
@@ -121,8 +121,8 @@ def split : u8 -> Array u8 ->{Diverge, Panic} List (Array u8) = \sep s. splitFro
 
 private def splitFrom : u8 -> Array u8 -> i64 -> i64 ->{Diverge, Panic} List (Array u8) =
   \sep s start i.
-    if i == arrayLength s then Cons(bytes.slice s start i, box Nil)
-    else if arrayGet s i == sep then Cons(bytes.slice s start i, box (splitFrom sep s (i + 1) (i + 1)))
+    if i == arrayLength s then Cons(bytes.slice s start i, Nil)
+    else if arrayGet s i == sep then Cons(bytes.slice s start i, splitFrom sep s (i + 1) (i + 1))
     else splitFrom sep s start (i + 1)
 
 -- Lines without their newlines; a final newline doesn't start an empty line.
@@ -134,9 +134,9 @@ def lines : Array u8 ->{Diverge, Panic} List (Array u8) =
 
 -- The pieces joined with a separator.
 def join : Array u8 -> List (Array u8) ->{Diverge, Panic} Array u8 =
-  \sep parts. case parts of { Nil -> arrayEmpty | Cons(p, rest) -> joinOnto sep p (unbox rest) }
+  \sep parts. case parts of { Nil -> arrayEmpty | Cons(p, rest) -> joinOnto sep p rest }
 
 private def joinOnto : Array u8 -> Array u8 -> List (Array u8) ->{Diverge, Panic} Array u8 =
   \sep acc parts. case parts of
     { Nil -> acc
-    | Cons(p, rest) -> joinOnto sep (concat (concat acc sep) p) (unbox rest) }
+    | Cons(p, rest) -> joinOnto sep (concat (concat acc sep) p) rest }

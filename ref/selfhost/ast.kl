@@ -4,7 +4,7 @@
 data Ty =
     TUnit | TBool | TInt(u32) | TVar(u32) | THole
   | TFun(Box Ty, List u32, Box Ty) | TLFun(Box Ty, List u32, Box Ty)
-  | TData(u32, Box (List Ty)) | TBox(Box Ty) | TPair(Box Ty, Box Ty)
+  | TData(u32, List Ty) | TBox(Box Ty) | TPair(Box Ty, Box Ty)
   | TForall(List (u32, u32), List u32, Box Ty) | TRef(Box Ty) | TMut(Box Ty)
 
 data Term =
@@ -13,11 +13,11 @@ data Term =
   | EIf(Box Term, Box Term, Box Term) | ELam(u32, Ty, Box Term) | EApp(Box Term, Box Term)
   | ELet(u32, Box Term, Box Term) | ELetPair(u32, u32, Box Term, Box Term)
   | EVarIn(u32, Box Term, Box Term) | EAssign(u32, Box Term) | ESeq(Box Term, Box Term)
-  | ECon(u32, Box (List Ty), Box (List Term)) | ECase(Box Term, Box (List Alt))
+  | ECon(u32, List Ty, List Term) | ECase(Box Term, List Alt)
   | EBox(Box Term) | EUnbox(Box Term) | EPair(Box Term, Box Term)
-  | EHandle(u32, Box Term, Box (List Alt)) | ECocase(u32, Box (List Ty), Box (List Alt))
-  | ETyApp(u32, Box (List Ty)) | EProj(Box Term, u32)
-  | EBorrow(u32) | EBorrowMut(u32) | EBits(u32, Box (List Alt))
+  | EHandle(u32, Box Term, List Alt) | ECocase(u32, List Ty, List Alt)
+  | ETyApp(u32, List Ty) | EProj(Box Term, u32)
+  | EBorrow(u32) | EBorrowMut(u32) | EBits(u32, List Alt)
   | EAt(u32, i64, i64, Box Term) | EStr(Array u8) | ELock(u32, Box Term)
 
 data Alt = Alt(u32, List u32, Term)

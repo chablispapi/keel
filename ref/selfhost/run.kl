@@ -21,14 +21,14 @@ def readLine : Array u8 ->{Input, Diverge} Array u8 =
 
 -- The files a program may read (ref/test/Native.hs's machineFor).
 def disk : Unit ->{Files, Diverge, Panic} List (Array u8, List u8) =
-  \u. case file.read "examples/fact.kl" of { Some(t) -> Cons(("examples/fact.kl", bytes.toList t), box Nil) | None -> Nil }
+  \u. case file.read "examples/fact.kl" of { Some(t) -> Cons(("examples/fact.kl", bytes.toList t), Nil) | None -> Nil }
 
 def printFiles : List (Array u8, List u8) ->{IO, Diverge, Panic} Unit =
   \fs. case fs of
     { Nil -> ()
     | Cons(pt, rest) -> let (path, text) = pt in
         print "file "; print path; putc(' '); printInt (prelude.length text); putc('\n'); print (bytes.fromList text); putc('\n');
-        printFiles (unbox rest) }
+        printFiles rest }
 
 main =
   case programOf (readLine arrayEmpty) of

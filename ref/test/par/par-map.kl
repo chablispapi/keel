@@ -15,10 +15,10 @@ def mkI32 : i64 -> i64 -> Array i32 ->{Panic, Diverge} Array i32 =
   \i n acc. if i >= n then acc else mkI32 (i + 1) n (arrayPush acc (((i % 40) - 20) as i32))
 
 def buildList : i64 -> List i64 ->{Panic, Diverge} List i64 =
-  \n acc. if n <= 0 then acc else buildList (n - 1) (Cons(n, box acc))
+  \n acc. if n <= 0 then acc else buildList (n - 1) (Cons(n, acc))
 
 def sumList : List i64 -> i64 ->{Panic} i64 =
-  \xs acc. case xs of { Nil -> acc | Cons(x, rest) -> sumList (unbox rest) (acc + x) }
+  \xs acc. case xs of { Nil -> acc | Cons(x, rest) -> sumList rest (acc + x) }
 
 def mkLists : i64 -> i64 -> Array (List i64) ->{Panic, Diverge} Array (List i64) =
   \i n acc. if i >= n then acc else mkLists (i + 1) n (arrayPush acc (buildList (i % 15 + 1) Nil))

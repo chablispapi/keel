@@ -23,14 +23,14 @@ def spend : Token -> i64 =
 def score : List Color ->{Panic} i64 =
   \cs. case cs of
     { Nil -> 0
-    | Cons(c, rest) -> (if isRed c then 100 else weight c) + score (unbox rest) }
+    | Cons(c, rest) -> (if isRed c then 100 else weight c) + score rest }
 
 def order : i64 -> i64 -> i64 =
   \a b. case compareInt a b of { Less -> 1 | Equal -> 2 | Greater -> 3 }
 
 main =
   let shift = \c. next (next c) in
-  let cs = Cons(Red, box Cons(shift Red, box Cons(Blue, box Nil))) in
+  let cs = Cons(Red, Cons(shift Red, Cons(Blue, Nil))) in
   let xs = array.push (array.push array.empty Green) (next Green) in
   out(score cs + spend Token + order 1 2 * 10 + order 3 3);
   (Cell(next Blue, 42, Green, box cs), (xs, compareInt 5 4))

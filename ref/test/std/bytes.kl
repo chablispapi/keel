@@ -18,4 +18,4 @@ main =
   out(bytes.hash "" lxor bytes.hash "a");
   print (bytes.slice both 7 12); putc('\n');
   print (bytes.fromList (bytes.toList both)); putc('\n');
-  (bytes.slice both 0 5, ord (bytes.compare (bytes.fromList (Cons(255, box Nil))) abc))
+  (bytes.slice both 0 5, ord (bytes.compare (bytes.fromList (Cons(255, Nil))) abc))

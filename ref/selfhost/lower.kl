@@ -88,7 +88,7 @@ data Expr =
     Ret(Atom)
   | Bind(i64, Rhs, Box Expr)
   | BindIf(i64, Atom, Box Expr, Box Expr, Box Expr)
-  | BindCase(i64, Atom, Box (List (i64, (i64, Expr))), Box Expr)
+  | BindCase(i64, Atom, List (i64, (i64, Expr)), Box Expr)
   | Dup(i64, Box Expr)
   | Drop(i64, u64, Box Expr)
   | DropReuse(i64, u64, i64, Box Expr)
@@ -141,21 +141,21 @@ private def cmpAtomList : List Atom -> List Atom ->{Diverge} Ordering =
     { Nil -> (case ys of { Nil -> Equal | Cons(_, _) -> Less })
     | Cons(x, xr) -> case ys of
         { Nil -> Greater
-        | Cons(y, yr) -> case cmpAtom x y of { Equal -> cmpAtomList (unbox xr) (unbox yr) | o -> o } } }
+        | Cons(y, yr) -> case cmpAtom x y of { Equal -> cmpAtomList xr yr | o -> o } } }
 
 private def cmpConstKey : (i64, List Atom) -> (i64, List Atom) ->{Diverge} Ordering =
   \a b. let (l1, w1) = a in let (l2, w2) = b in
     case cmpI64 l1 l2 of { Equal -> cmpAtomList w1 w2 | o -> o }
 
 private def iElem : i64 -> List i64 -> Bool =
-  \x xs. case xs of { Nil -> false | Cons(y, r) -> if x == y then true else iElem x (unbox r) }
+  \x xs. case xs of { Nil -> false | Cons(y, r) -> if x == y then true else iElem x r }
 
 private def iInsert : i64 -> List i64 -> List i64 =
   \x xs. case xs of
-    { Nil -> Cons(x, box Nil)
-    | Cons(y, r) -> if x < y then Cons(x, box Cons(y, r))
+    { Nil -> Cons(x, Nil)
+    | Cons(y, r) -> if x < y then Cons(x, Cons(y, r))
         else if x == y then Cons(y, r)
-        else Cons(y, box (iInsert x (unbox r))) }
+        else Cons(y, iInsert x r) }
 
 private def iMerge : List i64 -> List i64 ->{Diverge} List i64 =
   \a b. case a of
@@ -163,9 +163,9 @@ private def iMerge : List i64 -> List i64 ->{Diverge} List i64 =
     | Cons(x, xr) -> case b of
         { Nil -> Cons(x, xr)
         | Cons(y, yr) ->
-            if x < y then Cons(x, box (iMerge (unbox xr) (Cons(y, yr))))
-            else if x == y then Cons(x, box (iMerge (unbox xr) (unbox yr)))
-            else Cons(y, box (iMerge (Cons(x, xr)) (unbox yr))) } }
+            if x < y then Cons(x, iMerge xr (Cons(y, yr)))
+            else if x == y then Cons(x, iMerge xr yr)
+            else Cons(y, iMerge (Cons(x, xr)) yr) } }
 
 private def iDiff : List i64 -> List i64 ->{Diverge} List i64 =
   \a b. case a of
@@ -173,9 +173,9 @@ private def iDiff : List i64 -> List i64 ->{Diverge} List i64 =
     | Cons(x, xr) -> case b of
         { Nil -> Cons(x, xr)
         | Cons(y, yr) ->
-            if x < y then Cons(x, box (iDiff (unbox xr) (Cons(y, yr))))
-            else if x == y then iDiff (unbox xr) (unbox yr)
-            else iDiff (Cons(x, xr)) (unbox yr) } }
+            if x < y then Cons(x, iDiff xr (Cons(y, yr)))
+            else if x == y then iDiff xr yr
+            else iDiff (Cons(x, xr)) yr } }
 
 private def iInter : List i64 -> List i64 ->{Diverge} List i64 =
   \a b. case a of
@@ -183,14 +183,14 @@ private def iInter : List i64 -> List i64 ->{Diverge} List i64 =
     | Cons(x, xr) -> case b of
         { Nil -> Nil
         | Cons(y, yr) ->
-            if x < y then iInter (unbox xr) (Cons(y, yr))
-            else if x == y then Cons(x, box (iInter (unbox xr) (unbox yr)))
-            else iInter (Cons(x, xr)) (unbox yr) } }
+            if x < y then iInter xr (Cons(y, yr))
+            else if x == y then Cons(x, iInter xr yr)
+            else iInter (Cons(x, xr)) yr } }
 
 private def iFrom : List i64 -> List i64 = \xs. foldl (\acc x. iInsert x acc) Nil xs
 
 private def iNub : List i64 -> List i64 =
-  \xs. reverse (foldl (\acc x. if iElem x acc then acc else Cons(x, box acc)) Nil xs)
+  \xs. reverse (foldl (\acc x. if iElem x acc then acc else Cons(x, acc)) Nil xs)
 
 private def iCount : i64 -> List i64 -> i64 =
   \x xs. foldl (\n y. if x == y then n +% 1 else n) 0 xs
@@ -198,29 +198,29 @@ private def iCount : i64 -> List i64 -> i64 =
 private def iDelete : i64 -> List i64 -> List i64 =
   \x xs. case xs of
     { Nil -> Nil
-    | Cons(y, r) -> if x == y then unbox r else Cons(y, box (iDelete x (unbox r))) }
+    | Cons(y, r) -> if x == y then r else Cons(y, iDelete x r) }
 
 private def iMem : i64 -> List i64 -> Bool =
   \x xs. case xs of
     { Nil -> false
-    | Cons(y, r) -> if x < y then false else if x == y then true else iMem x (unbox r) }
+    | Cons(y, r) -> if x < y then false else if x == y then true else iMem x r }
 
 private def idxOfSym : u32 -> List u32 -> i64 -> i64 =
   \x xs i. case xs of
     { Nil -> -1
-    | Cons(y, r) -> if x == y then i else idxOfSym x (unbox r) (i +% 1) }
+    | Cons(y, r) -> if x == y then i else idxOfSym x r (i +% 1) }
 
 private def filterList : forall (a : Free) 'e. (a ->{'e} Bool) -> List a ->{'e} List a =
   \p xs. case xs of
     { Nil -> Nil
-    | Cons(x, r) -> if p x then Cons(x, box (filterList p (unbox r))) else filterList p (unbox r) }
+    | Cons(x, r) -> if p x then Cons(x, filterList p r) else filterList p r }
 
 private def zipMapTy : List u32 -> List Ty -> map.Map u32 Ty -> map.Map u32 Ty =
   \ks vs acc. case ks of
     { Nil -> acc
     | Cons(k, kr) -> case vs of
         { Nil -> acc
-        | Cons(v, vr) -> zipMapTy (unbox kr) (unbox vr) (map.insert symCmp k v acc) } }
+        | Cons(v, vr) -> zipMapTy kr vr (map.insert symCmp k v acc) } }
 
 -- Enum detection & type rewriting -------------------------------------------------------------
 
@@ -236,7 +236,7 @@ def enumTy : map.Map u32 Unit -> Ty ->{Diverge} Ty =
   \es t. case t of
     { TData(d, ts) ->
         if map.member symCmp d es then TInt(sU32 ())
-        else TData(d, box (map (\a. enumTy es a) (unbox ts)))
+        else TData(d, map (\a. enumTy es a) ts)
     | TFun(a, e, b) -> TFun(box (enumTy es (unbox a)), e, box (enumTy es (unbox b)))
     | TLFun(a, e, b) -> TLFun(box (enumTy es (unbox a)), e, box (enumTy es (unbox b)))
     | TBox(a) -> TBox(box (enumTy es (unbox a)))
@@ -263,11 +263,11 @@ private def enumTerm : map.Map u32 Unit -> Term ->{Diverge} Term =
     | EBox(e) -> EBox(box (enumTerm es (unbox e)))
     | EUnbox(e) -> EUnbox(box (enumTerm es (unbox e)))
     | EPair(a, b) -> EPair(box (enumTerm es (unbox a)), box (enumTerm es (unbox b)))
-    | ECon(c, tys, args) -> ECon(c, box (map (\t. enumTy es t) (unbox tys)), box (map (\a. enumTerm es a) (unbox args)))
-    | ECase(e, alts) -> ECase(box (enumTerm es (unbox e)), box (map (\al. enumAlt es al) (unbox alts)))
-    | EHandle(l, e, cs) -> EHandle(l, box (enumTerm es (unbox e)), box (map (\al. enumAlt es al) (unbox cs)))
-    | ECocase(d, tys, bs) -> ECocase(d, box (map (\t. enumTy es t) (unbox tys)), box (map (\al. enumAlt es al) (unbox bs)))
-    | ETyApp(f, tys) -> ETyApp(f, box (map (\t. enumTy es t) (unbox tys)))
+    | ECon(c, tys, args) -> ECon(c, map (\t. enumTy es t) tys, map (\a. enumTerm es a) args)
+    | ECase(e, alts) -> ECase(box (enumTerm es (unbox e)), map (\al. enumAlt es al) alts)
+    | EHandle(l, e, cs) -> EHandle(l, box (enumTerm es (unbox e)), map (\al. enumAlt es al) cs)
+    | ECocase(d, tys, bs) -> ECocase(d, map (\t. enumTy es t) tys, map (\al. enumAlt es al) bs)
+    | ETyApp(f, tys) -> ETyApp(f, map (\t. enumTy es t) tys)
     | EProj(e, o) -> EProj(box (enumTerm es (unbox e)), o)
     | _ -> tm }
 
@@ -341,7 +341,7 @@ private def mkBitmap : i64 -> List Bool -> u64 =
   \off bs. case bs of
     { Nil -> 0u64
     | Cons(p, r) ->
-        let rest = mkBitmap (off +% 1) (unbox r) in
+        let rest = mkBitmap (off +% 1) r in
         if p then rest lor (1u64 lsl (off as u64)) else rest }
 
 private def layoutId : LS -> i64 -> i64 -> u64 -> (i64, LS) =
@@ -356,7 +356,7 @@ private def layoutId : LS -> i64 -> i64 -> u64 -> (i64, LS) =
 
 -- A string literal's bytes, 8 to a word, little-endian (the EByte element layout).
 private def packBytes : Array u8 -> i64 ->{Diverge, Panic} List Atom =
-  \bs i. if i >= arrayLength bs then Nil else Cons(AInt(wordAt bs i 0 0), box (packBytes bs (i +% 8)))
+  \bs i. if i >= arrayLength bs then Nil else Cons(AInt(wordAt bs i 0 0), packBytes bs (i +% 8))
 
 private def wordAt : Array u8 -> i64 -> i64 -> i64 ->{Diverge, Panic} i64 =
   \bs i k acc.
@@ -385,8 +385,8 @@ private def constAtoms : LS -> List Atom ->{Diverge} (List Atom, LS) =
         let (a2, st1) = case a of
           { ANullary(t) -> constBlock st t Nil
           | _ -> (a, st) } in
-        let (r2, st2) = constAtoms st1 (unbox r) in
-        (Cons(a2, box r2), st2) }
+        let (r2, st2) = constAtoms st1 r in
+        (Cons(a2, r2), st2) }
 
 private def dataLayout : LS -> i64 -> List Ty ->{Panic} (i64, LS) =
   \st tag fts.
@@ -404,13 +404,13 @@ private def peelArrows : i64 -> Ty -> Ty =
 private def lamsOf : i64 -> List (u32, Ty) -> Term ->{Diverge} (List (u32, Ty), Term) =
   \lim acc tm. case tm of
     { EAt(_, _, _, b) -> lamsOf lim acc (unbox b)
-    | ELam(x, t, b) -> if lim <= 0 then (reverse acc, tm) else lamsOf (lim -% 1) (Cons((x, t), box acc)) (unbox b)
+    | ELam(x, t, b) -> if lim <= 0 then (reverse acc, tm) else lamsOf (lim -% 1) (Cons((x, t), acc)) (unbox b)
     | _ -> (reverse acc, tm) }
 
 private def spineOf : Term -> List Term ->{Diverge} (Term, List Term) =
   \tm acc. case tm of
     { EAt(_, _, _, b) -> spineOf (unbox b) acc
-    | EApp(f, a) -> spineOf (unbox f) (Cons(unbox a, box acc))
+    | EApp(f, a) -> spineOf (unbox f) (Cons(unbox a, acc))
     | _ -> (tm, acc) }
 
 private def stripAt : Term ->{Diverge} Term =
@@ -419,7 +419,7 @@ private def stripAt : Term ->{Diverge} Term =
 private def freeVars : Term ->{Diverge} List u32 =
   \tm. case tm of
     { EAt(_, _, _, b) -> freeVars (unbox b)
-    | EVar(x) -> Cons(x, box Nil)
+    | EVar(x) -> Cons(x, Nil)
     | ELam(x, _, b) -> sDelete x (freeVars (unbox b))
     | EApp(f, a) -> sUnion (freeVars (unbox f)) (freeVars (unbox a))
     | ELet(x, e, b) -> sUnion (freeVars (unbox e)) (sDelete x (freeVars (unbox b)))
@@ -431,15 +431,15 @@ private def freeVars : Term ->{Diverge} List u32 =
     | EBox(e) -> freeVars (unbox e)
     | EUnbox(e) -> freeVars (unbox e)
     | EPair(a, b) -> sUnion (freeVars (unbox a)) (freeVars (unbox b))
-    | ECon(_, _, args) -> foldl (\acc e. sUnion acc (freeVars e)) Nil (unbox args)
+    | ECon(_, _, args) -> foldl (\acc e. sUnion acc (freeVars e)) Nil args
     | ECase(e, alts) ->
         foldl (\acc al. case al of { Alt(_, xs, b) -> sUnion acc (sDiff (freeVars b) (sFrom xs)) })
-          (freeVars (unbox e)) (unbox alts)
+          (freeVars (unbox e)) alts
     | EHandle(_, e, cs) ->
         foldl (\acc al. case al of { Alt(_, xs, b) -> sUnion acc (sDiff (freeVars b) (sFrom xs)) })
-          (freeVars (unbox e)) (unbox cs)
+          (freeVars (unbox e)) cs
     | ECocase(_, _, bs) ->
-        foldl (\acc al. case al of { Alt(_, _, b) -> sUnion acc (freeVars b) }) Nil (unbox bs)
+        foldl (\acc al. case al of { Alt(_, _, b) -> sUnion acc (freeVars b) }) Nil bs
     | EProj(e, _) -> freeVars (unbox e)
     | _ -> Nil }
 
@@ -452,7 +452,7 @@ private def isPureConstTerm : Term ->{Diverge} Bool =
     | EFloat(_, _, _) -> true
     | EStr(_) -> true
     | ETyApp(f, _) -> f == sArrayEmpty ()
-    | ECon(_, _, args) -> all isPureConstTerm (unbox args)
+    | ECon(_, _, args) -> all isPureConstTerm args
     | EPair(a, b) -> isPureConstTerm (unbox a) && isPureConstTerm (unbox b)
     | EBox(e) -> isPureConstTerm (unbox e)
     | EUnbox(e) -> isPureConstTerm (unbox e)
@@ -474,12 +474,12 @@ private def finishExpr : List Stmt -> Atom -> Expr =
   \stmts a. foldl (\e s. case s of
     { SBind(x, rhs) -> Bind(x, rhs, box e)
     | SIf(x, c, ea, eb) -> BindIf(x, c, box ea, box eb, box e)
-    | SCase(x, sc, brs) -> BindCase(x, sc, box brs, box e) }) (Ret(a)) stmts
+    | SCase(x, sc, brs) -> BindCase(x, sc, brs, box e) }) (Ret(a)) stmts
 
 private def bindRhs : LS -> List Stmt -> Ty -> Rhs -> ANFRes =
   \st stmts ty rhs.
     let (x, st1) = newVar st ty in
-    ANFRes(st1, AVar(x), ty, Cons(SBind(x, rhs), box stmts))
+    ANFRes(st1, AVar(x), ty, Cons(SBind(x, rhs), stmts))
 
 -- Bind unused fields lazily: only emit RField for variables referenced in body.
 private def allVarsExpr : Expr ->{Diverge} List i64 =
@@ -489,74 +489,74 @@ private def allVarsExpr : Expr ->{Diverge} List i64 =
     | BindIf(_, c, a, b, rest) ->
         iMerge (atomVars c) (iMerge (allVarsExpr (unbox a)) (iMerge (allVarsExpr (unbox b)) (allVarsExpr (unbox rest))))
     | BindCase(_, s, brs, rest) ->
-        let bvs = foldl (\acc br. let (_, wb) = br in let (_, b) = wb in iMerge acc (allVarsExpr b)) Nil (unbox brs) in
+        let bvs = foldl (\acc br. let (_, wb) = br in let (_, b) = wb in iMerge acc (allVarsExpr b)) Nil brs in
         iMerge (atomVars s) (iMerge bvs (allVarsExpr (unbox rest)))
     | Dup(v, rest) -> iInsert v (allVarsExpr (unbox rest))
     | Drop(v, _, rest) -> iInsert v (allVarsExpr (unbox rest))
     | DropReuse(v, _, _, rest) -> iInsert v (allVarsExpr (unbox rest)) }
 
 private def atomVars : Atom -> List i64 =
-  \a. case a of { AVar(v) -> Cons(v, box Nil) | _ -> Nil }
+  \a. case a of { AVar(v) -> Cons(v, Nil) | _ -> Nil }
 
 private def atomsVars : List Atom -> List i64 =
-  \ats. foldl (\acc a. case a of { AVar(v) -> Cons(v, box acc) | _ -> acc }) Nil ats
+  \ats. foldl (\acc a. case a of { AVar(v) -> Cons(v, acc) | _ -> acc }) Nil ats
 
 private def rhsAtoms : Rhs -> List Atom =
   \r. case r of
-    { RAtom(a) -> Cons(a, box Nil)
-    | RPrim(_, _, a, b) -> Cons(a, box Cons(b, box Nil))
-    | RPrimOpt(_, _, _, _, a, b) -> Cons(a, box Cons(b, box Nil))
-    | RCall(f, a) -> Cons(f, box Cons(a, box Nil))
+    { RAtom(a) -> Cons(a, Nil)
+    | RPrim(_, _, a, b) -> Cons(a, Cons(b, Nil))
+    | RPrimOpt(_, _, _, _, a, b) -> Cons(a, Cons(b, Nil))
+    | RCall(f, a) -> Cons(f, Cons(a, Nil))
     | RCallKnown(_, ats) -> ats
-    | RProj(a, _) -> Cons(a, box Nil)
+    | RProj(a, _) -> Cons(a, Nil)
     | RAlloc(_, ats) -> ats
     | RAllocAt(_, _, ats) -> ats
-    | RField(a, _) -> Cons(a, box Nil)
+    | RField(a, _) -> Cons(a, Nil)
     | RPushHandler(cs, _) -> map (\kv. let (_, a) = kv in a) cs
-    | RPopHandler(a) -> Cons(a, box Nil)
-    | RPerform(_, a) -> Cons(a, box Nil)
-    | RPerform2(_, _, a, b) -> Cons(a, box Cons(b, box Nil))
-    | RCell(k, mv) -> (case mv of { Some(v) -> Cons(k, box Cons(v, box Nil)) | None -> Cons(k, box Nil) })
-    | RConv(_, a) -> Cons(a, box Nil)
-    | RFPrim(_, a, b) -> Cons(a, box Cons(b, box Nil))
-    | RFOfInt(_, a) -> Cons(a, box Nil)
-    | RFToInt(_, a) -> Cons(a, box Nil)
+    | RPopHandler(a) -> Cons(a, Nil)
+    | RPerform(_, a) -> Cons(a, Nil)
+    | RPerform2(_, _, a, b) -> Cons(a, Cons(b, Nil))
+    | RCell(k, mv) -> (case mv of { Some(v) -> Cons(k, Cons(v, Nil)) | None -> Cons(k, Nil) })
+    | RConv(_, a) -> Cons(a, Nil)
+    | RFPrim(_, a, b) -> Cons(a, Cons(b, Nil))
+    | RFOfInt(_, a) -> Cons(a, Nil)
+    | RFToInt(_, a) -> Cons(a, Nil)
     | RFloatOp(_, ats) -> ats
     | RArray(_, _, ats) -> ats
-    | RPar(f, g, _) -> Cons(f, box Cons(g, box Nil))
-    | RParMap(f, xs, _, _) -> Cons(f, box Cons(xs, box Nil))
-    | RThreadSpawn(f, _) -> Cons(f, box Nil)
-    | RThreadJoin(h) -> Cons(h, box Nil)
-    | RChanSend(tx, v, _) -> Cons(tx, box Cons(v, box Nil))
-    | RChanClose(tx) -> Cons(tx, box Nil)
-    | RChanRecv(rx, _, _, _) -> Cons(rx, box Nil)
+    | RPar(f, g, _) -> Cons(f, Cons(g, Nil))
+    | RParMap(f, xs, _, _) -> Cons(f, Cons(xs, Nil))
+    | RThreadSpawn(f, _) -> Cons(f, Nil)
+    | RThreadJoin(h) -> Cons(h, Nil)
+    | RChanSend(tx, v, _) -> Cons(tx, Cons(v, Nil))
+    | RChanClose(tx) -> Cons(tx, Nil)
+    | RChanRecv(rx, _, _, _) -> Cons(rx, Nil)
     | _ -> Nil }
 
 private def rhsVars : Rhs -> List i64 =
   \r. case r of
     { RClosure(_, fvs, _) -> fvs
     | RCodata(_, fvs, _) -> fvs
-    | RAllocAt(tok, _, ats) -> Cons(tok, box (atomsVars ats))
+    | RAllocAt(tok, _, ats) -> Cons(tok, atomsVars ats)
     | _ -> atomsVars (rhsAtoms r) }
 
 private def fieldReads : Atom -> i64 -> List i64 -> List i64 -> Expr -> Expr =
   \ve idx xs used body. case xs of
     { Nil -> body
     | Cons(x, r) ->
-        let rest = fieldReads ve (idx +% 1) (unbox r) used body in
+        let rest = fieldReads ve (idx +% 1) r used body in
         if iMem x used then Bind(x, RField(ve, idx), box rest) else rest }
 
 private def primResTy : u32 -> Ty -> Ty =
   \op ta.
     if op == sEq () || op == sLt () || op == sFGe () then TBool
-    else if isOptArithSym op then TData(sOption (), box (Cons(ta, box Nil)))
+    else if isOptArithSym op then TData(sOption (), Cons(ta, Nil))
     else ta
 
 private def lowerMany : Info -> map.Map u32 (i64, Ty) -> LS -> List Stmt -> List Term -> List (Atom, Ty) ->{Diverge, Panic} (LS, (List (Atom, Ty), List Stmt)) =
   \info env st stmts ts acc. case ts of
     { Nil -> (st, (reverse acc, stmts))
     | Cons(t, r) -> case lowerTerm info env st stmts t of
-        { ANFRes(st1, a, ty, stmts1) -> lowerMany info env st1 stmts1 (unbox r) (Cons((a, ty), box acc)) } }
+        { ANFRes(st1, a, ty, stmts1) -> lowerMany info env st1 stmts1 r (Cons((a, ty), acc)) } }
 
 private def lowerBranch : Info -> map.Map u32 (i64, Ty) -> LS -> Term ->{Diverge, Panic} (LS, (Expr, Ty)) =
   \info env st tm. case lowerTerm info env st Nil tm of
@@ -566,18 +566,18 @@ private def lowerClosure : Info -> map.Map u32 (i64, Ty) -> LS -> List Stmt -> u
   \info env st stmts x t b.
     let free = sDelete x (freeVars b) in
     let captured = foldl (\acc v. case map.lookup symCmp v env of
-      { Some(it) -> Cons((v, it), box acc)
+      { Some(it) -> Cons((v, it), acc)
       | None -> acc }) Nil free in
     let capturedOrd = reverse captured in
     let fvs = map (\e. let (_, it) = e in let (ir, _) = it in ir) capturedOrd in
-    let envPtrs = foldl (\acc e. let (_, it) = e in let (ir, vt) = it in if isPtr vt then Cons(ir, box acc) else acc) Nil captured in
+    let envPtrs = foldl (\acc e. let (_, it) = e in let (ir, vt) = it in if isPtr vt then Cons(ir, acc) else acc) Nil captured in
     let envTs = map (\e. let (_, it) = e in let (_, vt) = it in isPtr vt) capturedOrd in
     let (x1, st1) = newVar st t in
     let env0 = foldl (\m e. let (v, it) = e in map.insert symCmp v it m) map.Tip capturedOrd in
     let env1 = map.insert symCmp x (x1, t) env0 in
     let (st2, bty) = lowerBranch info env1 st1 b in
     let (body, retTy) = bty in
-    let (fnIdx, st3) = addFun st2 (LFun(0, Cons(x1, box Nil), 1, fvs, envPtrs, true, body)) in
+    let (fnIdx, st3) = addFun st2 (LFun(0, Cons(x1, Nil), 1, fvs, envPtrs, true, body)) in
     let bm = mkBitmap 1 envTs in
     let (lid, st4) = layoutId st3 (-1) (1 +% length fvs) bm in
     let fnTy = TFun(box t, Nil, box retTy) in
@@ -588,16 +588,16 @@ private def sortBranches : List (i64, (i64, Expr)) -> List (i64, (i64, Expr)) =
 
 private def insertBr : (i64, (i64, Expr)) -> List (i64, (i64, Expr)) -> List (i64, (i64, Expr)) =
   \br bs. case bs of
-    { Nil -> Cons(br, box Nil)
+    { Nil -> Cons(br, Nil)
     | Cons(h, r) ->
         let (t1, _) = br in let (t2, _) = h in
-        if t1 < t2 then Cons(br, box Cons(h, r)) else Cons(h, box (insertBr br (unbox r))) }
+        if t1 < t2 then Cons(br, Cons(h, r)) else Cons(h, insertBr br r) }
 
 private def enumTests : map.Map u32 (i64, (u32, List Ty)) -> u32 -> List Alt -> Term =
   \cons enumSym alts. case alts of
     { Nil -> EUnit
     | Cons(al, r) -> case al of
-        { Alt(c, _, b) -> case unbox r of
+        { Alt(c, _, b) -> case r of
             { Nil -> b
             | more ->
                 if c == sUnderscore () then b
@@ -613,13 +613,13 @@ private def lowerCaseAlts : Info -> map.Map u32 (i64, Ty) -> LS -> Atom -> List 
             if c == sUnderscore () then
               let (st1, bty) = lowerBranch info env st b in
               let (body, brTy) = bty in
-              let (st2, rest) = lowerCaseAlts info env st1 ve tys (unbox r) in
+              let (st2, rest) = lowerCaseAlts info env st1 ve tys r in
               let (rbs, _) = rest in
-              (st2, (Cons((4096, (-1, body)), box rbs), brTy))
+              (st2, (Cons((4096, (-1, body)), rbs), brTy))
             else case info of
               { Info(_, _, _, _, _, iCons, iParams, _, _, _) ->
                   case map.lookup symCmp c iCons of
-                    { None -> lowerCaseAlts info env st ve tys (unbox r)
+                    { None -> lowerCaseAlts info env st ve tys r
                     | Some(ci) ->
                         let (tag, df) = ci in
                         let (d, fields) = df in
@@ -633,17 +633,17 @@ private def lowerCaseAlts : Info -> map.Map u32 (i64, Ty) -> LS -> Atom -> List 
                         let (body, brTy) = bty in
                         let used = allVarsExpr body in
                         let body1 = fieldReads ve 0 xs1 used body in
-                        let (st4, rest) = lowerCaseAlts info env st3 ve tys (unbox r) in
+                        let (st4, rest) = lowerCaseAlts info env st3 ve tys r in
                         let (rbs, _) = rest in
-                        (st4, (Cons((lid, (length fts, body1)), box rbs), brTy)) } } } }
+                        (st4, (Cons((lid, (length fts, body1)), rbs), brTy)) } } } }
 
 private def newVars : LS -> List Ty -> (List i64, LS) =
   \st ts. case ts of
     { Nil -> (Nil, st)
     | Cons(t, r) ->
         let (x, st1) = newVar st t in
-        let (xs, st2) = newVars st1 (unbox r) in
-        (Cons(x, box xs), st2) }
+        let (xs, st2) = newVars st1 r in
+        (Cons(x, xs), st2) }
 
 private def bindVars : List u32 -> List i64 -> List Ty -> map.Map u32 (i64, Ty) -> map.Map u32 (i64, Ty) =
   \ns xs ts env. case ns of
@@ -652,7 +652,7 @@ private def bindVars : List u32 -> List i64 -> List Ty -> map.Map u32 (i64, Ty) 
         { Nil -> env
         | Cons(x, xr) -> case ts of
             { Nil -> env
-            | Cons(t, tr) -> bindVars (unbox nr) (unbox xr) (unbox tr) (map.insert symCmp n (x, t) env) } } }
+            | Cons(t, tr) -> bindVars nr xr tr (map.insert symCmp n (x, t) env) } } }
 
 private def lowerClauses : Info -> map.Map u32 (i64, Ty) -> LS -> List Stmt -> List Alt -> List (i64, Atom) ->{Diverge, Panic} (LS, (List (i64, Atom), List Stmt)) =
   \info env st stmts cs acc. case cs of
@@ -660,13 +660,13 @@ private def lowerClauses : Info -> map.Map u32 (i64, Ty) -> LS -> List Stmt -> L
     | Cons(al, r) -> case al of
         { Alt(op, xs, b) -> case info of
             { Info(_, _, _, _, _, _, _, _, iOps, _) -> case map.lookup symCmp op iOps of
-                { None -> lowerClauses info env st stmts (unbox r) acc
+                { None -> lowerClauses info env st stmts r acc
                 | Some(oi) ->
                     let (opNum, ar) = oi in
                     let (ta, _) = ar in
                     let x = case xs of { Cons(v, _) -> v | Nil -> sUnderscore () } in
                     case lowerClosure info env st stmts x ta b of
-                      { ANFRes(st1, cv, _, stmts1) -> lowerClauses info env st1 stmts1 (unbox r) (Cons((opNum, cv), box acc)) } } } } }
+                      { ANFRes(st1, cv, _, stmts1) -> lowerClauses info env st1 stmts1 r (Cons((opNum, cv), acc)) } } } } }
 
 private def lowerObsFuns : Info -> map.Map u32 (i64, Ty) -> LS -> i64 -> List i64 -> List i64 -> List (u32, Ty) -> List Alt ->{Diverge, Panic} (List i64, LS) =
   \info envB st base fvs envPtrs obs bs. case obs of
@@ -677,14 +677,14 @@ private def lowerObsFuns : Info -> map.Map u32 (i64, Ty) -> LS -> i64 -> List i6
         let (st1, bty) = lowerBranch info envB st b in
         let (body, _) = bty in
         let (selfV, st2) = newVar st1 TUnit in
-        let (fnIdx, st3) = addFun st2 (LFun(0, Cons(selfV, box Nil), base, fvs, envPtrs, true, body)) in
-        let (rest, st4) = lowerObsFuns info envB st3 base fvs envPtrs (unbox r) bs in
-        (Cons(fnIdx, box rest), st4) }
+        let (fnIdx, st3) = addFun st2 (LFun(0, Cons(selfV, Nil), base, fvs, envPtrs, true, body)) in
+        let (rest, st4) = lowerObsFuns info envB st3 base fvs envPtrs r bs in
+        (Cons(fnIdx, rest), st4) }
 
 private def lookupAltBody : u32 -> List Alt -> Term =
   \o bs. case bs of
     { Nil -> EUnit
-    | Cons(al, r) -> case al of { Alt(k, _, b) -> if k == o then b else lookupAltBody o (unbox r) } }
+    | Cons(al, r) -> case al of { Alt(k, _, b) -> if k == o then b else lookupAltBody o r } }
 
 private def lowerBuiltinApp : Info -> map.Map u32 (i64, Ty) -> LS -> List Stmt -> u32 -> List Ty -> List Term ->{Diverge, Panic} ANFRes =
   \info env st stmts op tys args.
@@ -694,35 +694,35 @@ private def lowerBuiltinApp : Info -> map.Map u32 (i64, Ty) -> LS -> List Stmt -
         { ELam(u, _, b) -> ELet(u, box EUnit, b)
         | _ -> EApp(box f, box EUnit) } in
       let (openV, st1) = newVar st TUnit in
-      let stmts1 = Cons(SBind(openV, RArena(true)), box stmts) in
+      let stmts1 = Cons(SBind(openV, RArena(true)), stmts) in
       case lowerTerm info env st1 stmts1 body of
         { ANFRes(st2, v, tv, stmts2) ->
             let (closeV, st3) = newVar st2 TUnit in
-            ANFRes(st3, v, tv, Cons(SBind(closeV, RArena(false)), box stmts2)) }
+            ANFRes(st3, v, tv, Cons(SBind(closeV, RArena(false)), stmts2)) }
     else if op == sPar () then
       let (st1, res) = lowerMany info env st stmts args Nil in
       let (vts, stmts1) = res in
       case vts of
-        { Cons(ft, r1) -> case unbox r1 of
+        { Cons(ft, r1) -> case r1 of
             { Cons(gt, _) ->
                 let (vf, tf) = ft in let (vg, tg) = gt in
                 let ta = peelArrows 1 tf in let tb = peelArrows 1 tg in
-                let bm = mkBitmap 0 (Cons(isPtr ta, box Cons(isPtr tb, box Nil))) in
+                let bm = mkBitmap 0 (Cons(isPtr ta, Cons(isPtr tb, Nil))) in
                 let (lid, st2) = layoutId st1 (-1) 2 bm in
                 bindRhs st2 stmts1 (TPair(box ta, box tb)) (RPar(vf, vg, lid))
             | Nil -> ANFRes(st1, AInt(0), TUnit, stmts1) }
         | Nil -> ANFRes(st1, AInt(0), TUnit, stmts1) }
     else if op == sParMap () then
       let (ta, tb) = case tys of
-        { Cons(a, r) -> case unbox r of { Cons(b, _) -> (a, b) | Nil -> (TUnit, TUnit) }
+        { Cons(a, r) -> case r of { Cons(b, _) -> (a, b) | Nil -> (TUnit, TUnit) }
         | Nil -> (TUnit, TUnit) } in
       let (st1, res) = lowerMany info env st stmts args Nil in
       let (vts, stmts1) = res in
       case vts of
-        { Cons(ft, r1) -> case unbox r1 of
+        { Cons(ft, r1) -> case r1 of
             { Cons(xt, _) ->
                 let (vf, _) = ft in let (vxs, _) = xt in
-                bindRhs st1 stmts1 (TData(sArray (), box (Cons(tb, box Nil)))) (RParMap(vf, vxs, elemOf ta, elemOf tb))
+                bindRhs st1 stmts1 (TData(sArray (), Cons(tb, Nil))) (RParMap(vf, vxs, elemOf ta, elemOf tb))
             | Nil -> ANFRes(st1, AInt(0), TUnit, stmts1) }
         | Nil -> ANFRes(st1, AInt(0), TUnit, stmts1) }
     else if op == sThreadSpawn () then
@@ -732,7 +732,7 @@ private def lowerBuiltinApp : Info -> map.Map u32 (i64, Ty) -> LS -> List Stmt -
         { Cons(ft, _) ->
             let (vf, tf) = ft in
             let ta = peelArrows 1 tf in
-            bindRhs st1 stmts1 (TData(sTask (), box (Cons(ta, box Nil)))) (RThreadSpawn(vf, isPtr ta))
+            bindRhs st1 stmts1 (TData(sTask (), Cons(ta, Nil))) (RThreadSpawn(vf, isPtr ta))
         | Nil -> ANFRes(st1, AInt(0), TUnit, stmts1) }
     else if op == sThreadJoin () then
       let ta = case tys of { Cons(a, _) -> a | Nil -> TUnit } in
@@ -745,17 +745,17 @@ private def lowerBuiltinApp : Info -> map.Map u32 (i64, Ty) -> LS -> List Stmt -
       let (st1, res) = lowerMany info env st stmts args Nil in
       let (_, stmts1) = res in
       let (pairLid, st2) = layoutId st1 (-1) 2 0u64 in
-      let rTy = TPair(box (TData(sSender (), box (Cons(ta, box Nil)))), box (TData(sReceiver (), box (Cons(ta, box Nil))))) in
+      let rTy = TPair(box (TData(sSender (), Cons(ta, Nil))), box (TData(sReceiver (), Cons(ta, Nil)))) in
       bindRhs st2 stmts1 rTy (RChanNew(pairLid))
     else if op == sChanSend () then
       let ta = case tys of { Cons(a, _) -> a | Nil -> TUnit } in
       let (st1, res) = lowerMany info env st stmts args Nil in
       let (vts, stmts1) = res in
       case vts of
-        { Cons(txt, r1) -> case unbox r1 of
+        { Cons(txt, r1) -> case r1 of
             { Cons(vt, _) ->
                 let (vtx, _) = txt in let (vv, _) = vt in
-                bindRhs st1 stmts1 (TData(sSender (), box (Cons(ta, box Nil)))) (RChanSend(vtx, vv, isPtr ta))
+                bindRhs st1 stmts1 (TData(sSender (), Cons(ta, Nil))) (RChanSend(vtx, vv, isPtr ta))
             | Nil -> ANFRes(st1, AInt(0), TUnit, stmts1) }
         | Nil -> ANFRes(st1, AInt(0), TUnit, stmts1) }
     else if op == sChanClose () then
@@ -769,11 +769,11 @@ private def lowerBuiltinApp : Info -> map.Map u32 (i64, Ty) -> LS -> List Stmt -
       let (vts, stmts1) = res in
       let vrx = case vts of { Cons(rxt, _) -> let (v, _) = rxt in v | Nil -> AInt(0) } in
       let (noneLid, st2) = layoutId st1 0 0 0u64 in
-      let pbm = mkBitmap 0 (Cons(isPtr ta, box Cons(false, box Nil))) in
+      let pbm = mkBitmap 0 (Cons(isPtr ta, Cons(false, Nil))) in
       let (pairLid, st3) = layoutId st2 (-1) 2 pbm in
-      let pairTy = TPair(box ta, box (TData(sReceiver (), box (Cons(ta, box Nil))))) in
-      let (someLid, st4) = dataLayout st3 1 (Cons(pairTy, box Nil)) in
-      bindRhs st4 stmts1 (TData(sOption (), box (Cons(pairTy, box Nil)))) (RChanRecv(vrx, noneLid, someLid, pairLid))
+      let pairTy = TPair(box ta, box (TData(sReceiver (), Cons(ta, Nil)))) in
+      let (someLid, st4) = dataLayout st3 1 (Cons(pairTy, Nil)) in
+      bindRhs st4 stmts1 (TData(sOption (), Cons(pairTy, Nil))) (RChanRecv(vrx, noneLid, someLid, pairLid))
     else if op == sFloatToBits () then
       let (st1, res) = lowerMany info env st stmts args Nil in
       let (vts, stmts1) = res in
@@ -811,7 +811,7 @@ private def lowerTerm : Info -> map.Map u32 (i64, Ty) -> LS -> List Stmt -> Term
     | EStr(bs) ->
         -- A static Array u8 block: length, capacity, then the bytes 8 to a word.
         let n = arrayLength bs in
-        let (ca, st1) = constBlock st (arrayLayout () +% 3) (Cons(AInt(n), box Cons(AInt(n), box (packBytes bs 0)))) in
+        let (ca, st1) = constBlock st (arrayLayout () +% 3) (Cons(AInt(n), Cons(AInt(n), packBytes bs 0))) in
         ANFRes(st1, ca, tBytes (), stmts)
     | EVar(x) -> (case map.lookup symCmp x env of
         { Some(it) -> let (ir, t) = it in ANFRes(st, AVar(ir), t, stmts)
@@ -826,8 +826,8 @@ private def lowerTerm : Info -> map.Map u32 (i64, Ty) -> LS -> List Stmt -> Term
                           | None -> ANFRes(st, AInt(0), TUnit, stmts) } } } } })
     | ETyApp(f, tys) ->
         if f == sArrayEmpty () then
-          let ta = case unbox tys of { Cons(a, _) -> a | Nil -> TInt(sU8 ()) } in
-          bindRhs st stmts (TData(sArray (), box (Cons(ta, box Nil)))) (RArray(sArrayEmpty (), elemOf ta, Nil))
+          let ta = case tys of { Cons(a, _) -> a | Nil -> TInt(sU8 ()) } in
+          bindRhs st stmts (TData(sArray (), Cons(ta, Nil))) (RArray(sArrayEmpty (), elemOf ta, Nil))
         else lowerTerm info env st stmts (EVar(f))
     | EConvert(to, e) -> (case lowerTerm info env st stmts (unbox e) of
         { ANFRes(st1, v, te, stmts1) ->
@@ -847,7 +847,7 @@ private def lowerTerm : Info -> map.Map u32 (i64, Ty) -> LS -> List Stmt -> Term
                       bindRhs st2 stmts2 (primResTy op ta) (RFPrim(op, va, vb))
                     else if isOptArithSym op then
                       let (noneLid, st3) = dataLayout st2 0 Nil in
-                      let (someLid, st4) = dataLayout st3 1 (Cons(TInt(it), box Nil)) in
+                      let (someLid, st4) = dataLayout st3 1 (Cons(TInt(it), Nil)) in
                       bindRhs st4 stmts2 (primResTy op ta) (RPrimOpt(op, it, noneLid, someLid, va, vb))
                     else
                       bindRhs st2 stmts2 (primResTy op ta) (RPrim(op, it, va, vb))
@@ -867,7 +867,7 @@ private def lowerTerm : Info -> map.Map u32 (i64, Ty) -> LS -> List Stmt -> Term
             let (st3, bty) = lowerBranch info env st2 (unbox b) in
             let (eb, _) = bty in
             let (x, st4) = newVar st3 ta in
-            ANFRes(st4, AVar(x), ta, Cons(SIf(x, vc, ea, eb), box stmts1)) })
+            ANFRes(st4, AVar(x), ta, Cons(SIf(x, vc, ea, eb), stmts1)) })
     | ELam(x, t, b) -> lowerClosure info env st stmts x t (unbox b)
     | EApp(f, a) -> lowerApp info env st stmts tm (unbox f) (unbox a)
     | ECon(c, tys, args) -> (case info of
@@ -876,7 +876,7 @@ private def lowerTerm : Info -> map.Map u32 (i64, Ty) -> LS -> List Stmt -> Term
             | Some(ci) ->
                 let (tag, df) = ci in
                 let (d, _) = df in
-                case unbox args of
+                case args of
                   { Nil ->
                       if map.member symCmp d iEnums then ANFRes(st, AInt(tag), TInt(sU32 ()), stmts)
                       else
@@ -897,16 +897,16 @@ private def lowerTerm : Info -> map.Map u32 (i64, Ty) -> LS -> List Stmt -> Term
             { TInt(_) ->
                 let (enV, st2) = newVar st1 te in
                 let enSym = symTemp enV in
-                let stmts2 = Cons(SBind(enV, RAtom(ve)), box stmts1) in
+                let stmts2 = Cons(SBind(enV, RAtom(ve)), stmts1) in
                 let env1 = map.insert symCmp enSym (enV, te) env in
                 let consMap = case info of { Info(_, _, _, _, _, ic, _, _, _, _) -> ic } in
-                lowerTerm info env1 st2 stmts2 (enumTests consMap enSym (unbox alts))
+                lowerTerm info env1 st2 stmts2 (enumTests consMap enSym alts)
             | _ ->
-                let tys = case te of { TData(_, ats) -> unbox ats | _ -> Nil } in
-                let (st2, bres) = lowerCaseAlts info env st1 ve tys (unbox alts) in
+                let tys = case te of { TData(_, ats) -> ats | _ -> Nil } in
+                let (st2, bres) = lowerCaseAlts info env st1 ve tys alts in
                 let (brs, caseTy) = bres in
                 let (x, st3) = newVar st2 caseTy in
-                ANFRes(st3, AVar(x), caseTy, Cons(SCase(x, ve, sortBranches brs), box stmts1)) } })
+                ANFRes(st3, AVar(x), caseTy, Cons(SCase(x, ve, sortBranches brs), stmts1)) } })
     | EBox(e) -> (case lowerTerm info env st stmts (unbox e) of
         { ANFRes(st1, v, te, stmts1) -> ANFRes(st1, v, TBox(box te), stmts1) })
     | EUnbox(e) -> (case lowerTerm info env st stmts (unbox e) of
@@ -916,9 +916,9 @@ private def lowerTerm : Info -> map.Map u32 (i64, Ty) -> LS -> List Stmt -> Term
     | EPair(a, b) -> (case lowerTerm info env st stmts (unbox a) of
         { ANFRes(st1, va, ta, stmts1) -> case lowerTerm info env st1 stmts1 (unbox b) of
             { ANFRes(st2, vb, tb, stmts2) ->
-                let bm = mkBitmap 0 (Cons(isPtr ta, box Cons(isPtr tb, box Nil))) in
+                let bm = mkBitmap 0 (Cons(isPtr ta, Cons(isPtr tb, Nil))) in
                 let (lid, st3) = layoutId st2 (-1) 2 bm in
-                let vs = Cons(va, box Cons(vb, box Nil)) in
+                let vs = Cons(va, Cons(vb, Nil)) in
                 if isConstAtom va && isConstAtom vb then
                   let (ca, st4) = constBlock st3 lid vs in
                   ANFRes(st4, ca, TPair(box ta, box tb), stmts2)
@@ -929,22 +929,22 @@ private def lowerTerm : Info -> map.Map u32 (i64, Ty) -> LS -> List Stmt -> Term
             let (x1, st2) = newVar st1 tx in
             let (y1, st3) = newVar st2 ty in
             let env1 = map.insert symCmp x (x1, tx) (map.insert symCmp y (y1, ty) env) in
-            let stmts2 = Cons(SBind(y1, RField(ve, 1)), box Cons(SBind(x1, RField(ve, 0)), box stmts1)) in
+            let stmts2 = Cons(SBind(y1, RField(ve, 1)), Cons(SBind(x1, RField(ve, 0)), stmts1)) in
             lowerTerm info env1 st3 stmts2 (unbox b) })
     | ECocase(d, tys, bs) -> (case info of
         { Info(_, _, _, _, _, _, _, iObs, _, _) ->
             let obs = case map.lookup symCmp d iObs of { Some(os) -> os | None -> Nil } in
             let base = length obs in
-            let free = foldl (\acc ot. let (o, _) = ot in sUnion acc (freeVars (lookupAltBody o (unbox bs)))) Nil obs in
+            let free = foldl (\acc ot. let (o, _) = ot in sUnion acc (freeVars (lookupAltBody o bs))) Nil obs in
             let captured = foldl (\acc v. case map.lookup symCmp v env of
-              { Some(it) -> Cons((v, it), box acc)
+              { Some(it) -> Cons((v, it), acc)
               | None -> acc }) Nil free in
             let capturedOrd = reverse captured in
             let fvs = map (\e. let (_, it) = e in let (ir, _) = it in ir) capturedOrd in
-            let envPtrs = foldl (\acc e. let (_, it) = e in let (ir, vt) = it in if isPtr vt then Cons(ir, box acc) else acc) Nil captured in
+            let envPtrs = foldl (\acc e. let (_, it) = e in let (ir, vt) = it in if isPtr vt then Cons(ir, acc) else acc) Nil captured in
             let envTs = map (\e. let (_, it) = e in let (_, vt) = it in isPtr vt) capturedOrd in
             let envB = foldl (\m e. let (v, it) = e in map.insert symCmp v it m) map.Tip capturedOrd in
-            let (fnIdxs, st1) = lowerObsFuns info envB st base fvs envPtrs obs (unbox bs) in
+            let (fnIdxs, st1) = lowerObsFuns info envB st base fvs envPtrs obs bs in
             let bm = mkBitmap base envTs in
             let (lid, st2) = layoutId st1 (-1) (base +% length fvs) bm in
             bindRhs st2 stmts (TData(d, tys)) (RCodata(fnIdxs, fvs, lid)) })
@@ -957,38 +957,38 @@ private def lowerTerm : Info -> map.Map u32 (i64, Ty) -> LS -> List Stmt -> Term
                     let resTy = case lookupObsTy o obs of
                       { Some(t) ->
                           let ps = case map.lookup symCmp d iParams of { Some(p) -> p | None -> Nil } in
-                          substTy (zipMapTy ps (unbox tys) map.Tip) map.Tip t
+                          substTy (zipMapTy ps tys map.Tip) map.Tip t
                       | None -> TUnit } in
                     bindRhs st1 stmts1 resTy (RProj(ve, idx)) })
             | _ -> ANFRes(st1, AInt(0), TUnit, stmts1) } })
     | EHandle(_, body, cs) ->
-        let (st1, cres) = lowerClauses info env st stmts (unbox cs) Nil in
+        let (st1, cres) = lowerClauses info env st stmts cs Nil in
         let (clAtoms, stmts1) = cres in
         let n = length clAtoms in
-        let ptrBits = Cons(false, box Cons(false, box (handlerPtrBits n))) in
+        let ptrBits = Cons(false, Cons(false, handlerPtrBits n)) in
         let bm = mkBitmap 0 ptrBits in
         let (lid, st2) = layoutId st1 (-1) (2 +% (2 *% n)) bm in
-        let (fr, st3) = newVar st2 (TData(sArray (), box Nil)) in
-        let stmts2 = Cons(SBind(fr, RPushHandler(clAtoms, lid)), box stmts1) in
+        let (fr, st3) = newVar st2 (TData(sArray (), Nil)) in
+        let stmts2 = Cons(SBind(fr, RPushHandler(clAtoms, lid)), stmts1) in
         (case lowerTerm info env st3 stmts2 (unbox body) of
           { ANFRes(st4, v, tv, stmts3) ->
               let (popV, st5) = newVar st4 TUnit in
-              ANFRes(st5, v, tv, Cons(SBind(popV, RPopHandler(AVar(fr))), box stmts3)) })
+              ANFRes(st5, v, tv, Cons(SBind(popV, RPopHandler(AVar(fr))), stmts3)) })
     | _ -> ANFRes(st, AInt(0), TUnit, stmts) }
 
 private def handlerPtrBits : i64 ->{Diverge} List Bool =
-  \n. if n <= 0 then Nil else Cons(false, box Cons(true, box (handlerPtrBits (n -% 1))))
+  \n. if n <= 0 then Nil else Cons(false, Cons(true, handlerPtrBits (n -% 1)))
 
 private def lookupObsTy : u32 -> List (u32, Ty) -> Option Ty =
   \o obs. case obs of
     { Nil -> None
-    | Cons(ot, r) -> let (k, t) = ot in if k == o then Some(t) else lookupObsTy o (unbox r) }
+    | Cons(ot, r) -> let (k, t) = ot in if k == o then Some(t) else lookupObsTy o r }
 
 private def lowerLet : Info -> map.Map u32 (i64, Ty) -> LS -> List Stmt -> u32 -> Term -> Term ->{Diverge, Panic} ANFRes =
   \info env st stmts x e b. case lowerTerm info env st stmts e of
     { ANFRes(st1, v, t, stmts1) ->
         let (x1, st2) = newVar st1 t in
-        let stmts2 = Cons(SBind(x1, RAtom(v)), box stmts1) in
+        let stmts2 = Cons(SBind(x1, RAtom(v)), stmts1) in
         lowerTerm info (map.insert symCmp x (x1, t) env) st2 stmts2 b }
 
 private def isLocalOrDef : Info -> map.Map u32 (i64, Ty) -> u32 -> Bool =
@@ -1005,7 +1005,7 @@ private def lowerApp : Info -> map.Map u32 (i64, Ty) -> LS -> List Stmt -> Term 
     case hd of
       { ETyApp(op, tys) ->
           if isSpecialSym op && not (isLocalOrDef info env op) then
-            lowerBuiltinApp info env st stmts op (unbox tys) args
+            lowerBuiltinApp info env st stmts op tys args
           else lowerNormalApp info env st stmts f a
       | EVar(g) ->
           if isSpecialSym g && not (isLocalOrDef info env g) then
@@ -1031,7 +1031,7 @@ private def lowerApp : Info -> map.Map u32 (i64, Ty) -> LS -> List Stmt -> Term 
                                 let (fnIdx, t) = gt in
                                 case lowerTerm info env st stmts a of
                                   { ANFRes(st1, va, _, stmts1) ->
-                                      bindRhs st1 stmts1 (peelArrows 1 t) (RCallKnown(fnIdx, Cons(va, box Nil))) }
+                                      bindRhs st1 stmts1 (peelArrows 1 t) (RCallKnown(fnIdx, Cons(va, Nil))) }
                             | None -> lowerNormalApp info env st stmts f a }
                         else if nArgs == 1 && not (isLocalOrDef info env g) then
                           case map.lookup symCmp g iOps of
@@ -1082,17 +1082,17 @@ private def curriedChain : LS -> i64 -> List (i64, Ty) -> List (u32, Ty) -> Ty -
     | Cons(pt, more) ->
         let (_, tj) = pt in
         let (xj1, st1) = newVar st tj in
-        let cap2 = append captured (Cons((xj1, tj), box Nil)) in
-        let (innerBody, st2) = case unbox more of
+        let cap2 = append captured (Cons((xj1, tj), Nil)) in
+        let (innerBody, st2) = case more of
           { Nil ->
               let (resV, stA) = newVar st1 retTy in
               let args = map (\vt. let (v, _) = vt in AVar(v)) cap2 in
               (Bind(resV, RCallKnown(iUnc, args), box Ret(AVar(resV))), stA)
           | moreList -> curriedChain st1 iUnc cap2 moreList retTy } in
         let fvs = map (\vt. let (v, _) = vt in v) captured in
-        let envPtrs = foldl (\acc vt. let (v, t) = vt in if isPtr t then Cons(v, box acc) else acc) Nil (reverse captured) in
+        let envPtrs = foldl (\acc vt. let (v, t) = vt in if isPtr t then Cons(v, acc) else acc) Nil (reverse captured) in
         let envTs = map (\vt. let (_, t) = vt in isPtr t) captured in
-        let (fnIdx, st3) = addFun st2 (LFun(0, Cons(xj1, box Nil), 1, fvs, envPtrs, true, innerBody)) in
+        let (fnIdx, st3) = addFun st2 (LFun(0, Cons(xj1, Nil), 1, fvs, envPtrs, true, innerBody)) in
         let bm = mkBitmap 1 envTs in
         let (lid, st4) = layoutId st3 (-1) (1 +% length fvs) bm in
         let (cloV, st5) = newVar st4 (TFun(box tj, Nil, box TUnit)) in
@@ -1104,19 +1104,19 @@ private def topCurried : LS -> i64 -> i64 -> List (u32, Ty) -> Ty ->{Diverge, Pa
     | Cons(p0, rest) ->
         let (_, t0) = p0 in
         let (x0, st1) = newVar st t0 in
-        let (body, st2) = curriedChain st1 iUnc (Cons((x0, t0), box Nil)) (unbox rest) retTy in
-        let st3 = setFun st2 i (LFun(i, Cons(x0, box Nil), 1, Nil, Nil, false, body)) in
-        ((i, Cons(i, box Nil)), st3) }
+        let (body, st2) = curriedChain st1 iUnc (Cons((x0, t0), Nil)) rest retTy in
+        let st3 = setFun st2 i (LFun(i, Cons(x0, Nil), 1, Nil, Nil, false, body)) in
+        ((i, Cons(i, Nil)), st3) }
 
 -- Unreachable IR pruning ----------------------------------------------------------------------
 
 private def rhssOf : Expr -> List Rhs ->{Diverge} List Rhs =
   \e acc. case e of
     { Ret(_) -> acc
-    | Bind(_, rhs, rest) -> rhssOf (unbox rest) (Cons(rhs, box acc))
+    | Bind(_, rhs, rest) -> rhssOf (unbox rest) (Cons(rhs, acc))
     | BindIf(_, _, a, b, rest) -> rhssOf (unbox rest) (rhssOf (unbox b) (rhssOf (unbox a) acc))
     | BindCase(_, _, brs, rest) ->
-        let acc1 = foldl (\a br. let (_, wb) = br in let (_, b) = wb in rhssOf b a) acc (unbox brs) in
+        let acc1 = foldl (\a br. let (_, wb) = br in let (_, b) = wb in rhssOf b a) acc brs in
         rhssOf (unbox rest) acc1
     | Dup(_, rest) -> rhssOf (unbox rest) acc
     | Drop(_, _, rest) -> rhssOf (unbox rest) acc
@@ -1124,11 +1124,11 @@ private def rhssOf : Expr -> List Rhs ->{Diverge} List Rhs =
 
 private def exprAtoms : Expr -> List Atom ->{Diverge} List Atom =
   \e acc. case e of
-    { Ret(a) -> Cons(a, box acc)
+    { Ret(a) -> Cons(a, acc)
     | Bind(_, rhs, rest) -> exprAtoms (unbox rest) (append (rhsAtoms rhs) acc)
-    | BindIf(_, c, a, b, rest) -> exprAtoms (unbox rest) (exprAtoms (unbox b) (exprAtoms (unbox a) (Cons(c, box acc))))
+    | BindIf(_, c, a, b, rest) -> exprAtoms (unbox rest) (exprAtoms (unbox b) (exprAtoms (unbox a) (Cons(c, acc))))
     | BindCase(_, s, brs, rest) ->
-        let acc1 = foldl (\a br. let (_, wb) = br in let (_, b) = wb in exprAtoms b a) (Cons(s, box acc)) (unbox brs) in
+        let acc1 = foldl (\a br. let (_, wb) = br in let (_, b) = wb in exprAtoms b a) (Cons(s, acc)) brs in
         exprAtoms (unbox rest) acc1
     | Dup(_, rest) -> exprAtoms (unbox rest) acc
     | Drop(_, _, rest) -> exprAtoms (unbox rest) acc
@@ -1136,33 +1136,33 @@ private def exprAtoms : Expr -> List Atom ->{Diverge} List Atom =
 
 private def directRefsOf : Expr ->{Diverge} List i64 =
   \e. foldl (\acc r. case r of
-    { RCallKnown(j, _) -> Cons(j, box acc)
-    | RClosure(j, _, _) -> Cons(j, box acc)
+    { RCallKnown(j, _) -> Cons(j, acc)
+    | RClosure(j, _, _) -> Cons(j, acc)
     | RCodata(js, _, _) -> append js acc
     | _ -> acc }) Nil (rhssOf e Nil)
 
 private def globalRefsOf : Expr ->{Diverge} List i64 =
-  \e. foldl (\acc a. case a of { AGlobal(g) -> Cons(g, box acc) | _ -> acc }) Nil (exprAtoms e Nil)
+  \e. foldl (\acc a. case a of { AGlobal(g) -> Cons(g, acc) | _ -> acc }) Nil (exprAtoms e Nil)
 
 private def walkLive : Array (Option LFun) -> map.Map i64 (List i64) -> map.Map i64 Unit -> map.Map i64 Unit -> List i64 -> List i64 ->{Diverge, Panic} (map.Map i64 Unit, map.Map i64 Unit) =
   \funs staticMap seenF seenS todoF todoG. case todoF of
     { Cons(f, fs) ->
-        if map.member cmpI64 f seenF then walkLive funs staticMap seenF seenS (unbox fs) todoG
+        if map.member cmpI64 f seenF then walkLive funs staticMap seenF seenS fs todoG
         else
           let seenF1 = map.insert cmpI64 f () seenF in
-          if f < 0 || f >= arrayLength funs then walkLive funs staticMap seenF1 seenS (unbox fs) todoG
+          if f < 0 || f >= arrayLength funs then walkLive funs staticMap seenF1 seenS fs todoG
           else case arrayGet funs f of
-            { None -> walkLive funs staticMap seenF1 seenS (unbox fs) todoG
+            { None -> walkLive funs staticMap seenF1 seenS fs todoG
             | Some(fn) -> case fn of
                 { LFun(_, _, _, _, _, _, body) ->
-                    walkLive funs staticMap seenF1 seenS (append (directRefsOf body) (unbox fs)) (append (globalRefsOf body) todoG) } }
+                    walkLive funs staticMap seenF1 seenS (append (directRefsOf body) fs) (append (globalRefsOf body) todoG) } }
     | Nil -> case todoG of
         { Nil -> (seenF, seenS)
         | Cons(g, gs) ->
-            if map.member cmpI64 g seenS then walkLive funs staticMap seenF seenS Nil (unbox gs)
+            if map.member cmpI64 g seenS then walkLive funs staticMap seenF seenS Nil gs
             else
               let fs = case map.lookup cmpI64 g staticMap of { Some(l) -> l | None -> Nil } in
-              walkLive funs staticMap seenF (map.insert cmpI64 g () seenS) fs (unbox gs) } }
+              walkLive funs staticMap seenF (map.insert cmpI64 g () seenS) fs gs } }
 
 private def filterFunsArr : Array (Option LFun) -> map.Map i64 Unit -> i64 -> i64 ->{Diverge, Panic} Array (Option LFun) =
   \funs seen i n.
@@ -1204,7 +1204,7 @@ private def consumedIn : map.Map i64 (List Bool) -> Rhs -> List i64 =
     | RArray(op, _, ats) ->
         if op == sArrayCompare () then Nil
         else if op == sArrayLength () || op == sArrayGet () then
-          case ats of { Cons(_, r) -> atomsVars (unbox r) | Nil -> Nil }
+          case ats of { Cons(_, r) -> atomsVars r | Nil -> Nil }
         else atomsVars ats
     | RPar(f, g, _) -> append (atomVars f) (atomVars g)
     | RParMap(f, _, _, _) -> atomVars f
@@ -1219,8 +1219,8 @@ private def consumedBySig : List Atom -> List Bool -> List i64 =
   \ats bs. case ats of
     { Nil -> Nil
     | Cons(a, ar) ->
-        let (bor, br) = case bs of { Cons(b, r) -> (b, unbox r) | Nil -> (false, Nil) } in
-        let rest = consumedBySig (unbox ar) br in
+        let (bor, br) = case bs of { Cons(b, r) -> (b, r) | Nil -> (false, Nil) } in
+        let rest = consumedBySig ar br in
         if bor then rest else append (atomVars a) rest }
 
 private def borrowedBySig : List Atom -> List Bool -> List i64 =
@@ -1229,7 +1229,7 @@ private def borrowedBySig : List Atom -> List Bool -> List i64 =
     | Cons(a, ar) -> case bs of
         { Nil -> Nil
         | Cons(b, br) ->
-            let rest = borrowedBySig (unbox ar) (unbox br) in
+            let rest = borrowedBySig ar br in
             if b then append (atomVars a) rest else rest } }
 
 private def borrowedIn : map.Map i64 (List Bool) -> Rhs -> List i64 =
@@ -1250,7 +1250,7 @@ private def borrowedIn : map.Map i64 (List Bool) -> Rhs -> List i64 =
 private def closureRefsOf : Expr ->{Diverge} List i64 =
   \e.
     let fromRhs = foldl (\acc r. case r of
-      { RClosure(i, _, _) -> Cons(i, box acc)
+      { RClosure(i, _, _) -> Cons(i, acc)
       | RCodata(is, _, _) -> append is acc
       | _ -> acc }) Nil (rhssOf e Nil) in
     append fromRhs (globalRefsOf e)
@@ -1261,7 +1261,7 @@ private def retsOf : Expr -> List i64 ->{Diverge} List i64 =
     | Bind(_, _, rest) -> retsOf (unbox rest) acc
     | BindIf(_, _, a, b, rest) -> retsOf (unbox rest) (retsOf (unbox b) (retsOf (unbox a) acc))
     | BindCase(_, _, brs, rest) ->
-        let acc1 = foldl (\a br. let (_, wb) = br in let (_, b) = wb in retsOf b a) acc (unbox brs) in
+        let acc1 = foldl (\a br. let (_, wb) = br in let (_, b) = wb in retsOf b a) acc brs in
         retsOf (unbox rest) acc1
     | Dup(_, rest) -> retsOf (unbox rest) acc
     | Drop(_, _, rest) -> retsOf (unbox rest) acc
@@ -1270,14 +1270,14 @@ private def retsOf : Expr -> List i64 ->{Diverge} List i64 =
 private def tailCallsOf : Expr -> List (i64, List Atom) ->{Diverge} List (i64, List Atom) =
   \e acc. case e of
     { Bind(x, RCallKnown(j, ats), rest) -> (case unbox rest of
-        { Ret(AVar(y)) -> if x == y then Cons((j, ats), box acc) else tailCallsOf (unbox rest) acc
+        { Ret(AVar(y)) -> if x == y then Cons((j, ats), acc) else tailCallsOf (unbox rest) acc
         | _ -> tailCallsOf (unbox rest) acc })
     | Bind(_, _, rest) -> tailCallsOf (unbox rest) acc
     | BindIf(x, _, a, b, rest) -> (case unbox rest of
         { Ret(AVar(y)) -> if x == y then tailCallsOf (unbox b) (tailCallsOf (unbox a) acc) else tailCallsOf (unbox rest) acc
         | _ -> tailCallsOf (unbox rest) acc })
     | BindCase(x, _, brs, rest) -> (case unbox rest of
-        { Ret(AVar(y)) -> if x == y then foldl (\ac br. let (_, wb) = br in let (_, b) = wb in tailCallsOf b ac) acc (unbox brs) else tailCallsOf (unbox rest) acc
+        { Ret(AVar(y)) -> if x == y then foldl (\ac br. let (_, wb) = br in let (_, b) = wb in tailCallsOf b ac) acc brs else tailCallsOf (unbox rest) acc
         | _ -> tailCallsOf (unbox rest) acc })
     | Dup(_, rest) -> tailCallsOf (unbox rest) acc
     | Drop(_, _, rest) -> tailCallsOf (unbox rest) acc
@@ -1288,12 +1288,12 @@ private def fieldEdgesOf : Array Bool -> Expr -> List (i64, i64) ->{Diverge, Pan
   \ptrs e acc. case e of
     { Ret(_) -> acc
     | Bind(x, RField(AVar(a), _), rest) ->
-        let acc1 = if arrayGet ptrs x then Cons((x, a), box acc) else acc in
+        let acc1 = if arrayGet ptrs x then Cons((x, a), acc) else acc in
         fieldEdgesOf ptrs (unbox rest) acc1
     | Bind(_, _, rest) -> fieldEdgesOf ptrs (unbox rest) acc
     | BindIf(_, _, a, b, rest) -> fieldEdgesOf ptrs (unbox rest) (fieldEdgesOf ptrs (unbox b) (fieldEdgesOf ptrs (unbox a) acc))
     | BindCase(_, _, brs, rest) ->
-        let acc1 = foldl (\ac br. let (_, wb) = br in let (_, b) = wb in fieldEdgesOf ptrs b ac) acc (unbox brs) in
+        let acc1 = foldl (\ac br. let (_, wb) = br in let (_, b) = wb in fieldEdgesOf ptrs b ac) acc brs in
         fieldEdgesOf ptrs (unbox rest) acc1
     | Dup(_, rest) -> fieldEdgesOf ptrs (unbox rest) acc
     | Drop(_, _, rest) -> fieldEdgesOf ptrs (unbox rest) acc
@@ -1310,10 +1310,10 @@ private def useToken : i64 -> i64 -> Expr ->{Diverge, Panic} Option Expr =
         | (None, None) -> (case useToken tok w (unbox rest) of { Some(r2) -> Some(BindIf(x, c, a, b, box r2)) | None -> None })
         | _ -> None })
     | BindCase(x, s, brs, rest) ->
-        let mapped = map (\br. let (t, wb) = br in let (bw, b) = wb in (t, (bw, useToken tok w b))) (unbox brs) in
+        let mapped = map (\br. let (t, wb) = br in let (bw, b) = wb in (t, (bw, useToken tok w b))) brs in
         if all (\br. let (_, wb) = br in let (_, mb) = wb in isSome mb) mapped then
           let brs2 = map (\br. let (t, wb) = br in let (bw, mb) = wb in (t, (bw, case mb of { Some(b) -> b | None -> Ret(AInt(0)) }))) mapped in
-          Some(BindCase(x, s, box brs2, rest))
+          Some(BindCase(x, s, brs2, rest))
         else if all (\br. let (_, wb) = br in let (_, mb) = wb in not (isSome mb)) mapped then
           (case useToken tok w (unbox rest) of { Some(r2) -> Some(BindCase(x, s, brs, box r2)) | None -> None })
         else None
@@ -1330,10 +1330,10 @@ private def reusedScrutinees : Expr -> List i64 ->{Diverge, Panic} List i64 =
     | BindCase(_, s, brs, rest) ->
         let acc1 = case s of
           { AVar(v) ->
-              if any (\br. let (_, wb) = br in let (w, b) = wb in w >= 0 && isSome (useToken (-1) w b)) (unbox brs)
+              if any (\br. let (_, wb) = br in let (w, b) = wb in w >= 0 && isSome (useToken (-1) w b)) brs
               then iInsert v acc else acc
           | _ -> acc } in
-        let acc2 = foldl (\ac br. let (_, wb) = br in let (_, b) = wb in reusedScrutinees b ac) acc1 (unbox brs) in
+        let acc2 = foldl (\ac br. let (_, wb) = br in let (_, b) = wb in reusedScrutinees b ac) acc1 brs in
         reusedScrutinees (unbox rest) acc2
     | Dup(_, rest) -> reusedScrutinees (unbox rest) acc
     | Drop(_, _, rest) -> reusedScrutinees (unbox rest) acc
@@ -1347,7 +1347,7 @@ private def isCallKnownRhs : Rhs -> Bool = \r. case r of { RCallKnown(_, _) -> t
 private def boolsEq : List Bool -> List Bool -> Bool =
   \a b. case a of
     { Nil -> (case b of { Nil -> true | Cons(_, _) -> false })
-    | Cons(x, xr) -> case b of { Nil -> false | Cons(y, yr) -> (x == y) && boolsEq (unbox xr) (unbox yr) } }
+    | Cons(x, xr) -> case b of { Nil -> false | Cons(y, yr) -> (x == y) && boolsEq xr yr } }
 
 private def sigsEq : List (i64, List Bool) -> List (i64, List Bool) -> Bool =
   \a b. case a of
@@ -1356,10 +1356,10 @@ private def sigsEq : List (i64, List Bool) -> List (i64, List Bool) -> Bool =
         { Nil -> false
         | Cons(y, yr) ->
             let (k1, v1) = x in let (k2, v2) = y in
-            (k1 == k2) && boolsEq v1 v2 && sigsEq (unbox xr) (unbox yr) } }
+            (k1 == k2) && boolsEq v1 v2 && sigsEq xr yr } }
 
 private def zipWithIdx : forall (a : Free). i64 -> List a -> List (i64, a) =
-  \k xs. case xs of { Nil -> Nil | Cons(x, r) -> Cons((k, x), box (zipWithIdx (k +% 1) (unbox r))) }
+  \k xs. case xs of { Nil -> Nil | Cons(x, r) -> Cons((k, x), zipWithIdx (k +% 1) r) }
 
 private def collectCands : Array (Option LFun) -> Array Bool -> map.Map i64 Unit -> i64 -> i64 -> map.Map i64 (List Bool) -> List CandInfo -> List TailCaller ->{Diverge, Panic} (map.Map i64 (List Bool), (List CandInfo, List TailCaller)) =
   \funs ptrs referenced i n start cands tcs.
@@ -1370,17 +1370,17 @@ private def collectCands : Array (Option LFun) -> Array Bool -> map.Map i64 Unit
           { LFun(fid, ps, _, envVars, _, dropsSelf, body) ->
               let tcalls = tailCallsOf body Nil in
               let tcs1 = if isNil tcalls then tcs
-                else Cons(TailCaller(Some(fid), ps, reverse (fieldEdgesOf ptrs body Nil), tcalls), box tcs) in
+                else Cons(TailCaller(Some(fid), ps, reverse (fieldEdgesOf ptrs body Nil), tcalls), tcs) in
               if not (map.member cmpI64 fid referenced) && isNil envVars && not dropsSelf then
                 let initSig = map (\p. arrayGet ptrs p) ps in
                 let rs = rhssOf body Nil in
                 let dirCons = foldl (\acc r. if isCallKnownRhs r then acc else iMerge acc (iFrom (consumedIn map.Tip r))) Nil rs in
                 let used = iMerge dirCons (iMerge (iFrom (retsOf body Nil)) (reusedScrutinees body Nil)) in
                 let baseOwned = foldl (\acc kp. let (k, p) = kp in if iMem p used then iInsert k acc else acc) Nil (zipWithIdx 0 ps) in
-                let kcalls = foldl (\acc r. case r of { RCallKnown(j, ats) -> Cons((j, ats), box acc) | _ -> acc }) Nil rs in
+                let kcalls = foldl (\acc r. case r of { RCallKnown(j, ats) -> Cons((j, ats), acc) | _ -> acc }) Nil rs in
                 collectCands funs ptrs referenced (i +% 1) n
                   (map.insert cmpI64 fid initSig start)
-                  (Cons(CandInfo(fid, ps, baseOwned, kcalls), box cands))
+                  (Cons(CandInfo(fid, ps, baseOwned, kcalls), cands))
                   tcs1
               else collectCands funs ptrs referenced (i +% 1) n start cands tcs1 } }
 
@@ -1419,7 +1419,7 @@ private def borrowedParams : List i64 -> List Bool -> List i64 =
     | Cons(p, pr) -> case bs of
         { Nil -> Nil
         | Cons(b, br) ->
-            let rest = borrowedParams (unbox pr) (unbox br) in
+            let rest = borrowedParams pr br in
             if b then iInsert p rest else rest } }
 
 private def fixBorrow : Array Bool -> List CandInfo -> List TailCaller -> map.Map i64 (List Bool) ->{Diverge, Panic} map.Map i64 (List Bool) =
@@ -1444,7 +1444,7 @@ private def borrowSigs : Array Bool -> Array (Option LFun) -> LFun ->{Diverge, P
     let referenced = collectReferenced funs 0 (arrayLength funs) ref0 in
     let mainTcs = tailCallsOf mainBody Nil in
     let tcs0 = if isNil mainTcs then Nil
-      else Cons(TailCaller(None, Nil, reverse (fieldEdgesOf ptrs mainBody Nil), mainTcs), box Nil) in
+      else Cons(TailCaller(None, Nil, reverse (fieldEdgesOf ptrs mainBody Nil), mainTcs), Nil) in
     let (start, ct) = collectCands funs ptrs referenced 0 (arrayLength funs) map.Tip Nil tcs0 in
     let (cands, tcs) = ct in
     fixBorrow ptrs cands tcs start
@@ -1455,7 +1455,7 @@ data AExpr =
     ARetA(Atom, List i64)
   | ABind(i64, Rhs, Box AExpr, List i64)
   | ABindIf(i64, Atom, Box AExpr, Box AExpr, Box AExpr, List i64)
-  | ABindCase(i64, Atom, Box (List (i64, (i64, AExpr))), Box AExpr, List i64)
+  | ABindCase(i64, Atom, List (i64, (i64, AExpr)), Box AExpr, List i64)
   | AOther(Expr, List i64)
 
 private def afv : AExpr -> List i64 =
@@ -1482,16 +1482,16 @@ private def annotateExpr : Array Bool -> Expr ->{Diverge, Panic} AExpr =
         let rest1 = annotateExpr ptrs (unbox rest) in
         ABindIf(x, c, box a1, box b1, box rest1, iMerge (ptrSet ptrs (atomVars c)) (iMerge (afv a1) (iMerge (afv b1) (afv rest1))))
     | BindCase(x, s, brs, rest) ->
-        let brs1 = map (\br. let (t, wb) = br in let (w, b) = wb in (t, (w, annotateExpr ptrs b))) (unbox brs) in
+        let brs1 = map (\br. let (t, wb) = br in let (w, b) = wb in (t, (w, annotateExpr ptrs b))) brs in
         let rest1 = annotateExpr ptrs (unbox rest) in
         let bfvs = foldl (\acc br. let (_, wb) = br in let (_, b) = wb in iMerge acc (afv b)) Nil brs1 in
-        ABindCase(x, s, box brs1, box rest1, iMerge (ptrSet ptrs (atomVars s)) (iMerge bfvs (afv rest1)))
+        ABindCase(x, s, brs1, box rest1, iMerge (ptrSet ptrs (atomVars s)) (iMerge bfvs (afv rest1)))
     | Dup(v, rest) -> AOther(e, iInsert v (afv (annotateExpr ptrs (unbox rest))))
     | Drop(v, _, rest) -> AOther(e, iInsert v (afv (annotateExpr ptrs (unbox rest))))
     | DropReuse(v, _, _, rest) -> AOther(e, iInsert v (afv (annotateExpr ptrs (unbox rest)))) }
 
 private def repList : i64 -> i64 -> List i64 ->{Diverge} List i64 =
-  \n v acc. if n <= 0 then acc else repList (n -% 1) v (Cons(v, box acc))
+  \n v acc. if n <= 0 then acc else repList (n -% 1) v (Cons(v, acc))
 
 private def dropOrReuse : i64 -> map.Map i64 i64 -> i64 -> Expr ->{Diverge, Panic} (Expr, i64) =
   \nextTok reuse v e. case map.lookup cmpI64 v reuse of
@@ -1505,7 +1505,7 @@ private def applyDrops : i64 -> map.Map i64 i64 -> List i64 -> Expr ->{Diverge, 
     { Nil -> (e, nextTok)
     | Cons(v, r) ->
         let (e1, nt1) = dropOrReuse nextTok reuse v e in
-        applyDrops nt1 reuse (unbox r) e1 }
+        applyDrops nt1 reuse r e1 }
 
 private def rcExpr : Array Bool -> map.Map i64 (List Bool) -> List i64 -> List i64 -> map.Map i64 i64 -> i64 -> AExpr ->{Diverge, Panic} (Expr, i64) =
   \ptrs sigs scope keep reuse nextTok ae. case ae of
@@ -1533,7 +1533,7 @@ private def rcExpr : Array Bool -> map.Map i64 (List Bool) -> List i64 -> List i
         let fieldOfKept = case rhs of
           { RField(AVar(a), _) -> arrayGet ptrs x && iMem a keep
           | _ -> false } in
-        let scope1 = iMerge (iDiff scope gone) (if fieldOfKept || not (arrayGet ptrs x) then Nil else Cons(x, box Nil)) in
+        let scope1 = iMerge (iDiff scope gone) (if fieldOfKept || not (arrayGet ptrs x) then Nil else Cons(x, Nil)) in
         let keep1 = if fieldOfKept then iInsert x keep else keep in
         let (rest1, nt1) = rcExpr ptrs sigs scope1 keep1 reuse nextTok (unbox rest) in
         let (afterDrops, nt2) = applyDrops nt1 reuse (reverse dyingBorrowed) rest1 in
@@ -1547,15 +1547,15 @@ private def rcExpr : Array Bool -> map.Map i64 (List Bool) -> List i64 -> List i
         let keepBr = iMerge (afv (unbox rest)) keep in
         let (a1, nt1) = rcExpr ptrs sigs scope keepBr reuse nextTok (unbox a) in
         let (b1, nt2) = rcExpr ptrs sigs scope keepBr reuse nt1 (unbox b) in
-        let scope1 = iMerge (iInter scope keepBr) (if arrayGet ptrs x then Cons(x, box Nil) else Nil) in
+        let scope1 = iMerge (iInter scope keepBr) (if arrayGet ptrs x then Cons(x, Nil) else Nil) in
         let (rest1, nt3) = rcExpr ptrs sigs scope1 keep reuse nt2 (unbox rest) in
         (BindIf(x, c, box a1, box b1, box rest1), nt3)
     | ABindCase(x, s, brs, rest, _) ->
         let keepBr = iMerge (afv (unbox rest)) keep in
-        let (brs1, nt1) = rcBranches ptrs sigs scope keepBr reuse s nextTok (unbox brs) in
-        let scope1 = iMerge (iInter scope keepBr) (if arrayGet ptrs x then Cons(x, box Nil) else Nil) in
+        let (brs1, nt1) = rcBranches ptrs sigs scope keepBr reuse s nextTok brs in
+        let scope1 = iMerge (iInter scope keepBr) (if arrayGet ptrs x then Cons(x, Nil) else Nil) in
         let (rest1, nt2) = rcExpr ptrs sigs scope1 keep reuse nt1 (unbox rest) in
-        (BindCase(x, s, box brs1, box rest1), nt2)
+        (BindCase(x, s, brs1, box rest1), nt2)
     | AOther(e, _) -> (e, nextTok) }
 
 private def rcBranches : Array Bool -> map.Map i64 (List Bool) -> List i64 -> List i64 -> map.Map i64 i64 -> Atom -> i64 -> List (i64, (i64, AExpr)) ->{Diverge, Panic} (List (i64, (i64, Expr)), i64) =
@@ -1568,8 +1568,8 @@ private def rcBranches : Array Bool -> map.Map i64 (List Bool) -> List i64 -> Li
           { AVar(v) -> if arrayGet ptrs v && not (iMem v keepBr) && w >= 0 then map.insert cmpI64 v w reuse else reuse
           | _ -> reuse } in
         let (body1, nt1) = rcExpr ptrs sigs scope keepBr reuse1 nextTok body in
-        let (rest, nt2) = rcBranches ptrs sigs scope keepBr reuse s nt1 (unbox r) in
-        (Cons((tag, (w, body1)), box rest), nt2) }
+        let (rest, nt2) = rcBranches ptrs sigs scope keepBr reuse s nt1 r in
+        (Cons((tag, (w, body1)), rest), nt2) }
 
 -- Drop specialization (fuseFields) ------------------------------------------------------------
 
@@ -1588,7 +1588,7 @@ private def fuseFields : map.Map i64 (i64, i64) -> List i64 -> Expr ->{Diverge} 
     { Bind(x, RField(AVar(v), i), rest) ->
         Bind(x, RField(AVar(v), i), box (fuseFields (map.insert cmpI64 x (v, i) fs) dups (unbox rest)))
     | Dup(f, rest) ->
-        if map.member cmpI64 f fs then fuseFields fs (append dups (Cons(f, box Nil))) (unbox rest)
+        if map.member cmpI64 f fs then fuseFields fs (append dups (Cons(f, Nil))) (unbox rest)
         else flushDups dups (Dup(f, box (fuseFields map.Tip Nil (unbox rest))))
     | Drop(v, m, rest) ->
         let (others, mask) = takeFields fs dups v m in
@@ -1608,8 +1608,8 @@ private def fuseInside : Expr ->{Diverge} Expr =
     | BindIf(x, c, a, b, rest) ->
         BindIf(x, c, box (fuseFields map.Tip Nil (unbox a)), box (fuseFields map.Tip Nil (unbox b)), box (fuseFields map.Tip Nil (unbox rest)))
     | BindCase(x, s, brs, rest) ->
-        let brs1 = map (\br. let (t, wb) = br in let (w, b) = wb in (t, (w, fuseFields map.Tip Nil b))) (unbox brs) in
-        BindCase(x, s, box brs1, box (fuseFields map.Tip Nil (unbox rest)))
+        let brs1 = map (\br. let (t, wb) = br in let (w, b) = wb in (t, (w, fuseFields map.Tip Nil b))) brs in
+        BindCase(x, s, brs1, box (fuseFields map.Tip Nil (unbox rest)))
     | Dup(v, rest) -> Dup(v, box (fuseFields map.Tip Nil (unbox rest)))
     | Drop(v, m, rest) -> Drop(v, m, box (fuseFields map.Tip Nil (unbox rest)))
     | DropReuse(v, m, tok, rest) -> DropReuse(v, m, tok, box (fuseFields map.Tip Nil (unbox rest))) }
@@ -1667,8 +1667,8 @@ private def cellInitsOf : List Decl -> Array u64 ->{Diverge} Array u64 =
     | Cons(d, r) -> case d of
         { DCell(_, _, isArr, len, v) ->
             let cnt = if isArr then len as i64 else 1 in
-            cellInitsOf (unbox r) (pushRepeatU64 acc v cnt)
-        | _ -> cellInitsOf (unbox r) acc } }
+            cellInitsOf r (pushRepeatU64 acc v cnt)
+        | _ -> cellInitsOf r acc } }
 
 private def pushRepeatU64 : Array u64 -> u64 -> i64 ->{Diverge} Array u64 =
   \arr v n. if n <= 0 then arr else pushRepeatU64 (arrayPush arr v) v (n -% 1)
@@ -1683,7 +1683,7 @@ private def collectOps : List Decl ->{Diverge} map.Map u32 (i64, (Ty, Ty)) =
       case c of
         { Ctor(op, ts) ->
             let (ta, tr) = case ts of
-              { Cons(a, r) -> case unbox r of { Cons(b, _) -> (resolveTy64 a, resolveTy64 b) | Nil -> (resolveTy64 a, TUnit) }
+              { Cons(a, r) -> case r of { Cons(b, _) -> (resolveTy64 a, resolveTy64 b) | Nil -> (resolveTy64 a, TUnit) }
               | Nil -> (TUnit, TUnit) } in
             (idx +% 1, map.insert symCmp op (idx, (ta, tr)) mp) }) (0, map.Tip) allOps in
     m
@@ -1710,7 +1710,7 @@ private def lowerUncurried : Info -> LS -> List (i64, (u32, (List (u32, Ty), Ter
         let (st2, bty) = lowerBranch info env st1 b in
         let (body, _) = bty in
         let st3 = setFun st2 fnIdx (LFun(fnIdx, ps1, 1, Nil, Nil, false, body)) in
-        lowerUncurried info st3 (unbox r) }
+        lowerUncurried info st3 r }
 
 private def lowerBaseDefs : Info -> map.Map u32 (i64, List (u32, Ty)) -> LS -> List (i64, (u32, (Ty, Term))) -> List (i64, List i64) ->{Diverge, Panic} (List (i64, List i64), LS) =
   \info uncByDef st ds acc. case ds of
@@ -1721,27 +1721,27 @@ private def lowerBaseDefs : Info -> map.Map u32 (i64, List (u32, Ty)) -> LS -> L
         let (_, e) = te in
         case stripAt e of
           { ELam(x, t, b) ->
-              if map.member symCmp f uncByDef then lowerBaseDefs info uncByDef st (unbox r) acc
+              if map.member symCmp f uncByDef then lowerBaseDefs info uncByDef st r acc
               else
                 let (x1, st1) = newVar st t in
                 let env = map.insert symCmp x (x1, t) map.Tip in
                 let (st2, bty) = lowerBranch info env st1 (unbox b) in
                 let (body, _) = bty in
-                let st3 = setFun st2 i (LFun(i, Cons(x1, box Nil), 1, Nil, Nil, false, body)) in
-                lowerBaseDefs info uncByDef st3 (unbox r) (Cons((i, Cons(i, box Nil)), box acc))
+                let st3 = setFun st2 i (LFun(i, Cons(x1, Nil), 1, Nil, Nil, false, body)) in
+                lowerBaseDefs info uncByDef st3 r (Cons((i, Cons(i, Nil)), acc))
           | ECocase(d, _, bs) ->
               let obs = case info of
                 { Info(_, _, _, _, _, _, _, iObs, _, _) ->
                     case map.lookup symCmp d iObs of { Some(os) -> os | None -> Nil } } in
-              let (fnIdxs, st1) = lowerObsFuns info map.Tip st (length obs) Nil Nil obs (unbox bs) in
-              lowerBaseDefs info uncByDef st1 (unbox r) (Cons((i, fnIdxs), box acc))
+              let (fnIdxs, st1) = lowerObsFuns info map.Tip st (length obs) Nil Nil obs bs in
+              lowerBaseDefs info uncByDef st1 r (Cons((i, fnIdxs), acc))
           | other ->
-              if isPureConstTerm other then lowerBaseDefs info uncByDef st (unbox r) acc
+              if isPureConstTerm other then lowerBaseDefs info uncByDef st r acc
               else
                 let (st1, bty) = lowerBranch info map.Tip st other in
                 let (body, _) = bty in
                 let st2 = setFun st1 i (LFun(i, Nil, 1, Nil, Nil, false, body)) in
-                lowerBaseDefs info uncByDef st2 (unbox r) acc } }
+                lowerBaseDefs info uncByDef st2 r acc } }
 
 private def lowerCurriedDefs : map.Map u32 (i64, List (u32, Ty)) -> map.Map i64 Unit -> LS -> List (i64, (u32, (Ty, Term))) -> List (i64, List i64) ->{Diverge, Panic} (List (i64, List i64), LS) =
   \uncByDef usedG st ds acc. case ds of
@@ -1755,9 +1755,9 @@ private def lowerCurriedDefs : map.Map u32 (i64, List (u32, Ty)) -> map.Map i64 
               if map.member cmpI64 i usedG then
                 let (iUnc, ps) = up in
                 let (stEntry, st1) = topCurried st i iUnc ps (peelArrows (length ps) t) in
-                lowerCurriedDefs uncByDef usedG st1 (unbox r) (Cons(stEntry, box acc))
-              else lowerCurriedDefs uncByDef usedG st (unbox r) acc
-          | None -> lowerCurriedDefs uncByDef usedG st (unbox r) acc } }
+                lowerCurriedDefs uncByDef usedG st1 r (Cons(stEntry, acc))
+              else lowerCurriedDefs uncByDef usedG st r acc
+          | None -> lowerCurriedDefs uncByDef usedG st r acc } }
 
 def lower : List Decl -> Term -> Ty ->{Diverge, Panic} LProg =
   \userDecls0 main0 mainTy0.
@@ -1766,7 +1766,7 @@ def lower : List Decl -> Term -> Ty ->{Diverge, Panic} LProg =
     let mainTm = enumTerm enums main0 in
     let mainTy = enumTy enums mainTy0 in
     let decls = append (builtinData ()) userDecls in
-    let defsRaw = reverse (foldl (\acc d. case d of { DDef(f, t, e) -> Cons((f, (t, e)), box acc) | _ -> acc }) Nil decls) in
+    let defsRaw = reverse (foldl (\acc d. case d of { DDef(f, t, e) -> Cons((f, (t, e)), acc) | _ -> acc }) Nil decls) in
     let nDefs = length defsRaw in
     let defsIdx = zipWithIdx 0 defsRaw in
     let (uncRev, nextFn) = foldl (\acc it.
@@ -1775,7 +1775,7 @@ def lower : List Decl -> Term -> Ty ->{Diverge, Panic} LProg =
       let (f, te) = fte in
       let (_, e) = te in
       let (ps, body) = lamsOf 7 Nil e in
-      if length ps >= 2 then (Cons((k, (f, (ps, body))), box ul), k +% 1) else (ul, k)) (Nil, nDefs) defsIdx in
+      if length ps >= 2 then (Cons((k, (f, (ps, body))), ul), k +% 1) else (ul, k)) (Nil, nDefs) defsIdx in
     let uncurried = reverse uncRev in
     let iGlobals = foldl (\m it. let (i, fte) = it in let (f, te) = fte in let (t, _) = te in map.insert symCmp f (i, t) m) map.Tip defsIdx in
     let iKnown = foldl (\m it. let (_, fte) = it in let (f, te) = fte in let (_, e) = te in

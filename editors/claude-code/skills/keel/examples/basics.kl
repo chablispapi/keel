@@ -9,7 +9,7 @@ def area : Shape ->{Panic} i64 =
   \s. case s of { Circle(r) -> 3 * r * r | Rect(w, h) -> w * h }
 
 def total : List Shape ->{Panic, Diverge} i64 =
-  \xs. case xs of { Nil -> 0 | Cons(s, rest) -> area s + total (unbox rest) }
+  \xs. case xs of { Nil -> 0 | Cons(s, rest) -> area s + total rest }
 
 -- Nested patterns; a variable bound to a Box field is still a box.
 def firstTwo : List i64 -> Option (i64, i64) =
@@ -23,9 +23,9 @@ def larger : Option i64 -> Option i64 -> Option i64 =
     | (None, y) -> y }
 
 main =
-  let shapes = Cons(Circle(2), box Cons(Rect(3, 4), box Nil)) in
+  let shapes = Cons(Circle(2), Cons(Rect(3, 4), Nil)) in
   println (string.fromInt (total shapes));
-  (case firstTwo (Cons(1, box Cons(2, box Nil))) of
-    { Some((a, b)) -> println (string.join "," (Cons(string.fromInt a, box Cons(string.fromInt b, box Nil))))
+  (case firstTwo (Cons(1, Cons(2, Nil))) of
+    { Some((a, b)) -> println (string.join "," (Cons(string.fromInt a, Cons(string.fromInt b, Nil))))
     | None -> println "short" });
   case larger (Some(3)) (None) of { Some(n) -> n | None -> 0 }

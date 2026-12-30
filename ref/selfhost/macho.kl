@@ -176,7 +176,7 @@ private def buildStrTab : Array (Array u8) -> List i64 -> Array u8 -> Array u32 
         let off = (arrayLength buf) as u32 in
         let nm = symNameFor names sym in
         let buf2 = arrayPush (appendBytes buf nm) 0u8 in
-        buildStrTab names (unbox rest) buf2 (arrayPush offs off) }
+        buildStrTab names rest buf2 (arrayPush offs off) }
 
 private def emitNlists : Array u8 -> List i64 -> i64 -> Array u32 -> Array i64 -> Array i64 -> i64 -> u64 -> u64 ->{Diverge, Panic} Array u8 =
   \buf syms i strOffs sSec sOff mainSym dataVm bssVm. case syms of
@@ -192,12 +192,12 @@ private def emitNlists : Array u8 -> List i64 -> i64 -> Array u32 -> Array i64 -
         let b1 = putU32LE buf stOff in
         let b2 = arrayPush (arrayPush b1 nType) nSect in
         let b3 = putU64LE (putU16LE b2 0u32) nVal in
-        emitNlists b3 (unbox rest) (i +% 1) strOffs sSec sOff mainSym dataVm bssVm }
+        emitNlists b3 rest (i +% 1) strOffs sSec sOff mainSym dataVm bssVm }
 
 private def indexSyms : List i64 -> u32 -> map.Map i64 u32 -> map.Map i64 u32 =
   \syms idx acc. case syms of
     { Nil -> acc
-    | Cons(s, rest) -> indexSyms (unbox rest) (idx +% 1u32) (map.insert cmpI64 s idx acc) }
+    | Cons(s, rest) -> indexSyms rest (idx +% 1u32) (map.insert cmpI64 s idx acc) }
 
 -- Assemble items into a complete 64-bit ARM64 Mach-O MH_OBJECT (.o) byte array.
 --   numSyms: total number of symbol/label IDs (0..numSyms-1)
@@ -216,9 +216,9 @@ def assembleMachO : i64 -> Array (Array u8) -> i64 -> Array AsmItem ->{Diverge, 
                 let refs0 = markRefText textRels 0 (arrayLength textRels) map.Tip in
                 let refs = markRefData dataRels 0 (arrayLength dataRels) refs0 in
                 let refKeys = map (\kv. let (k, v) = kv in k) (map.toList refs) in
-                let localDefs = reverse (foldl (\acc s. if arrayGet sSec s >= 0 && s != mainSym then Cons(s, box acc) else acc) Nil refKeys) in
-                let extDefs = if mainSym >= 0 && arrayGet sSec mainSym >= 0 then Cons(mainSym, box Nil) else Nil in
-                let undefs = reverse (foldl (\acc s. if arrayGet sSec s < 0 then Cons(s, box acc) else acc) Nil refKeys) in
+                let localDefs = reverse (foldl (\acc s. if arrayGet sSec s >= 0 && s != mainSym then Cons(s, acc) else acc) Nil refKeys) in
+                let extDefs = if mainSym >= 0 && arrayGet sSec mainSym >= 0 then Cons(mainSym, Nil) else Nil in
+                let undefs = reverse (foldl (\acc s. if arrayGet sSec s < 0 then Cons(s, acc) else acc) Nil refKeys) in
                 let allSyms = append localDefs (append extDefs undefs) in
                 let symIdx = indexSyms allSyms 0u32 map.Tip in
                 let textVm = 0u64 in

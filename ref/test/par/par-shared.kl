@@ -15,10 +15,10 @@ def incTree : Tree ->{Panic} Tree =
   \t. case t of { Leaf(n) -> Leaf(n + 1) | Node(l, r) -> Node(box (incTree (unbox l)), box (incTree (unbox r))) }
 
 def mkList : i64 -> List i64 ->{Panic, Diverge} List i64 =
-  \n acc. if n <= 0 then acc else mkList (n - 1) (Cons(n, box acc))
+  \n acc. if n <= 0 then acc else mkList (n - 1) (Cons(n, acc))
 
 def sumList : List i64 -> i64 ->{Panic} i64 =
-  \xs acc. case xs of { Nil -> acc | Cons(x, rest) -> sumList (unbox rest) (acc + x) }
+  \xs acc. case xs of { Nil -> acc | Cons(x, rest) -> sumList rest (acc + x) }
 
 main =
   let t = build 10 1 in

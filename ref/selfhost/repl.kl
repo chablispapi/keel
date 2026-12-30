@@ -53,14 +53,14 @@ def isDecl : Array u8 ->{Diverge, Panic} Bool =
   \line. let w = firstWord line in load.any (\k. nEq w k) (nSplit "def data linear codata effect cell queue bitdata private")
 
 def help : Unit ->{Diverge, Panic} Array u8 = \u. string.join "\n" (Cons(
-  "  EXPR          check and evaluate an expression", box Cons(
-  "  let x = e     bind a value (effect-free; use def otherwise)", box Cons(
-  "  def ..., data ...  declare, as in a file (also cell, queue, effect, codata, bitdata)", box Cons(
-  "  :type EXPR    its type and effects (:t)", box Cons(
-  "  :load PATH    start over from a file (:l); :r reloads it", box Cons(
-  "  :clear        drop what was declared at the prompt", box Cons(
-  "  :{ ... :}     a multi-line input", box Cons(
-  "  :quit         leave (:q, or end of input)", box Nil)))))))))
+  "  EXPR          check and evaluate an expression", Cons(
+  "  let x = e     bind a value (effect-free; use def otherwise)", Cons(
+  "  def ..., data ...  declare, as in a file (also cell, queue, effect, codata, bitdata)", Cons(
+  "  :type EXPR    its type and effects (:t)", Cons(
+  "  :load PATH    start over from a file (:l); :r reloads it", Cons(
+  "  :clear        drop what was declared at the prompt", Cons(
+  "  :{ ... :}     a multi-line input", Cons(
+  "  :quit         leave (:q, or end of input)", Nil)))))))))
 
 -- Convert an interned ast.Ty back to a parser.Ty (used only by `let x = e` in the REPL).
 def tyToParser : SymTab -> ir.Ty ->{Diverge, Panic} ps.Ty =
@@ -72,7 +72,7 @@ def tyToParser : SymTab -> ir.Ty ->{Diverge, Panic} ps.Ty =
     | ir.TVar(v) -> ps.TVar(symBytes tab v)
     | ir.TFun(a, e, b) -> ps.TFun(box (tyToParser tab (unbox a)), map (\s. symBytes tab s) e, box (tyToParser tab (unbox b)))
     | ir.TLFun(a, e, b) -> ps.TLFun(box (tyToParser tab (unbox a)), map (\s. symBytes tab s) e, box (tyToParser tab (unbox b)))
-    | ir.TData(d, ts) -> ps.TData(symBytes tab d, box (map (\a. tyToParser tab a) (unbox ts)))
+    | ir.TData(d, ts) -> ps.TData(symBytes tab d, map (\a. tyToParser tab a) ts)
     | ir.TBox(a) -> ps.TBox(box (tyToParser tab (unbox a)))
     | ir.TPair(a, b) -> ps.TPair(box (tyToParser tab (unbox a)), box (tyToParser tab (unbox b)))
     | ir.TForall(vs, es, b) ->
@@ -132,7 +132,7 @@ def typeOf : Session -> Array u8 ->{Files, IO, Diverge, Panic} Unit =
 def declaredType : SymTab -> Array u8 -> List ir.Decl ->{Diverge, Panic} Option ir.Ty =
   \tab x ds. case ds of
     { Nil -> None
-    | Cons(d, rest) -> case d of { ir.DDef(f, t, e) -> if nEqL (symBytes tab f) x then Some(t) else declaredType tab x (unbox rest) | _ -> declaredType tab x (unbox rest) } }
+    | Cons(d, rest) -> case d of { ir.DDef(f, t, e) -> if nEqL (symBytes tab f) x then Some(t) else declaredType tab x rest | _ -> declaredType tab x rest } }
 
 def declare : Session -> Array u8 ->{Files, IO, Diverge, Panic} Session =
   \s text. case parseText text of
@@ -161,12 +161,12 @@ def letBind : Session -> Array u8 ->{Files, IO, Diverge, Panic} Session =
               if not (checker.isNil effs) then (print "let needs an effect-free expression, and this one has "; print (checker.showSet tab effs); println "; use def"; s)
               else
                 let pt = tyToParser tab t in
-                case checkWith s (Cons((false, ps.DDef(x, pt, e)), box Nil)) ps.EUnit of
+                case checkWith s (Cons((false, ps.DDef(x, pt, e)), Nil)) ps.EUnit of
                   { CheckErr(msg) -> println (here s msg); s
                   | CheckOk(tab2, core, m2, t2, eff2) -> case s of
                       { Session(path, decls, w) ->
                           print x; print " : "; println (checker.showTy tab t);
-                          Session(path, append decls (Cons((false, ps.DDef(x, pt, e)), box Nil)), growCells w core) } } } }
+                          Session(path, append decls (Cons((false, ps.DDef(x, pt, e)), Nil)), growCells w core) } } } }
 
 -- :load path: the file alone, cells as it declares them.
 def loadFile : Session -> Array u8 ->{Files, IO, Diverge, Panic} Session =

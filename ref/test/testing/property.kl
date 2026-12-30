@@ -18,7 +18,7 @@ test "at most two busy polls" = property (\u. polls () < 3) ()
 test "fourth power" = property (\u. let x = draw(1000) in x * x * x * x >= x) ()
 
 def list : u32 ->{Gen, Diverge, Panic} List u32 =
-  \n. if n == 0 then Nil else let x = draw(0) in Cons(x, box (list (n - 1)))
+  \n. if n == 0 then Nil else let x = draw(0) in Cons(x, list (n - 1))
 
 test "reverse keeps the length" = property (\u.
   let xs = list (draw(20)) in length (reverse xs) == length xs) ()
@@ -28,4 +28,4 @@ def noX : Unit ->{Input, Diverge} Bool =
 
 test "no byte above 199" = noX ()
 
-test "not a property" = length (reverse (Cons(1, box Nil))) == 1
+test "not a property" = length (reverse (Cons(1, Nil))) == 1

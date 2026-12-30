@@ -10,10 +10,10 @@
 -- x * s + c, limb by limb: s and c are below 2^32, so every product fits in a u64.
 private def mulAdd : List u64 -> u64 -> u64 ->{Diverge, Panic} List u64 =
   \xs s c. case xs of
-    { Nil -> if c == 0 then Nil else Cons(c, box Nil)
+    { Nil -> if c == 0 then Nil else Cons(c, Nil)
     | Cons(x, rest) ->
         let p = x * s + c in
-        Cons(p % 4294967296, box (mulAdd (unbox rest) s (p / 4294967296))) }
+        Cons(p % 4294967296, mulAdd rest s (p / 4294967296)) }
 
 -- n * 2^k, for k >= 0, in steps of at most 2^30.
 private def pow2Mul : List u64 -> i64 ->{Diverge, Panic} List u64 =
@@ -27,19 +27,19 @@ private def pow10Mul : List u64 -> i64 ->{Diverge, Panic} List u64 =
 
 -- The natural with the value of x, a u64.
 private def ofU64 : u64 ->{Diverge, Panic} List u64 =
-  \x. trimL (Cons(x % 4294967296, box Cons(x / 4294967296, box Nil)))
+  \x. trimL (Cons(x % 4294967296, Cons(x / 4294967296, Nil)))
 
 -- The list reversed onto acc.
 private def revL : List u64 -> List u64 ->{Diverge, Panic} List u64 =
   \xs acc. case xs of
     { Nil -> acc
-    | Cons(x, rest) -> revL (unbox rest) (Cons(x, box acc)) }
+    | Cons(x, rest) -> revL rest (Cons(x, acc)) }
 
 -- Drops the zero limbs at the front of a most-significant-first list.
 private def dropZeros : List u64 ->{Diverge, Panic} List u64 =
   \ms. case ms of
     { Nil -> Nil
-    | Cons(x, rest) -> if x == 0 then dropZeros (unbox rest) else Cons(x, rest) }
+    | Cons(x, rest) -> if x == 0 then dropZeros rest else Cons(x, rest) }
 
 -- A list with its zero top limbs removed.
 private def trimL : List u64 ->{Diverge, Panic} List u64 =
@@ -50,16 +50,16 @@ private def subFrom : List u64 -> List u64 -> u64 ->{Diverge, Panic} List u64 =
   \a b bw. case a of
     { Nil -> Nil
     | Cons(x, ra) ->
-        let (y, rb) = case b of { Nil -> (0, Nil) | Cons(y0, rb0) -> (y0, unbox rb0) } in
+        let (y, rb) = case b of { Nil -> (0, Nil) | Cons(y0, rb0) -> (y0, rb0) } in
         let d = x + 4294967296 - y - bw in
-        Cons(d % 4294967296, box (subFrom (unbox ra) rb (if d >= 4294967296 then 0 else 1))) }
+        Cons(d % 4294967296, subFrom ra rb (if d >= 4294967296 then 0 else 1)) }
 
 -- a - b, for a >= b.
 private def subN : List u64 -> List u64 ->{Diverge, Panic} List u64 =
   \a b. trimL (subFrom a b 0)
 
 private def lenL : List u64 ->{Diverge, Panic} i64 =
-  \xs. case xs of { Nil -> 0 | Cons(_, rest) -> 1 + lenL (unbox rest) }
+  \xs. case xs of { Nil -> 0 | Cons(_, rest) -> 1 + lenL rest }
 
 -- -1, 0 or 1 by the limbs of two equal-length naturals, most significant first.
 private def cmpSame : List u64 -> List u64 ->{Diverge, Panic} i64 =
@@ -68,7 +68,7 @@ private def cmpSame : List u64 -> List u64 ->{Diverge, Panic} i64 =
     | Cons(x, ra) -> case b of
         { Nil -> 0
         | Cons(y, rb) ->
-            if x < y then -1 else if x > y then 1 else cmpSame (unbox ra) (unbox rb) } }
+            if x < y then -1 else if x > y then 1 else cmpSame ra rb } }
 
 -- -1, 0 or 1 as a < b, a == b, a > b.
 private def cmpL : List u64 -> List u64 ->{Diverge, Panic} i64 =
@@ -88,7 +88,7 @@ private def bitLen : List u64 ->{Diverge, Panic} i64 =
     { Nil -> 0
     | Cons(x, rest) -> case rest of
         { Nil -> bits32 x
-        | Cons(_, _) -> 32 + bitLen (unbox rest) } }
+        | Cons(_, _) -> 32 + bitLen rest } }
 
 -- Where n / (d * 2^k) lies: -1 below 2^52, 1 at or above 2^53, 0 in between.
 private def placeOf : List u64 -> List u64 -> i64 ->{Diverge, Panic} i64 =

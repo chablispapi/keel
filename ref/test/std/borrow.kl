@@ -11,9 +11,9 @@ def lastLength : Array i64 -> i64 = \xs. let ys = xs in let zs = ys in array.len
 
 def lists : Array (List i64) ->{Panic, Diverge} List i64 = \xs. let ys = xs in array.get ys 1
 
-def total : List i64 ->{Diverge, Panic} i64 = \l. case l of { Nil -> 0 | Cons(x, rest) -> x + total (unbox rest) }
+def total : List i64 ->{Diverge, Panic} i64 = \l. case l of { Nil -> 0 | Cons(x, rest) -> x + total rest }
 
 main =
   let a = array.push (array.push (array.push array.empty 5) 6) 7 in
-  let b = array.push (array.push array.empty Nil) (Cons(40, box Cons(2, box Nil))) in
+  let b = array.push (array.push array.empty Nil) (Cons(40, Cons(2, Nil))) in
   lastRead a * 100 + lastLength a + total (lists b)
