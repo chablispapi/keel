@@ -1,0 +1,1 @@
+main = let Some(x) = Some(1) in x

@@ -1,7 +1,7 @@
 # Lighter syntax: proposal (draft, 2026-12-30)
 
-Status: nothing in the compiler yet. The grammar was prototyped in a scratch copy of `keelc`
-([Prototype](#prototype)).
+Status: step 1 is in the compiler and in `surface.md`; steps 2 and 3 are not. The grammar was
+prototyped in a scratch copy of `keelc` first ([Prototype](#prototype)).
 
 ## The problem
 

@@ -70,7 +70,8 @@ main = printInt (area (Rect(3, 4))); putc('\n'); 0
 ```
 
 - **Functions:** `\x y. e` is a λ, `f x y` an application, `let x = e in e` a binding,
-  `let (a, b, c) = t in e` takes a tuple apart, and `e1; e2` is sequencing. `if` always has an `else`.
+  and `e1; e2` is sequencing. `let` takes tuples and single constructors apart, nested:
+  `let ((a, b), P(c, _)) = t in e`. `if c then e` needs no `else` when `e` is a `Unit`.
 - **Effects:** they go in the arrow, `a ->{IO, Panic, Diverge} b`. The ones you'll use most:
   - `Panic`: checked arithmetic (`+ - *` panic on overflow), `/`, array indexing.
   - `Diverge`: recursion that isn't on a part of a parameter (a variable a `case` bound from
@@ -109,8 +110,8 @@ main = printInt (area (Rect(3, 4))); putc('\n'); 0
 - **Your own recursive data needs no `Box`:** `data Tree = Leaf | Node(Tree, i64, Tree)` builds
   with `Node(l, v, r)` and matches with `Node(l, v, r) -> sum l + v + sum r`; keelc adds the
   boxes. Only fields written with `Box` (like the prelude's `List`) need `box`/`unbox`.
-- **Records:** `record Point { x : i64 ; y : i64 }` (fields separated by `;`), built with
-  `Point { x = 1, y = 2 }` (by `,`), read with `p.x`, copied with `p { x = 3 }`, and still
+- **Records:** `record Point { x : i64, y : i64 }`, built with
+  `Point { x = 1, y = 2 }`, read with `p.x`, copied with `p { x = 3 }`, and still
   matched by position: `case p of { Point(a, b) -> … }`. `linear record` for resources.
 - **Printing:** `println "text"` and `print s` take an `Array u8`; `printInt n` (no newline),
   `putc('\n')`, `out(n)` (number plus newline). Numbers become text with `string.fromInt n`.
@@ -145,7 +146,9 @@ Each of these has tripped up someone who had the spec open:
 | `arena (\u. buildList 10)` | `arena: the result is a pointer` | return a number from it: `arena (\u. length (buildList 10))` |
 | a fallthrough nested pattern on `linear data` | `a linear value can't be matched twice` | cover every constructor at each level |
 | `if c then a else b; e` meaning `else (b; e)` | `;` binds looser than `if`, so `e` runs after either branch; often `expected Unit, got …` on the `then` branch | parenthesize the branch: `else (b; e)` |
-| `bitdata R : u8 { a @ 0, b @ 5 }` | parse error at the `,` | separate fields with `;`: `{ a @ 0 ; b @ 5 }` |
+| `if c then a; b else d` | `parse error: unexpected KwElse`: a `then` branch ends at `;` too | `if c then (a; b) else d` |
+| `if c then 5; e`, an `if` without `else` whose branch has a value | `expected Unit, got an integer` | give it an `else`, or make the branch a `Unit` |
+| `let Some(x) = e in …` | `this let pattern doesn't cover None; use case` | `case e of { Some(x) -> … \| None -> … }` |
 | `!Alloc` on an early arrow but not the last, as in `i64 ->{!Alloc} i64 -> i64` | `only its last parameter's arrow can be !Alloc` | put it on the last arrow too: `i64 ->{!Alloc} i64 ->{!Alloc} i64`, or only the last |
 | `swap (&mut x) (&mut x)`, `f (&mut x) (&x)` or `f (&mut x) x` | `[AliasConflict] x cannot be borrowed mutably twice in the same call` (or `… read while mutably borrowed …`) | borrow distinct places, or copy first: `let v = x in f (&mut x) v` |
 | `let g = swap (&mut x) in …` (fewer arguments than a borrowing def takes) | `[RefEscape] partial application of swap, which takes reference parameters` | give every argument in one call |
@@ -168,7 +171,7 @@ Each of these has tripped up someone who had the spec open:
 | `write8 p` with `p` a pair variable, in a `!Alloc` function | `… is !Alloc, but it uses p, which holds a heap block` | write the pair at the call, `write8(a, v)`: then the two words go in registers |
 | `p.x` on data | `can't tell the type before .x (got P); add a type annotation`. Ignore the hint: `.f` is for records, codata and bitdata, not data | declare it as a `record`, or match: `case p of { P(x, _) -> x }` |
 | `s.uses` on a `linear record` (or one with a linear field) | `Dropped: _ is linear but unused`: reading one field drops the others | take it apart: `case s of { Slot(t, n) -> … }`; `s { uses = 0 }` is fine when the replaced field isn't linear |
-| `Point { x = 1 ; y = 2 }` | `parse error: expecting }` | a record value separates fields with `,`: `Point { x = 1, y = 2 }` (the declaration uses `;`) |
+| `Point { x = 1 ; y = 2 }` | `parse error: expecting }` | a record value separates fields with `,`: `Point { x = 1, y = 2 }` (only a declaration also takes `;`) |
 | `Point { x = 1 }` for a record with more fields | `Point { … } has no field y; write every field` | write every field; to change some, update an existing one: `p { x = 1 }` |
 | `case "abc" of { Cons(c, rest) -> … }`, `append "a" "b"` or `length "abc"` | `expected List[?53], got Array[u8]`: a string is an `Array u8`, not a list | `bytes.toList "abc"` to match it, `string.concat "a" "b"`, `bytes.length "abc"` |
 | your own `def putBytes` (or `putc`) | `Unbound: println`: the prelude's printing is built on those names, so it leaves its versions out | name yours something else |

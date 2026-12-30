@@ -23,6 +23,10 @@ def ctl : i64 =
   var c = 3 in
   c := c + a;
   if a < b then c else if b < a then 0 else c
+def pats : i64 = let ((a, _), q.Node(l, (b, c), _)) = t in let (d, e, (f, g)) = u in let _ = d in a + b
+def unit : Unit = if a < b then c := 1; if a < b then if b < c then f a else g b; (if a then h c)
+record Pt { x : i64, y : i64, }
+bitdata Bits : u8 { lo @ 0, hi @ 1..7 }
 def cases : i64 =
   case t of { Leaf -> 0 | Node(l, x, r) -> x } +
   case t of { q.Leaf -> 0 | other -> 1 } +

@@ -126,12 +126,14 @@ private def qualUpper : List Token ->{Diverge, Panic} (Array u8, List Token) =
 -- Lists of things --------------------------------------------------------------------------
 
 -- let (a, b, c) = e: right-nested pairs, as Keel.Parser does.
-private def letTuple : Array u8 -> List (Array u8) -> Term -> Term -> Term =
-  \x ys e b. case ys of
-    { Cons(y, rest) -> case unbox rest of
-        { Nil -> ELetPair(x, y, box e, box b)
-        | more -> ELetPair(x, "tup%", box e, box (letTuple y more (EVar("tup%")) b)) }
-    | Nil -> ELet(x, box e, box b) }
+-- None if a part is itself a constructor or a tuple on the left: match takes those apart.
+private def letTuple : Pattern -> Term -> Term -> Option Term =
+  \p e b. case p of
+    { PPair(PVar(x), PVar(y)) -> Some(ELetPair(x, y, box e, box b))
+    | PPair(PVar(x), q) -> (case letTuple (unbox q) (EVar("tup%")) b of
+        { Some(t) -> Some(ELetPair(x, "tup%", box e, box t))
+        | None -> None })
+    | _ -> None }
 
 private def manyOf : forall a 'e. (List Token ->{Diverge, Panic} Bool) -> (List Token ->{'e} (a, List Token)) -> List Token ->{'e, Diverge, Panic} (List a, List Token) =
   \starts p ts.
@@ -149,12 +151,12 @@ private def inside : forall a 'e. (List Token ->{'e} (a, List Token)) -> Array u
     if symIs close ts then (Nil, next ts)
     else (let (xs, ts) = sepBy1 p sep ts in (xs, expect close ts))
 
--- In braces: p's each ended by ;, the last ; optional; then the closing brace.
+-- In braces: p's each ended by , or ;, the last one optional; then the closing brace.
 private def endBy : forall a 'e. (List Token ->{'e} (a, List Token)) -> List Token ->{'e, Diverge, Panic} (List a, List Token) =
   \p ts.
     if symIs "}" ts then (Nil, next ts)
     else (let (x, ts) = p ts in
-          if symIs ";" ts then (let (xs, ts) = endBy p (next ts) in (Cons(x, box xs), ts))
+          if symIs "," ts || symIs ";" ts then (let (xs, ts) = endBy p (next ts) in (Cons(x, box xs), ts))
           else (Cons(x, box Nil), expect "}" ts))
 
 -- Declarations ---------------------------------------------------------------------------
@@ -447,17 +449,16 @@ private def opExpr1 : List Token ->{Diverge, Panic} (Term, List Token) =
        let (b, ts) = expr (expect "." ts) in
        (foldr (\p body. let (x, t) = p in ELam(x, t, box body)) b ps, ts))
     else if kwIs "let" ts then
-      (if symIs "(" (next ts) then
-         (let (x, ts) = lower (next (next ts)) in
-          let (ys, ts) = sepBy1 lower "," (expect "," ts) in
-          let (e, ts) = expr (expect "=" (expect ")" ts)) in
-          let (b, ts) = expr (expectKw "in" ts) in
-          (letTuple x ys e b, ts))
-       else
-         (let (x, ts) = lower (next ts) in
-          let (e, ts) = expr (expect "=" ts) in
-          let (b, ts) = expr (expectKw "in" ts) in
-          (ELet(x, box e, box b), ts)))
+      (let (p, ts) = patternP (next ts) in
+       let (e, ts) = expr (expect "=" ts) in
+       let (b, ts) = expr (expectKw "in" ts) in
+       case p of
+         { PVar(x) -> (ELet(x, box e, box b), ts)
+         | _ -> case letTuple p e b of
+             { Some(t) -> (t, ts)
+             | None ->
+                 let (m, ts) = match (Cons("let%", box Nil)) (Cons((Cons(p, box Nil), b), box Nil)) None ts in
+                 (ELet("let%", box e, box m), ts) } })
     else if isWord "lock" ts && isIdent (next ts) then
       (let (c, ts) = lower (next ts) in
        let (e, ts) = expr (expectKw "in" ts) in
@@ -469,8 +470,8 @@ private def opExpr1 : List Token ->{Diverge, Panic} (Term, List Token) =
        (EVarIn(x, box e, box b), ts))
     else if kwIs "if" ts then
       (let (c, ts) = expr (next ts) in
-       let (a, ts) = expr (expectKw "then" ts) in
-       let (b, ts) = opExpr (expectKw "else" ts) in
+       let (a, ts) = opExpr (expectKw "then" ts) in
+       let (b, ts) = if kwIs "else" ts then opExpr (next ts) else (EUnit, ts) in
        (EIf(box c, box a, box b), ts))
     else if kwIs "handle" ts then
       (let (e, ts) = expr (next ts) in

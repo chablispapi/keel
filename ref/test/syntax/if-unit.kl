@@ -1,0 +1,16 @@
+-- if without else is if … else (); both branches end at ;.
+
+def describe : i64 ->{IO, Panic} Unit =
+  \n. if n < 0 then out(0 - n);
+      if n == 0 then (out(100); out(200));
+      -- else belongs to the nearest if
+      if n < 10 then if n < 5 then out(5) else out(10);
+      out(n)
+
+def bits : i64 ->{Panic} i64 =
+  \mask. var acc = 0 in
+    if mask land 1 != 0 then acc := acc + 1;
+    if mask land 4 != 0 then acc := acc + 4;
+    acc
+
+main = describe (-3); describe 0; describe 7; describe 12; bits 6 + bits 5

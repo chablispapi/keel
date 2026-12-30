@@ -1,0 +1,27 @@
+-- let takes any pattern that always matches: names, _, tuples and constructors, nested.
+
+data P = P(i64, (i64, i64))
+linear data Tok = Tok(i64)
+linear data Pair = Pair(Tok, i64)
+
+def spend : Tok -> i64 = \t. let Tok(n) = t in n
+
+-- Each linear part is consumed exactly once.
+def both : (Pair, Tok) ->{Panic} i64 =
+  \q. let (Pair(a, k), b) = q in spend a + k + spend b
+
+-- The bound value is evaluated once, and names may shadow outer ones, also in nested lets.
+def shadow : i64 ->{Panic} i64 =
+  \a. let ((a, b), c) = ((a + 1, a + 2), a + 3) in
+      let ((b, a), P(c, _)) = ((a, b), P(c, (0, 0))) in
+      a * 100 + b * 10 + c
+
+main =
+  let ((a, b), c) = ((1, 2), 3) in
+  let P(d, (_, e)) = P(4, (5, 6)) in
+  let (Tok(f), g) = (Tok(7), 8) in
+  out(a + b * 10 + c * 100);
+  out(d + e);
+  out(f + g);
+  out(both (Pair(Tok(1), 2), Tok(3)));
+  shadow 1

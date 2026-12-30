@@ -8,7 +8,7 @@ module Keel.Check (ErrKind (..), TypeError (..), Sig, atPos, buildSig, checkProg
 
 import Control.Monad (foldM, forM, forM_, unless, when)
 import Control.Applicative ((<|>))
-import Data.List (isPrefixOf, nub, sort)
+import Data.List (isPrefixOf, nub, sort, (\\))
 import Data.Map.Strict qualified as M
 import Data.Maybe (fromMaybe)
 import Data.Set qualified as S
@@ -739,6 +739,8 @@ infer s rec ctx tm = case tm of
         exact = sort listed == sort (map fst ctors)
         covered = length (nub listed) == length listed && all (`elem` map fst ctors) listed && length listed < length ctors
     case defaults of
+      [] | not exact, letPattern e, c : _ <- map fst ctors \\ listed ->
+        err NonExhaustive ("this let pattern doesn't cover " ++ c ++ "; use case")
       [] -> unless exact $ err NonExhaustive ("case must match each of " ++ show (map fst ctors) ++ " exactly once")
       [[]] | covered, [c | (c, _, _) <- alts] == listed ++ ["_"] -> pure ()
       _ -> err NonExhaustive ("case must match some of " ++ show (map fst ctors) ++ " once each, then one default _ for the rest")
@@ -862,6 +864,12 @@ infer s rec ctx tm = case tm of
     join2 a b =
       let both = S.intersection a b
        in if S.null both then pure (S.union a b) else err Duplicate (show (S.toList both) ++ " used twice")
+
+    -- let% and its fields are what a let pattern takes apart ("Keel.Parser"'s letE).
+    letPattern e = case stripAt e of
+      Unbox b -> letPattern b
+      Var x -> "let%" `isPrefixOf` x
+      _ -> False
 
     branches a b
       -- m% and its fields are a nested case's scrutinee ("Keel.Parser"'s match).

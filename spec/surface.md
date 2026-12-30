@@ -40,11 +40,11 @@ A file is a list of declarations followed by `main = expression`. Comments are `
 ```
 [linear] data List a = Nil | Cons(a, Box (List a))
 [linear] data Tree a = Leaf | Node(Tree a, a, Tree a)  -- recursive fields are boxed for you
-[linear] record Point a { x : a ; y : a }              -- one constructor, named fields
+[linear] record Point a { x : a, y : a }               -- one constructor, named fields
 codata Ord a { lt : a -> a -> Bool }
-bitdata LineStatus : u8 { thr_empty @ 5 ; parity @ 1..2 }
+bitdata LineStatus : u8 { thr_empty @ 5, parity @ 1..2 }
 type Altitude = u16 in 0 .. 50000   -- range type over an integer base type
-effect MMIO { read : i64 => i64 ; write : W => Unit }
+effect MMIO { read : i64 => i64, write : W => Unit }
 cell head : u32 = 0                 -- static state: one integer, or [u8; 64] for an array
 queue rx : [Rx; 16]                 -- messages from def interrupt to main (below)
 def name : type = expression        -- top-level definitions need a type
@@ -54,7 +54,8 @@ main = expression
 
 Capitalized names are types, constructors and effect labels; lowercase names are variables,
 type variables, operations and observations. `record`, `queue` and `test` are keywords only at
-the start of a declaration.
+the start of a declaration. The fields of a `record`, `codata`, `effect` or `bitdata` declaration
+are separated by `,` or `;`, and one may follow the last.
 
 **Recursive fields need no `Box`.** A data field that would store its own type inline (well-
 formedness rule 2, `InfiniteSize`) is put in a `Box` for you: `Node(Tree a, a, Tree a)` above
@@ -64,7 +65,7 @@ covers mutual recursion and recursion through a type argument (`Link(i64, Option
 the whole `Option Chain`). A field that says `Box` is left alone, so `List` and other code
 written with explicit boxes means the same as before. Box is free at run time (`spec/memory.md`).
 
-**Records.** `record R a { f : τ ; … }` declares `data R a = R(τ, …)` and names its fields.
+**Records.** `record R a { f : τ, … }` declares `data R a = R(τ, …)` and names its fields.
 `R { f = e, … }` builds one, with every field written once in any order and evaluated in the
 order written. `e.f` reads a field, and `e { f = v, … }` copies `e` with some fields replaced:
 `e` is evaluated first, then the values, then `e` is taken apart, so `p { x = p.x + 1 }` on a
@@ -154,8 +155,10 @@ integer before Keel Core (`test/assurance/ranges.kl`).
 | `\x y. e`, `\(x : i64). e`, `\&mut x. e` | λ (parameter types are inferred when possible) |
 | `f x y`, `f(&mut x)`, `f &x`, `swap (&mut a) (&mut b)` | application, borrows (several per call; a place borrowed `&mut` can't appear elsewhere in the same call) |
 | `let x = e in e`, `let (x, y) = e in e`, `let (x, y, z) = e in e` | let, tuple destructuring (`(a, b, c)` is `(a, (b, c))`) |
+| `let ((a, _), P(b, c)) = e in e'` | any pattern `case` takes except a literal, nested: `case e of { ((a, _), P(b, c)) -> e' }`. It must always match (`this let pattern doesn't cover None; use case`) |
 | `var x = e in e`, `x := e`, `e; e` | mutable local, assignment, sequencing |
-| `if c then a else b` | conditional |
+| `if c then a else b` | conditional. Both branches end at `;`: write `if c then (a; b) else d` |
+| `if c then a` | `if c then a else ()`, so `a` is a `Unit`; an `else` belongs to the nearest `if` |
 | `case e of { Nil -> a \| Cons(x, rest) -> b }` | pattern matching (a case on a `Box` is a case on its contents) |
 | `case t of { Node(l, x, r) -> x \| _ -> 0 }` | a last `_ -> e` (or `y -> e`, `y` being the scrutinee) covers the constructors not listed (one default branch in Keel Core; a body covering a single constructor becomes that constructor's branch) |
 | `case xs of { Cons(a, Cons(b, _)) -> a + b \| Cons(a, Nil) -> a \| _ -> 0 }`, `case (p, q) of { (Some(x), Some(y)) -> … \| _ -> 0 }` | nested patterns (constructors, pairs, variables and `_` inside each other): flat cases, each alternative falling through to the next when an inner pattern fails. A field pattern looks inside a `Box` field; a variable still binds the box. The scrutinee is tested again on fallthrough, so a fallthrough needs a non-linear value. Literal patterns stay at the top level |

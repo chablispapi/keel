@@ -1,0 +1,15 @@
+-- Declarations separate fields with , or ;, and either may end the list.
+
+record Point { x : i64, y : i64 }
+record Size { w : i64 ; h : i64, }
+codata Shift { up : i64 -> i64, down : i64 -> i64 }
+effect Sensor { sample : i64 => i64, reset : Unit => i64 }
+bitdata Status : u8 { ready @ 0, mode @ 1..2, error @ 7 }
+
+main =
+  let p = Point { x = 1, y = 2 } in
+  let s = cocase Shift { up -> \n. n +% 1 | down -> \n. n -% 1 } in
+  out(p.x +% p.y +% (Size { w = 10, h = 20 }).h);
+  out(s.up 5 +% s.down 5);
+  out(Status(0x85).mode as i64);
+  handle sample(3) +% reset() with Sensor { sample i -> i *% 10 | reset u -> 4 }

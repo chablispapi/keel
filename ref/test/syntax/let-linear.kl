@@ -1,0 +1,2 @@
+linear data Tok = Tok(i64)
+main = let ((t, n), _) = ((Tok(1), 2), 3) in n

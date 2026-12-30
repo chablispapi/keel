@@ -673,16 +673,18 @@ sepBy p sep close = do
     then pure []
     else sepBy1 p sep
 
-sepEndBy :: P a -> Sym -> Sym -> P [a]
-sepEndBy p sep close = go
+-- | A declaration's fields, each followed by @,@ or @;@ (optional after the last).
+declFields :: P a -> P [a]
+declFields p = braces go
   where
     go = do
       t <- peek
-      if tokKind t == TSym close
+      if tokKind t == TSym SBraceR
         then pure []
         else do
           x <- p
-          ok <- optSym sep
+          comma <- optSym SComma
+          ok <- if comma then pure True else optSym SSemi
           if ok then (x :) <$> go else pure [x]
 
 showTok :: TokKind -> String
@@ -881,7 +883,7 @@ decl = do
       (name, s) <- site upper
       expectSym SColon
       it <- intTy
-      fs <- braces (sepEndBy bitField SSemi SBraceR)
+      fs <- declFields bitField
       pure (Bitdata name it fs, [s])
     bitField = do
       f <- lower
@@ -943,7 +945,7 @@ decl = do
       _ <- advance -- "record"
       (name, s) <- site upper
       ps <- manyLower
-      fs <- braces (sepEndBy ((,) <$> lower <* expectSym SColon <*> ty) SSemi SBraceR)
+      fs <- declFields ((,) <$> lower <* expectSym SColon <*> ty)
       pure (Record lin name ps fs, [s])
     manyLower = do
       t <- peek
@@ -961,12 +963,12 @@ decl = do
       expectKw KwCodata
       (name, s) <- site upper
       ps <- manyLower
-      os <- braces (sepEndBy ((,) <$> site lower <* expectSym SColon <*> ty) SSemi SBraceR)
+      os <- declFields ((,) <$> site lower <* expectSym SColon <*> ty)
       pure (Codata name ps [(o, t) | ((o, _), t) <- os], s : [o | ((_, o), _) <- os])
     effectDecl = do
       expectKw KwEffect
       (name, s) <- site upper
-      ops <- braces (sepEndBy ((,,) <$> site lower <* expectSym SColon <*> ty <* expectSym SFatArrow <*> ty) SSemi SBraceR)
+      ops <- declFields ((,,) <$> site lower <* expectSym SColon <*> ty <* expectSym SFatArrow <*> ty)
       pure (Effect name [(o, a, b) | ((o, _), a, b) <- ops], s : [o | ((_, o), _, _) <- ops])
     defDecl = do
       expectKw KwDef
@@ -1230,21 +1232,20 @@ opExpr = located $ do
       if hasMut then (,TMut) <$> lower else (,TRef) <$> lower
     letE = do
       _ <- advance -- "let"
-      t <- peek
-      bind <- case tokKind t of
-        TSym SParenL -> Left <$> parens ((:) <$> lower <* expectSym SComma <*> sepBy1 lower SComma)
-        _ -> Right <$> lower
+      p <- patternP
       expectSym SEq
       e <- expr
       expectKw KwIn
       body <- expr
-      pure $ case bind of
-        Left xs -> letTuple xs e body
-        Right x -> Let x e body
+      case p of
+        PVar x -> pure (Let x e body)
+        _ | Just t <- letTuple p e body -> pure t
+          -- The name tells Keel.Check that a constructor missing here is a let's.
+          | otherwise -> Let "let%" e <$> match ["let%"] [([p], body)] Nothing
     -- let (a, b, c) = e: right-nested pairs, matching tuple expressions and types.
-    letTuple [x, y] e b = LetPair x y e b
-    letTuple (x : rest) e b = LetPair x "tup%" e (letTuple rest (Var "tup%") b)
-    letTuple _ _ _ = error "unreachable: let tuple with fewer than 2 names"
+    letTuple (PPair (PVar x) (PVar y)) e b = Just (LetPair x y e b)
+    letTuple (PPair (PVar x) q) e b = LetPair x "tup%" e <$> letTuple q (Var "tup%") b
+    letTuple _ _ _ = Nothing
     varE = do
       _ <- advance -- "var"
       x <- lower
@@ -1256,9 +1257,9 @@ opExpr = located $ do
       _ <- advance -- "if"
       c <- expr
       expectKw KwThen
-      a <- expr
-      expectKw KwElse
-      If c a <$> opExpr
+      a <- opExpr
+      hasElse <- optKw KwElse
+      If c a <$> if hasElse then opExpr else pure UnitLit
     handleE = do
       _ <- advance -- "handle"
       e <- expr

@@ -1,0 +1,1 @@
+main = if true then out(1); out(2) else out(3); 0

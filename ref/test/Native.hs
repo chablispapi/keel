@@ -330,6 +330,9 @@ exampleFiles =
   , ("test/syntax/records.kl", (Just "13", "17\n1\n2\n3\n12\n907\n3\n20\n"))
   , ("test/syntax/implicit-box.kl", (Just "0", "3\n30\n3\n1\n6\n2\n4\n"))
   , ("test/syntax/let-tuples.kl", (Just "55", "30\n6\n150\n10\n"))
+  , ("test/syntax/let-patterns.kl", (Just "324", "321\n10\n15\n6\n"))
+  , ("test/syntax/if-unit.kl", (Just "9", "3\n5\n-3\n100\n200\n5\n0\n10\n7\n12\n"))
+  , ("test/syntax/decl-commas.kl", (Just "34", "23\n10\n2\n"))
   , ("test/syntax/multi-arg.kl", (Just "48818", "15\n6\n5010\n97\n43690\n"))
   , ("test/syntax/con-space.kl", (Just "6", ""))
   , ("test/syntax/bool-eq.kl", (Just "(true, (false, (true, (false, true))))", ""))
@@ -399,6 +402,7 @@ moduleErrors =
   , ("test/modules/qual/prelude-ambiguous.kl", "prelude-ambiguous.kl:3:8: length is ambiguous: it is declared in std.array and in the prelude; write array.length or prelude.length")
   , ("test/modules/missing/main.kl", "test/modules/missing/main.kl:1:1: module nowhere not found")
   , ("test/syntax/nodefault.kl", "nodefault.kl:1:36: parse error")
+  , ("test/syntax/then-semi.kl", "then-semi.kl:1:36: parse error")
   ]
 
 -- | The language server's checks on the example project, with an unsaved edit to util.kl.
@@ -717,6 +721,9 @@ compileErrors =
   , ("test/par/par-arena.kl", "arena: par/parMap cannot run inside an arena")
   , ("test/syntax/nested-missing.kl", "case must match each of")
   , ("test/syntax/nested-linear.kl", "a linear value can't be matched twice")
+  , ("test/syntax/let-refutable.kl", "this let pattern doesn't cover None; use case")
+  , ("test/syntax/let-linear.kl", "t is linear but unused")
+  , ("test/syntax/if-not-unit.kl", "expected Unit, got an integer")
   ]
 
 checkCompileError :: (FilePath, String) -> IO [String]
