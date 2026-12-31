@@ -32,6 +32,7 @@ data KRhs
   | KRField KAtom Int
   | KRRel KAtom Int
   | KRHeader KAtom Bool
+  | KRSetField KAtom Int KAtom
   | KRPushHandler [(Int, KAtom)] Integer
   | KRPopHandler KAtom
   | KRPerform Int KAtom
@@ -210,6 +211,7 @@ normFun wide f =
       RChanSend tx v p -> KRChanSend <$> normAtom tx <*> normAtom v <*> pure p
       RChanClose tx -> KRChanClose <$> normAtom tx
       RChanRecv rx n s pl -> KRChanRecv <$> normAtom rx <*> pure n <*> pure s <*> pure pl
+      RSetField a i b -> (\a' b' -> KRSetField a' i b') <$> normAtom a <*> normAtom b
       RIndex a i el -> KRIndex <$> normAtom a <*> normAtom i <*> pure (kElem el)
       RJoin lo hi -> KRJoin <$> normAtom lo <*> normAtom hi
 
@@ -312,6 +314,7 @@ fold lp
       RChanSend {} -> r
       RChanClose {} -> r
       RChanRecv {} -> r
+      RSetField {} -> r
       RIndex {} -> r
       RJoin {} -> r
 

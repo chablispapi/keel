@@ -11,7 +11,7 @@
 --
 -- Every IR variable is bound once, and an array's length is fixed for the variable holding it,
 -- so a fact stays true wherever its variables are in scope.
-module Keel.Range (ranges) where
+module Keel.Range (ranges, stepLast) where
 
 import Control.Monad.Trans.State.Strict (State, modify', runState)
 import Data.IntMap.Strict qualified as IM
@@ -83,6 +83,40 @@ ranges lp =
           fromCmp (a, b) = [(a, b) | isP a || isP b, ok a, ok b] ++ [(b, a) | isP a || isP b, ok a, ok b]
           ok t = isP t || case t of K _ -> True; _ -> False
        in S.toList (S.fromList ([(K 0, V p) | p <- funParams f] ++ concatMap fromCmp cmps))
+
+-- | Compute a loop's next counter last. In @let j = i + 1 in … f j@, where the call is f's
+-- own and j becomes i, j moves to just before the call: i is then dead, so both share a
+-- register and the step is one instruction, with no copy. Only for steps that can't panic
+-- (after 'ranges'), which can move past anything that doesn't use them.
+stepLast :: LProg -> LProg
+stepLast lp = lp {lFuns = M.mapWithKey (\i f -> f {funBody = go i (funParams f) (funBody f)}) (lFuns lp)}
+  where
+    go i ps e = case e of
+      Bind t rhs@(RPrim (Arith Wrap op) _ (AVar p) k) rest
+        | op `elem` [Add, Sub], p `elem` ps, fixed k -> later i (elem (p, AVar t) . zip ps) t rhs (go i ps rest)
+      Bind x rhs rest -> Bind x rhs (go i ps rest)
+      BindIf x c a b rest -> BindIf x c (go i ps a) (go i ps b) (go i ps rest)
+      BindCase x s bs rest -> BindCase x s [(c, w, go i ps b) | (c, w, b) <- bs] (go i ps rest)
+      Dup v rest -> Dup v (go i ps rest)
+      Drop v m rest -> Drop v m (go i ps rest)
+      DropReuse v m t rest -> DropReuse v m t (go i ps rest)
+      Ret _ -> e
+      where
+        fixed a = case a of AVar v -> v `elem` ps; _ -> True
+    -- Bind t as late as possible, if every use of it is as the next p; else where it was.
+    later i next t rhs rest = fromMaybe (Bind t rhs rest) (sink rest)
+      where
+        sink e = case e of
+          Bind x call@(RCallKnown j as) (Ret (AVar y))
+            | x == y, i == j, next as -> Just (Bind t rhs (Bind x call (Ret (AVar y))))
+          Bind x r more | t `S.notMember` allVars (Bind x r (Ret (AInt 0))) -> Bind x r <$> sink more
+          BindIf x c a b (Ret (AVar y))
+            | x == y, c /= AVar t -> (\a' b' -> BindIf x c a' b' (Ret (AVar y))) <$> branch a <*> branch b
+          Dup v more -> Dup v <$> sink more
+          Drop v m more -> Drop v m <$> sink more
+          DropReuse v m tok more -> DropReuse v m tok <$> sink more
+          _ -> Nothing
+        branch e = if t `S.member` allVars e then sink e else Just e
 
 none :: Facts
 none = Facts M.empty M.empty [] [] M.empty

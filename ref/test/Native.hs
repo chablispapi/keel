@@ -304,6 +304,8 @@ exampleFiles =
   , ("test/memory/reuse-branches.kl", (Just "89829149613", ""))
   , ("test/memory/reuse-fast.kl", (Just "374", ""))
   , ("test/opt/capture.kl", (Just "10354", "10\n20\n30\n"))
+  , ("test/opt/loops.kl", (Just "([1, 2, 3, 4, 5, 6], ([0, 1, 2, 3, 4, 5], ([0, 2, 4, 6], ([0, 1, 2, 3, 4, 5], ([7, 0], ([[0, 1, 2, 3, 4, 5], [0, 1, 2, 3, 4, 5], [], []], ([0], ((1, 6), ([7, 255, 7], ([7, 7, -9], ([0, 6, 6], ([[6], [6, 6]], ([6, 5, 6], [6, 6, 6])))))))))))))", "4501500\n15\n30\n111\n70\n21\n759\n-756\n1\n-27\n"))
+  , ("test/opt/set-bounds.kl", (Nothing, "1\n"))
   , ("test/opt/handlers.kl", (Just "5", "70\n108\n101\n"))
   , ("test/opt/constant-calls.kl", (Just "60000", "1\n0\n1\n0\nhello\n1\n"))
   , ("test/opt/epilogue-sharing.kl", (Just "113", "5\n5\n"))
@@ -837,6 +839,7 @@ codegenInvariantChecks = do
   curriedRes <- loadModules "test/memory/curried-multi.kl"
   epilogueRes <- loadModules "test/opt/epilogue-sharing.kl"
   irqRes <- loadModules "test/firmware/interrupt.kl"
+  loopsRes <- loadModules "test/opt/loops.kl"
   let curriedFails = case curriedRes >>= either (Left . show) Right . inferProgram . fst >>= compileNative of
         Left e -> ["FAIL codegen invariants (curried-multi): " ++ e]
         Right asm ->
@@ -857,7 +860,12 @@ codegenInvariantChecks = do
         Left e -> ["FAIL codegen invariants (interrupt): " ++ e]
         Right asm ->
           ["FAIL codegen invariants: def interrupt was pruned" | not ("# interrupt\n" `isInfixOf` asm)]
-  pure (curriedFails ++ epilogueFails ++ movnFails ++ irqFails)
+      loopFails = case loopsRes >>= either (Left . show) Right . inferProgram . fst >>= compileNative of
+        Left e -> ["FAIL codegen invariants (loops): " ++ e]
+        Right asm ->
+          ["FAIL codegen invariants: " ++ f ++ " isn't a loop filling its list in place" | f <- ["inc", "bytesUp", "evens/2", "upto/2"], not (("// " ++ f ++ "/into\n") `isInfixOf` asm)]
+            ++ ["FAIL codegen invariants: expected both sums with < to be vectorized" | length (filter (== "\tldp q16, q17, [x13], #32") (lines asm)) /= 2]
+  pure (curriedFails ++ epilogueFails ++ movnFails ++ irqFails ++ loopFails)
   where
     unreachableKfs asm =
       let ls = lines asm
@@ -1225,7 +1233,7 @@ runCase dir debug i pc = case compiled of
         pure $
           [failMsg ("native " ++ show native ++ ", reference " ++ show reference) | native /= Just reference]
             ++ [failMsg ("leak: " ++ show stats) | code == ExitSuccess, fmap live stats /= Just 0]
-            ++ [failMsg "expected self-tail-call loop in assembly" | name == "tail calls run in constant stack", not ("_loop" `isInfixOf` asm)]
+            ++ [failMsg ("expected a loop, but " ++ f ++ " calls itself") | name == "tail calls run in constant stack", f <- selfCalls asm]
             ++ [ failMsg ("expected real heap allocation and recycling: " ++ show stats)
                | name == "memory is freed: heap recycling"
                , maybe True (\s -> allocs s == 0 || recycled s == 0 || freed s == 0) stats
@@ -1263,6 +1271,16 @@ parseStats err = case [l | l <- lines err, "keel-stats:" `isInfixOf` l] of
     readNum s = case reads s of
       [(n, "")] -> Just n
       _ -> Nothing
+
+-- | Functions in ARM64 assembly that call or jump to their own entry.
+selfCalls :: String -> [String]
+selfCalls = go "" . lines
+  where
+    go _ [] = []
+    go f (l : ls)
+      | "_" `isPrefixOf` l = go (takeWhile (/= ':') l) ls
+      | not (null f), l `elem` ["\tbl " ++ f, "\tb " ++ f] = f : go f ls
+      | otherwise = go f ls
 
 -- | (result line or Nothing for a panic, output text)
 type Run = (Maybe String, String)

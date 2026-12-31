@@ -1,0 +1,62 @@
+-- Loops the native back ends make: x :: f rest filled in place (Lower.holes), a counter stepped
+-- last (Range.stepLast), a loop's test repeated at its end, arraySet inline and reductions
+-- with <.
+
+-- The open word is the second, or the first when the element goes in the header (u8).
+def inc : List i64 ->{Panic} List i64 = \xs. case xs of { [] -> [] | x :: rest -> (x + 1) :: inc rest }
+def bytesUp : List u8 -> List u8 = \xs. case xs of { [] -> [] | x :: rest -> (x +% 1u8) :: bytesUp rest }
+
+-- A plain tail call among the others, and an end that isn't Nil.
+def evens : List i64 -> List i64 ->{Panic} List i64 =
+  \xs end. case xs of { [] -> end | x :: rest if x % 2 == 0 -> x :: evens rest end | _ :: rest -> evens rest end }
+
+def upto : i64 -> i64 ->{Panic, Diverge} List i64 = \i n. if i < n then i :: upto (i + 1) n else []
+
+-- Not loops: another cell around the call's, and a case on the call's result.
+def twice : List (List i64) -> List (List i64) = \xs. case xs of { [] -> [] | x :: rest -> x :: (x :: twice rest) }
+def last : List i64 -> i64 -> List i64 = \xs d. case xs of { [] -> [d] | x :: rest -> case last rest x of { [] -> [] | y :: more -> x :: more } }
+
+-- The open word at two places, so not a loop.
+data Zig = End | Zig(i64, Zig) | Zag(Zig, i64, i64)
+def zig : i64 ->{Panic, Diverge} Zig = \n. if n < 1 then End else if n % 2 == 0 then Zig(n, zig (n - 1)) else Zag(zig (n - 1), n, n)
+def zigSum : Zig ->{Panic} i64 = \z. case z of { End -> 0 | Zig(n, r) -> n + zigSum r | Zag(r, a, b) -> a + b + zigSum r }
+
+def total : List i64 -> i64 ->{Panic} i64 = \xs acc. case xs of { [] -> acc | x :: rest -> total rest (acc + x) }
+
+-- Both branches loop; the next counter is also used before the call, or by a closure.
+def collatz : i64 -> i64 ->{Panic, Diverge} i64 =
+  \n k. if n == 1 then k else if n % 2 == 0 then collatz (n / 2) (k + 1) else collatz (3 * n + 1) (k + 1)
+def gaps : i64 -> i64 -> i64 ->{Panic, Diverge} i64 = \i n acc. if i < n then (let j = i + 1 in gaps j n (acc + j * i)) else acc
+def adders : i64 -> i64 -> List (i64 -> i64) ->{Panic, Diverge} List (i64 -> i64) =
+  \i n fs. if i < n then (let j = i + 1 in adders j n ((\x. x +% j) :: fs)) else fs
+def swap : i64 -> i64 -> i64 ->{Panic, Diverge} (i64, i64) = \n a b. if n < 1 then (a, b) else swap (n - 1) b a
+
+def sumLt : Array i64 -> i64 -> i64 ->{Panic, Diverge} i64 =
+  \xs i acc. if i < arrayLength xs then sumLt xs (i + 1) (acc + arrayGet xs i) else acc
+def sum32 : Array i32 -> i64 -> i64 ->{Panic, Diverge} i64 =
+  \xs i acc. if i < arrayLength xs then sum32 xs (i + 1) (acc + (arrayGet xs i as i64)) else acc
+def fill : i64 -> i64 -> Array i64 ->{Panic, Diverge} Array i64 =
+  \i k xs. if i < arrayLength xs then fill (i + 1) k (arraySet xs i (i * k)) else xs
+
+-- Each way an array holds its elements; ys is shared, so setting it copies.
+def sets : i64 ->{Panic} (Array u8, (Array i32, (Array i64, (Array (List i64), (Array i64, Array i64))))) =
+  \n. let ys = arrayNew 3 n in
+      (arraySet (arrayNew 3 7u8) 1 255u8, (arraySet (arrayNew 3 7i32) 2 (-9i32), (arraySet (arrayNew 3 n) 0 0,
+        (arraySet (arrayNew 2 [n]) 1 [n, n], (arraySet ys 1 5, ys)))))
+
+def bytes : Unit -> Array u8 = \u. "abcdef"
+
+main =
+  let n = arrayLength (bytes ()) in
+  let xs = upto 0 n in
+  out(total (inc (upto 0 (n * 500))) 0);
+  out(total xs 0);
+  out(zigSum (zig n));
+  out(collatz 27 0);
+  out(gaps 0 n 0);
+  out(foldl (\a f. f a) 0 (adders 0 n []));
+  out(sumLt (fill 0 3 (arrayNew 23 0)) 0 0);
+  out(sumLt (fill 0 (-3) (arrayNew 23 0)) 2 0);
+  out(sumLt (fill 0 3 (arrayNew 23 0)) 40 1);
+  out(sum32 (arraySet (arrayNew 19 (-2i32)) 4 7i32) 1 0);
+  (inc xs, (xs, (evens xs [n], (evens [] xs, (bytesUp [n as u8, 255u8], (twice [xs, []], (last xs 9, (swap 3 n 1, sets n))))))))

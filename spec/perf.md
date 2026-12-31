@@ -367,6 +367,23 @@ On `selfhost/repl.kl`, `__text` shrank from 1,591,900 to 706,860 bytes (−55.6%
   - `selfhost/repl.kl`: `keelc -O1` 1,654.6 ms, `keelc -O0` 1,017.9 ms, **`keelc2-stage1` 365.5 ms (320.1 ms `.o`, 4.53× / 2.78×)**, **`keelc2-stage2` 593.1 ms (548.5 ms `.o`, 2.79× / 1.72×)**
   - `selfhost/keelc2.kl`: `keelc -O1` 2,938.3 ms, `keelc -O0` 1,470.2 ms, **`keelc2-stage1` 561.8 ms (521.7 ms `.o`, 5.23× / 2.62×)**, **`keelc2-stage2` 958.7 ms (916.0 ms `.o`, 3.06× / 1.53×)** (stage breakdown for stage-1 on `keelc2.kl`: load 93 ms, check 130 ms, mono 17 ms, lower 137 ms, codegen 96 ms, macho 33 ms).
 
+**Loops** (2026-12-31), after comparing the machine code with rustc's on six small programs:
+- **`x :: f rest` is a loop** (`Lower.holes`, every back end; `memory.md`): no call or stack per
+  element.
+- **A loop's test is repeated at its end** (`loopTest`, AArch64), so a step takes one jump instead
+  of two, for `if` and two-way `case`.
+- **The next counter is computed last** (`Range.stepLast`, every back end), when the step can't
+  overflow, so it shares the counter's register instead of being copied into it.
+- **`arraySet` is inline** (AArch64) for a unique array whose elements aren't pointers; it called
+  the runtime for each write.
+- **Reductions with `i < arrayLength xs`** are vectorized as those with `i == arrayLength xs` were
+  (AArch64 and x86-64).
+
+Apple M1, A/B interleaved, median of 9, ms: `loop` 210 → 108, `sort` 127 → 35, `map` 17.2 → 7.6,
+`closure` 17.3 → 8.1, `churn` 14.3 → 9.3, `fib` unchanged. The self-hosted checker gains 4%; the
+parser, interpreter and REPL are within 1%, and their binaries at most 3.5% larger. The self-hosted
+compiler (`selfhost/codegen.kl`) doesn't have these yet.
+
 ## Not done from the M4 roadmap
 
 SSA form and direct ELF writers for RISC-V/x86-64 (`clang` and `ld.lld` still assemble and link those targets; macOS AArch64 non-debug builds now use `Keel.MachO` + `cc` linking).

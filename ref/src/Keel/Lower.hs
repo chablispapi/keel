@@ -13,7 +13,7 @@
 -- block's layout (which constructor, how many words, which are pointers) in its low half, and
 -- a data block's first narrow field (an integer of at most 32 bits, or a Bool) in its high
 -- half (spec/memory.md). @Box@ is the identity, since data is already behind a pointer.
-module Keel.Lower (Atom (..), Rhs (..), Expr (..), Fun (..), LProg (..), lower, isPtr, enumsOf, enumTy, wideAt, physical, packedBit, packedFrom, reachableFuns, closureRefs, subExprs, usesParallel, layoutBits, layoutMask, countShift, countUnit, countMaskMT, countMaskST, countBitsMT, countBitsST, immortalShifted, arrayLayout, fieldLayouts, maxLayouts, numLargeBins, optionLayouts, conNumbers, dataLayoutKey, Elem (..), elemKind, elemOf) where
+module Keel.Lower (Atom (..), Rhs (..), Expr (..), Fun (..), LProg (..), lower, isPtr, enumsOf, enumTy, wideAt, physical, packedBit, packedFrom, reachableFuns, closureRefs, subExprs, usesParallel, layoutBits, layoutMask, countShift, countUnit, countMaskMT, countMaskST, countBitsMT, countBitsST, immortalShifted, arrayLayout, fieldLayouts, maxLayouts, numLargeBins, optionLayouts, conNumbers, allVars, dataLayoutKey, Elem (..), elemKind, elemOf) where
 
 import Control.Applicative ((<|>))
 import Control.Monad (foldM, forM, forM_, unless, when)
@@ -89,6 +89,7 @@ data Rhs
   | RAllocAt String Integer (Maybe Atom) [Atom] -- ^ the same, reusing a token's block if it has one
   | RField Atom Int                     -- ^ read word i of a block (borrowed)
   | RRel Atom Int                       -- ^ read the pointer in 4-byte slot i of a packed block (borrowed)
+  | RSetField Atom Int Atom             -- ^ fill word i of a block 'holes' left open (borrows it), giving 0
   | RHeader Atom Bool                   -- ^ read the field in a block's header (signed or not)
   | RPushHandler [(Int, Atom)] Integer  -- ^ push a handler frame (of this layout): (operation number, clause closure)
   | RPopHandler Atom                    -- ^ pop (and drop) the frame
@@ -461,7 +462,7 @@ lower word (Program userDecls0 main0) = do
       sigs = borrowSigs blockWords ptrs funs1 statics1 mainF1
   let counted sig f = let f' = refcount blockWords ptrs sigs sig f in f' {funBody = fuseFields (funBody f')}
       funs2 = M.fromAscList (parMapChunks (\(_, f) -> funBody f `seq` ()) (\(i, f) -> let f' = counted (M.lookup i sigs) f in funBody f' `seq` (i, f')) (M.toAscList funs1))
-  pure (LProg funs2 statics1 (counted Nothing mainF1) (lsLocs s) (lsLayouts s) consts1 (lsWide s))
+  pure (LProg (holes (lsLayouts s) funs2) statics1 (counted Nothing mainF1) (lsLocs s) (lsLayouts s) consts1 (lsWide s))
   where
     isLam e = case e of
       Lam {} -> True
@@ -568,6 +569,7 @@ pruneIR funs statics mainF consts = (funs', statics', mainF', consts')
       RField a i -> RField (remapAtom a) i
       RRel a i -> RRel (remapAtom a) i
       RHeader a s -> RHeader (remapAtom a) s
+      RSetField a i b -> RSetField (remapAtom a) i (remapAtom b)
       RPushHandler cs lid -> RPushHandler [(o, remapAtom a) | (o, a) <- cs] lid
       RPopHandler a -> RPopHandler (remapAtom a)
       RPerform op a -> RPerform op (remapAtom a)
@@ -1081,6 +1083,81 @@ freeVars tm = case tm of
 -- the call, and inside it they are like variables live after a branch (@keep@): never dropped,
 -- duplicated if consumed. A field read from such a variable is borrowed the same way.
 -- | Pointer-free-variable annotated expression for O(N) refcounting.
+-- | Tail recursion modulo cons: a function that puts its own call's result straight into the
+-- block it returns, @x :: f rest@, becomes a loop. The block is allocated first, with that
+-- word open, and a copy of the function, @f/into@, takes it as one more parameter: it stores
+-- its result there and returns nothing, so its own such calls are tail calls. The function
+-- itself does the first step and returns the block. Runs after reference counting: the open
+-- word is never read before it is filled, and a panic ends the program.
+--
+-- Only when nothing comes between the call and the allocation, and all of the function's open
+-- words have the same index (the callee fills word k of whatever block it gets).
+-- ponytail: not for packed layouts (two or more pointers, so trees), whose words are offsets.
+holes :: M.Map (Integer, Int, Integer) Integer -> M.Map Int Fun -> M.Map Int Fun
+holes layouts funs = M.union (M.fromList (concat [[(i, f'), (n, g)] | (n, (i, f, k)) <- zip [next ..] able, let (f', g) = divide n i f k])) funs
+  where
+    next = maybe 0 ((+ 1) . fst) (M.lookupMax funs)
+    able =
+      [ (i, f, k)
+      | (i, f) <- M.toList funs
+      , null (funEnv f)
+      , not (funDropsSelf f)
+      , length (funParams f) <= 6 -- the registers for arguments are seven
+      , k : ks <- [sites i (funBody f)]
+      , all (== k) ks
+      ]
+    packed = S.fromList [lid | ((_, n, bm), lid) <- M.toList layouts, isJust (packedFrom bm n)]
+    -- The arguments of the call, the open word and the allocation with it open.
+    site i e = case e of
+      Bind t (RCallKnown j as) (Bind c rhs (Ret (AVar c')))
+        | i == j, c == c', Just (lid, ws, make) <- allocation rhs, lid `S.notMember` packed
+        , [k] <- [n | (n, a) <- zip [0 :: Int ..] ws, a == AVar t] ->
+            Just (as, k, c, make [if a == AVar t then AInt 0 else a | a <- ws])
+      _ -> Nothing
+    allocation rhs = case rhs of
+      RAlloc lid h ws -> Just (lid, ws, RAlloc lid h)
+      RAllocAt tok lid h ws -> Just (lid, ws, RAllocAt tok lid h)
+      _ -> Nothing
+    sites i e | Just (_, k, _, _) <- site i e = [k]
+    sites i e = case e of
+      Ret _ -> []
+      Bind _ _ rest -> sites i rest
+      BindIf x _ a b (Ret (AVar y)) | x == y -> sites i a ++ sites i b
+      BindIf _ _ _ _ rest -> sites i rest
+      BindCase x _ bs (Ret (AVar y)) | x == y -> concat [sites i b | (_, _, b) <- bs]
+      BindCase _ _ _ rest -> sites i rest
+      Dup _ rest -> sites i rest
+      Drop _ _ rest -> sites i rest
+      DropReuse _ _ _ rest -> sites i rest
+    divide n i f k =
+      ( f {funBody = inTail first (funBody f)}
+      , f {funName = funName f ++ "/into", funParams = funParams f ++ [dst], funBody = inTail next' (funBody f)}
+      )
+      where
+        dst = "%dst"
+        first e = (\(as, _, c, alloc) -> Bind c alloc (Bind "%filled" (RCallKnown n (as ++ [AVar c])) (Ret (AVar c)))) <$> site i e
+        next' e = case (site i e, e) of
+          (Just (as, _, c, alloc), _) -> Just (Bind c alloc (fill (AVar c) (loop (as ++ [AVar c]))))
+          (_, Bind x (RCallKnown j as) (Ret (AVar y))) | x == y, i == j -> Just (loop (as ++ [AVar dst]))
+          (_, Ret a) -> Just (fill a (Ret (AInt 0)))
+          _ -> Nothing
+        loop as = Bind "%filled" (RCallKnown n as) (Ret (AVar "%filled"))
+        fill a = Bind "%stored" (RSetField (AVar dst) k a)
+    -- Rewrite the expressions in tail position that @f@ knows.
+    inTail f = go
+      where
+        go e | Just e' <- f e = e'
+        go e = case e of
+          Ret _ -> e
+          Bind x rhs rest -> Bind x rhs (go rest)
+          BindIf x c a b (Ret (AVar y)) | x == y -> BindIf x c (go a) (go b) (Ret (AVar y))
+          BindIf x c a b rest -> BindIf x c a b (go rest)
+          BindCase x s bs (Ret (AVar y)) | x == y -> BindCase x s [(t, w, go b) | (t, w, b) <- bs] (Ret (AVar y))
+          BindCase x s bs rest -> BindCase x s bs (go rest)
+          Dup v rest -> Dup v (go rest)
+          Drop v m rest -> Drop v m (go rest)
+          DropReuse v m t rest -> DropReuse v m t (go rest)
+
 data AExpr
   = ARet !Atom !(S.Set String)
   | ABind !String !Rhs AExpr !(S.Set String)
@@ -1382,6 +1459,7 @@ rhsAtoms rhs = case rhs of
   RField a _ -> [a]
   RRel a _ -> [a]
   RHeader a _ -> [a]
+  RSetField a _ b -> [a, b]
   RPushHandler cs _ -> map snd cs
   RPopHandler a -> [a]
   RPerform _ a -> [a]

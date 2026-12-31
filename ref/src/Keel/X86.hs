@@ -742,6 +742,11 @@ rhsCode slots rhs = case rhs of
     ins ("movsxd r10, " ++ mem32 "r11" (4 * i))
     ins "lea rax, [r11 + r10*8]"
   RHeader a sgn -> atom slots "r11" a >> ins (narrowLoad sgn "rax" ++ mem32 "r11" (-4))
+  RSetField a i b -> do
+    atom slots "r11" a
+    atom slots "r10" b
+    ins ("mov " ++ mem "r11" (8 * i) ++ ", r10")
+    li "rax" 0
   RPushHandler cs lid -> do
     alloc (2 + 2 * length cs) lid
     par <- gets gsPar

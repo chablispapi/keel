@@ -145,6 +145,11 @@ case xs of Cons(x, rest) -> Cons(f x, map f rest)
   new cell = alloc_at(tok, Cons)  in place when tok ≠ 0, otherwise a fresh allocation
 ```
 
+When, as here, the call's result goes straight into the new cell and the cell is returned, the
+call becomes a jump (`Lower.holes`; tail recursion modulo cons): the cell is allocated first with
+that word open, and a second copy of the function, `map/into`, fills it. So `x :: f rest` takes
+constant stack. Not for blocks with two or more pointers (trees), whose words are packed.
+
 With a unique list, `map` rewrites every cell in place: `examples/reuse.kl` maps a 1,000-element
 list 1,000 times with about 1,000 fresh allocations and 1,001,000 in-place updates. With a shared
 list the same code allocates, so the shared copy is never changed. This is how pure code gets

@@ -783,6 +783,12 @@ rhsCode slots rhs = case rhs of
     alloc (length as) lid
     line (lDone ++ ":")
     fields lid h as
+  RSetField a i b -> do
+    atom slots "t0" a
+    atom slots "t1" b
+    w <- wordSize
+    ins ("sd t1, " ++ show (w * i) ++ "(t0)")
+    ins "li a0, 0"
   RField a i -> do
     atom slots "t0" a
     w <- wordSize

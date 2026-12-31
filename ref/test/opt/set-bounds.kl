@@ -1,0 +1,3 @@
+-- arraySet inline still checks the index, and in the order written: 1 is printed first.
+def set : Array i64 -> i64 ->{Panic} Array i64 = \xs i. arraySet xs i 1
+main = let xs = arrayNew 4 0 in out(arrayGet (set xs 3) 3); arrayGet (set xs (0 - arrayLength xs)) 0

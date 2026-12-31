@@ -14,7 +14,7 @@ module Keel.AArch64 (compileNative, constData, compileNativeWith, compileNativeW
 
 import Control.Monad (forM_, unless, when)
 import Control.Monad.Trans.State.Strict (State, execState, gets, modify')
-import Data.Bits (shiftL, shiftR, (.&.), (.|.))
+import Data.Bits (shiftL, shiftR, xor, (.&.), (.|.))
 import Data.Char (isAlphaNum)
 import Data.Int (Int32)
 import Data.IntMap.Strict qualified as IM
@@ -22,7 +22,7 @@ import Data.List (elemIndex, isPrefixOf, isSuffixOf, nub, sortOn)
 import Data.ByteString qualified as B
 import Data.Map.Strict qualified as M
 import Data.Set qualified as S
-import Data.Maybe (fromMaybe, listToMaybe)
+import Data.Maybe (fromMaybe, isNothing, listToMaybe)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Word (Word16, Word64, Word8)
@@ -35,7 +35,7 @@ import Keel.MachO (assembleMachOItems)
 import Keel.Par (parMapChunks)
 import Keel.ParRuntime (ParAsm (..), ctxSize, emitParRuntime, maxWorkers)
 import Keel.Runtime qualified as R
-import Keel.Range (ranges)
+import Keel.Range (ranges, stepLast)
 import Keel.Mono (compileFromMono, typecheck)
 import Keel.Opt (foldConstants)
 import Keel.Syntax
@@ -90,11 +90,11 @@ prepareMonoAt :: Int -> Bool -> Program -> Ty -> Either String ([Decl], Ty, LPro
 prepareMonoAt word debug = prepareMonoOpts word debug True
 
 -- | Target-independent lowering with explicit @opt@ control (@-O0@ skips constant folding,
--- range analysis, and identical code folding).
+-- range analysis and what builds on it, and identical code folding).
 prepareMonoOpts :: Int -> Bool -> Bool -> Program -> Ty -> Either String ([Decl], Ty, LProg)
 prepareMonoOpts word debug opt checked t = do
   let mono = (if opt then foldConstants else id) (resolveWord word checked)
-  lp <- (if not opt then id else (if debug then id else fold) . ranges) <$> lower word mono
+  lp <- (if not opt then id else (if debug then id else fold) . stepLast . ranges) <$> lower word mono
   let Program decls _ = mono
   pure (optionDecl : decls, resolveTyWord word t, lp)
 
@@ -124,6 +124,7 @@ data GS = GS
   , gsLayouts :: !(M.Map (Integer, Int, Integer) Integer)
   , gsLayoutIdx :: !LayoutIndex
   , gsStubs :: !(M.Map String String)
+  , gsCold :: [G ()] -- ^ rarely taken paths, emitted after the function (last first)
   , gsPar :: !Bool
   }
 
@@ -187,7 +188,7 @@ emitProgramLines reuse decls mainTy lp = map renderAsmItem (emitProgramItems reu
 
 emitProgramItems :: Bool -> [Decl] -> Ty -> LProg -> [AsmItem]
 emitProgramItems reuse decls mainTy lp@(LProg funs statics mainF locs layouts consts _) =
-  pruneRuntimeItems (reverse (gsItems (execState gen (GS 0 "Lk" [] M.empty rows funNullary layouts lIdx M.empty par))))
+  pruneRuntimeItems (reverse (gsItems (execState gen (GS 0 "Lk" [] M.empty rows funNullary layouts lIdx M.empty [] par))))
   where
     lIdx = layoutIndex layouts
     par = usesParallel lp
@@ -201,7 +202,7 @@ emitProgramItems reuse decls mainTy lp@(LProg funs statics mainF locs layouts co
       parMapChunks
         (\(its, ns) -> forceItems its `seq` S.size ns `seq` ())
         (\(i, f) ->
-          let st = execState (withStubs (emitFun reuse ("_kf_" ++ show i) f)) (GS 0 ("Lk" ++ show i ++ "_") [] M.empty rows S.empty layouts lIdx M.empty par)
+          let st = execState (withStubs (emitFun reuse ("_kf_" ++ show i) f)) (GS 0 ("Lk" ++ show i ++ "_") [] M.empty rows S.empty layouts lIdx M.empty [] par)
            in (gsItems st, gsNullary st))
         (M.toAscList funs)
     funNullary = S.unions (map snd funEmitted)
@@ -486,8 +487,10 @@ toALoc (InSlot i) = ASlot i
 -- fLoop: the function's own label, when a call to itself in tail position can jump back to
 -- where the arguments are stored instead of leaving and re-entering the frame.
 -- fRetLabel: shared return epilogue label when the function has multiple tail returns.
+-- fAgain: the loop's test, to repeat at a jump back ('loopTest'), given whether the jump is in
+-- the test's first branch (fInThen).
 -- fUses: how often each variable occurs (a comparison used once, by an if, becomes a branch).
-data Slots = Slots {fLocs :: !(M.Map String ALoc), fSaved :: ![(Reg, Int)], fLoop :: !(Maybe String), fRetLabel :: !(Maybe String), fUses :: !(M.Map String Int), fParams :: ![String], fFullReuse :: !(S.Set String)}
+data Slots = Slots {fLocs :: !(M.Map String ALoc), fSaved :: ![(Reg, Int)], fLoop :: !(Maybe String), fRetLabel :: !(Maybe String), fUses :: !(M.Map String Int), fParams :: ![String], fFullReuse :: !(S.Set String), fAgain :: !(Maybe (Bool -> G ())), fInThen :: !Bool}
 
 -- | Count non-tail-call return sites in tail position of an expression (for shared epilogues).
 tailRetCount :: Expr -> Int
@@ -546,7 +549,7 @@ emitFun reuse lbl f@(Fun name params base env envPtrs dropsSelf body) = do
           isSelfLoop (Bind x (RCallKnown i _) (Ret (AVar y))) = x == y && loopLbl == Just ("_kf_" ++ show i)
           isSelfLoop _ = False
       retLbl = if tailRetCount body >= 2 then Just ("L" ++ lbl ++ "_ret") else Nothing
-      slots = Slots locs saved loopLbl retLbl (M.fromListWith (+) [(v, 1) | v <- uses body]) params (if reuse then fullFieldReuse layouts body else S.empty)
+      slots = Slots locs saved loopLbl retLbl (M.fromListWith (+) [(v, 1) | v <- uses body]) params (if reuse then fullFieldReuse layouts body else S.empty) Nothing True
       needBounds = not (M.null rows) || lbl == "_kf_main"
   emitItem (AAlign 2)
   emitItem (ALabelComment lbl name)
@@ -564,11 +567,12 @@ emitFun reuse lbl f@(Fun name params base env envPtrs dropsSelf body) = do
     storeR slots 9 v
   forM_ (zip [1 :: Reg ..] params) $ \(r, p) -> storeR slots r p
   forM_ (fLoop slots >> reduction lbl f) (vectorLoop slots)
-  when hasSelfLoop $ emitLabel ("L" ++ lbl ++ "_loop")
+  rotated <- if hasSelfLoop then loopTest slots body else pure Nothing
+  when (hasSelfLoop && isNothing rotated) $ emitLabel ("L" ++ lbl ++ "_loop")
   -- Own the captured pointers, then release the block (x0 is still the block: dup uses x16/x17).
   forM_ envPtrs $ \v -> dup slots v
   when dropsSelf $ inst (ABl "_keel_drop")
-  expr slots Nothing body
+  fromMaybe (expr slots Nothing body) rotated
   forM_ retLbl $ \rl -> do
     emitLabel rl
     leave slots
@@ -628,6 +632,7 @@ rhsVars rhs = case rhs of
   RField a _ -> av a
   RRel a _ -> av a
   RHeader a _ -> av a
+  RSetField a _ b -> av a ++ av b
   RPushHandler cs _ -> concatMap (av . snd) cs
   RPopHandler a -> av a
   RPerform _ a -> av a
@@ -836,10 +841,13 @@ jumpIf cond regs target = do
   l <- stubTarget target
   ins (cond ++ " " ++ concatMap (++ ", ") regs ++ l)
 
--- | Emit code, then the panic stubs its branches use (see jumpIf).
+-- | Emit code, then its cold paths and the panic stubs its branches use (see jumpIf).
 withStubs :: G () -> G ()
 withStubs g = do
   g
+  cold <- gets gsCold
+  modify' (\st -> st {gsCold = []})
+  sequence_ (reverse cold)
   stubs <- gets gsStubs
   forM_ (M.toList stubs) $ \(target, l) -> emitLabel l >> inst (AB target)
   modify' (\st -> st {gsStubs = M.empty})
@@ -878,6 +886,75 @@ emitReturn slots = case fRetLabel slots of
   Just rl -> inst (AB rl)
   Nothing -> leave slots >> inst ARet
 
+-- | A loop whose body starts with a test, @if@ or a two-way @case@ after at most four cheap
+-- bindings: the test is repeated at each jump back, which then goes straight to the branch it
+-- chooses, so a step takes one jump instead of two (the one back to the test, and the test's
+-- own). Gives the code for the body.
+loopTest :: Slots -> Expr -> G (Maybe (G ()))
+loopTest slots body = case split (4 :: Int) body of
+  Just (binds, Bind _ (RPrim op it a b) (BindIf _ _ e1 e2 _)) -> do
+    let test = compareAtoms slots a b
+        yes = if op == Eq then cEQ else if signed it then cLT else cLO
+    Just <$> rotate binds test yes e1 e2
+  Just (binds, BindCase _ s [(tag, _, e1), (_, _, e2)] _) -> do
+    let test = do
+          rs <- operandR slots 9 s
+          inst (ALdrImm 1 9 rs (-8))
+          inst (ALogicImm False 0 9 9 (fromIntegral layoutMask))
+          inst (ACmpImm True False 9 (fromIntegral tag))
+    Just <$> rotate binds test cEQ e1 e2
+  _ -> pure Nothing
+  where
+    split n e = case e of
+      Bind c (RPrim op _ _ _) (BindIf x (AVar c') _ _ (Ret (AVar y)))
+        | c == c', x == y, op `elem` [Eq, Lt], M.lookup c (fUses slots) == Just 2 -> Just ([], e)
+      BindCase x _ [_, _] (Ret (AVar y)) | x == y -> Just ([], e)
+      Bind x rhs rest | n > 0, cheap rhs -> (\(bs, t) -> ((x, rhs) : bs, t)) <$> split (n - 1) rest
+      _ -> Nothing
+    cheap rhs = case rhs of
+      RAtom _ -> True
+      RField _ _ -> True
+      RHeader _ _ -> True
+      RConv _ _ -> True
+      RIndex {} -> True
+      RArray ALength _ _ -> True
+      RPrim (Bits _) _ _ _ -> True
+      RPrim (Arith Wrap _) _ _ _ -> True
+      _ -> False
+    rotate binds test yes e1 e2 = do
+      l1 <- newLabel
+      l2 <- newLabel
+      let run :: G ()
+          run = forM_ binds (\(x, rhs) -> bindTo slots x rhs) >> test
+          no = yes `xor` 1 -- the opposite condition
+          again inThen
+            | inThen = run >> inst (ABCond yes l1) >> inst (AB l2)
+            | otherwise = run >> inst (ABCond no l2) >> inst (AB l1)
+      pure $ do
+        run
+        inst (ABCond no l2)
+        emitLabel l1
+        expr slots {fAgain = Just again, fInThen = True} Nothing e1
+        emitLabel l2
+        expr slots {fAgain = Just again, fInThen = False} Nothing e2
+
+-- | Set the flags to a compared with b.
+compareAtoms :: Slots -> Atom -> Atom -> G ()
+compareAtoms slots a b = do
+  (ra, rb) <- operandsR slots a b
+  case rb of
+    OpImm v -> inst (ACmpImm True False ra v)
+    OpReg r -> inst (ACmpReg True ra r 0 0)
+
+-- | Compute a right-hand side into the variable's place.
+bindTo :: Slots -> String -> Rhs -> G ()
+bindTo slots x rhs = do
+  loc x
+  let d = destOfR slots x
+  direct <- rhsInto slots d rhs
+  unless direct (rhsCode slots rhs)
+  when (not direct || d == 0) $ storeR slots 0 x
+
 -- | @join@ is Nothing in tail position (return), or the slot and label a branch delivers to.
 expr :: Slots -> Maybe (String, String) -> Expr -> G ()
 expr slots join e = case e of
@@ -905,19 +982,10 @@ expr slots join e = case e of
   -- A comparison used only by the if after it: compare and branch, no 0/1 value.
   Bind c (RPrim op it a b) (BindIf x (AVar c') ea eb rest)
     | c == c', op `elem` [Eq, Lt], M.lookup c (fUses slots) == Just 2 -> do
-        (ra, rb) <- operandsR slots a b
-        case rb of
-          OpImm v -> inst (ACmpImm True False ra v)
-          OpReg r -> inst (ACmpReg True ra r 0 0)
+        compareAtoms slots a b
         let otherwise' = if op == Eq then cNE else if signed it then cGE else cHS
         ifThen x (inst . ABCond otherwise') ea eb rest
-  Bind x rhs rest -> do
-    loc x
-    let d = destOfR slots x
-    direct <- rhsInto slots d rhs
-    unless direct (rhsCode slots rhs)
-    when (not direct || d == 0) $ storeR slots 0 x
-    expr slots join rest
+  Bind x rhs rest -> bindTo slots x rhs >> expr slots join rest
   BindIf x c a b rest -> do
     rc <- operandR slots 9 c
     ifThen x (inst . ACbz True False rc) a b rest
@@ -1014,7 +1082,9 @@ expr slots join e = case e of
       RCallKnown i as
         | fLoop slots == Just ("_kf_" ++ show i) -> Just $ do
             moves slots [(fLocs slots M.! p, a) | (p, a) <- zip (fParams slots) as]
-            inst (AB ("L_kf_" ++ show i ++ "_loop"))
+            case fAgain slots of
+              Just again -> again (fInThen slots)
+              Nothing -> inst (AB ("L_kf_" ++ show i ++ "_loop"))
         | otherwise -> Just $ do
             args as
             leave slots
@@ -1033,7 +1103,7 @@ expr slots join e = case e of
 --
 -- > f … xs … i … acc … = if i == length xs then acc else f … xs … (i + 1) … (acc + e) …
 --
--- where e is computed from @get xs i@ (unchecked: "Keel.Range" proved the index in bounds), the
+-- (or @if i < length xs then f … else acc@), where e is computed from @get xs i@ (unchecked: "Keel.Range" proved the index in bounds), the
 -- parameters passed on unchanged, and constants, by 64-bit @land lor lxor +% -%@ and
 -- conversions to 64 bits (an @i32@ element's @as i64@).
 data Reduction = Reduction
@@ -1046,9 +1116,9 @@ data Reduction = Reduction
 
 reduction :: String -> Fun -> Maybe Reduction
 reduction lbl (Fun _ params _ [] _ False body) = case body of
-  Bind l (RArray ALength _ [AVar xs]) (Bind c (RPrim Eq _ x y) (BindIf r (AVar c') _ els (Ret (AVar r'))))
-    | c == c', r == r', Just i <- counter -> do
-        (binds, args) <- straight els
+  Bind l (RArray ALength _ [AVar xs]) (Bind c (RPrim op0 _ x y) (BindIf r (AVar c') thn els (Ret (AVar r'))))
+    | c == c', r == r', Just (i, step) <- counter -> do
+        (binds, args) <- straight step
         i1 <- listToMaybe [t | (t, RPrim (Arith ov Add) it (AVar i') (AInt 1)) <- binds, i' == i, ov /= Saturate, ov /= Optional, bits it == 64]
         -- acc: the parameter added to (the branch that ends the loop doesn't matter here)
         (acc, acc1, checked, e) <- listToMaybe [(a, t, ov == Checked, e) | (t, RPrim (Arith ov Add) it (AVar a) (AVar e)) <- binds, a `elem` params, ov `elem` [Checked, Wrap], bits it == 64, ov == Wrap || signed it]
@@ -1078,13 +1148,15 @@ reduction lbl (Fun _ params _ [] _ False body) = case body of
           then Just (Reduction xs i acc (name e) checked nodes elems k)
           else Nothing
     where
-      counter = case (x, y) of
-        (AVar v, AVar w) | w == l -> Just v
-        (AVar v, AVar w) | v == l -> Just w
+      -- The counter, and the branch taken while it is in the array.
+      counter = case (op0, x, y) of
+        (Eq, AVar v, AVar w) | w == l -> Just (v, els)
+        (Eq, AVar v, AVar w) | v == l -> Just (w, els)
+        (Lt, AVar v, AVar w) | w == l -> Just (v, thn)
         _ -> Nothing
   _ -> Nothing
   where
-    -- The else branch: plain bindings, then the call to this function in tail position.
+    -- The step: plain bindings, then the call to this function in tail position.
     straight e = case e of
       Bind t (RCallKnown j as) (Ret (AVar t')) | t == t', "_kf_" ++ show j == lbl -> Just ([], as)
       Bind t rhs rest -> (\(bs, as) -> ((t, rhs) : bs, as)) <$> straight rest
@@ -1414,13 +1486,41 @@ rhsInto slots d rhs = case rhs of
     ri <- operandR slots 10 i
     elementR e d ra ri
     pure True
+  -- A unique array: store in place. A shared one is copied by the runtime, off the main path.
+  -- ponytail: pointer elements always go to the runtime, which drops the one replaced.
+  RArray ASet e [a, i, v] | e /= EPtr -> do
+    lSlow <- newLabel
+    lDone <- newLabel
+    ra <- operandR slots 9 a
+    ri <- operandR slots 10 i
+    rv <- operandR slots 12 v
+    inst (ALdrImm 0 11 ra 0)
+    inst (ACmpReg True ri 11 0 0)
+    jumpIfCond cHS "_keel_panic_bounds"
+    inst (ALdrImm 1 11 ra (-8))
+    inst (AShiftImm False 1 11 11 (fromIntegral countShift)) -- count plus flags: exactly 1 is unique
+    inst (ACmpImm False False 11 1)
+    inst (ABCond cNE lSlow)
+    let (kind, sh) = case e of
+          ENarrow _ -> (1, 2)
+          EByte _ -> (3, 0)
+          _ -> (0, 3)
+    inst (AAddSubReg True False False 11 ra ri 0 sh)
+    inst (AStrImm kind rv 11 16)
+    unless (d == ra) $ inst (AMov True d ra)
+    emitLabel lDone
+    let slow = do
+          emitLabel lSlow
+          forM_ (zip [0 ..] [a, i, v]) $ \(r, x) -> atomR slots r x
+          inst (ABl "_keel_array_set")
+          unless (d == 0) $ inst (AMov True d 0)
+          inst (AB lDone)
+    modify' (\st -> st {gsCold = slow : gsCold st})
+    pure True
   _ -> pure False
   where
     compare' a b cond = do
-      (ra, rb) <- operandsR slots a b
-      case rb of
-        OpImm v -> inst (ACmpImm True False ra v)
-        OpReg r -> inst (ACmpReg True ra r 0 0)
+      compareAtoms slots a b
       inst (ACset d cond)
       pure True
 
@@ -1527,6 +1627,11 @@ rhsCode slots rhs = case rhs of
     inst (ALdrImm 2 10 9 (fromIntegral (4 * i)))
     inst (AAddSubReg True False False 0 9 10 0 3)
   RHeader a sgn -> atomR slots 9 a >> inst (headerLoadInst sgn 0 9 (-4))
+  RSetField a i b -> do
+    ra <- operandR slots 9 a
+    rb <- operandR slots 10 b
+    inst (AStrImm 0 rb ra (fromIntegral (8 * i)))
+    inst (AMovImm True 0 0)
   RPushHandler cs lid -> do
     alloc (2 + 2 * length cs) lid
     par <- gets gsPar
@@ -1724,7 +1829,7 @@ arith it@(IntTy sgn n) ov aop
             else alloc 1 some >> inst (AStrImm 0 12 0 0)
           inst (AB lDone)
           emitLabel lOvf
-          atomR (Slots M.empty [] Nothing Nothing M.empty [] S.empty) 0 (ANullary none)
+          atomR (Slots M.empty [] Nothing Nothing M.empty [] S.empty Nothing True) 0 (ANullary none)
           emitLabel lDone
         _ -> pure ()
   where
