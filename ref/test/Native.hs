@@ -15,6 +15,8 @@ module Main (main) where
 
 import Cases (Expect (..))
 import Cases qualified
+import Control.Concurrent (MVar, QSem, forkIO, newEmptyMVar, newMVar, newQSem, putMVar, signalQSem, takeMVar, waitQSem, withMVar)
+import Control.Exception (SomeException, bracket_, evaluate, throwIO, try)
 import Control.Monad (forM, unless, (<=<))
 import Data.Char (isAlphaNum)
 import Data.List (isInfixOf, isPrefixOf, isSuffixOf, sort, stripPrefix, tails)
@@ -45,8 +47,55 @@ import System.Environment (getEnvironment, lookupEnv)
 import System.Exit (ExitCode (..), exitFailure)
 import System.FilePath (replaceExtension, (</>))
 import System.IO (readFile')
+import System.IO.Unsafe (unsafePerformIO)
 import System.Process (env, proc, readCreateProcessWithExitCode, readProcessWithExitCode)
 import System.Timeout (timeout)
+
+-- Running cases at the same time ----------------------------------------------------------
+
+-- | At most this many pieces of local work run at once, whatever stage they belong to.
+-- ponytail: fixed at 4 (as -N4 in the .cabal file); more would eat into the 30 s timeouts.
+slots :: QSem
+slots = unsafePerformIO (newQSem 4)
+{-# NOINLINE slots #-}
+
+-- | Do a piece of work in a slot, its result fully evaluated there (laziness would leave the
+-- work to whoever prints it). Never nest these: the outer one would hold a slot while waiting.
+slot :: Show a => IO a -> IO a
+slot act = bracket_ (waitQSem slots) (signalQSem slots) $ do
+  r <- act
+  _ <- evaluate (length (show r))
+  pure r
+
+-- | Start a stage; the result waits for it, and rethrows its exception.
+spawn :: IO a -> IO (IO a)
+spawn act = do
+  done <- newEmptyMVar
+  _ <- forkIO (try @SomeException act >>= putMVar done)
+  pure (takeMVar done >>= either throwIO pure)
+
+together :: [IO a] -> IO [a]
+together acts = mapM spawn acts >>= sequence
+
+-- | forM with each element in a slot; results stay in order.
+pooled :: Show b => [a] -> (a -> IO b) -> IO [b]
+pooled xs f = together [slot (f x) | x <- xs]
+
+-- | putStrLn for stages that run at the same time: whole lines.
+say :: String -> IO ()
+say s = withMVar sayLock (\_ -> putStrLn s)
+
+sayLock :: MVar ()
+sayLock = unsafePerformIO (newMVar ())
+{-# NOINLINE sayLock #-}
+
+-- | Build one of the self-hosted programs natively.
+buildSelfhost :: FilePath -> FilePath -> IO (Either String ())
+buildSelfhost src exe = slot $ do
+  loaded <- loadModules src
+  case loaded >>= either (Left . show) Right . inferProgram . fst >>= compileNative of
+    Left e -> pure (Left e)
+    Right asm -> buildNativeAsm False asm exe
 
 tI :: Ty
 tI = TInt i64
@@ -455,14 +504,12 @@ lspChecks = do
 -- tree as keelc's parser for every .kl file in the repo, and stop at the same place on an error.
 selfhostChecks :: FilePath -> IO [String]
 selfhostChecks dir = do
-  loaded <- loadModules "selfhost/parse.kl"
-  case loaded >>= either (Left . show) Right . inferProgram . fst >>= compileNative of
+  let exe = dir </> "selfhost-parse"
+  buildSelfhost "selfhost/parse.kl" exe >>= \case
     Left e -> pure ["FAIL selfhost/parse.kl: " ++ e]
-    Right asm -> do
-      let exe = dir </> "selfhost-parse"
-      _ <- buildNativeAsm False asm exe
+    Right () -> do
       files <- concat <$> mapM klFiles ["examples", "std", "test", "selfhost"]
-      fmap concat $ forM files $ \f -> do
+      fmap concat $ pooled files $ \f -> do
         text <- readFile' f
         (_, printed, _) <- readCreateProcessWithExitCode (proc exe []) text
         let got = unlines (init (lines printed)) -- without the "result:" line
@@ -480,7 +527,7 @@ selfhostChecks dir = do
 -- | keelc test's exact report and exit code (test/testing), and two tests with one name.
 testCommandChecks :: FilePath -> IO [String]
 testCommandChecks dir = do
-  reports <- forM cases' $ \(args, code, want) -> do
+  reports <- pooled cases' $ \(args, code, want) -> do
     (c, out, err) <- readProcessWithExitCode "keelc" ("test" : args) ""
     pure ["FAIL keelc test " ++ unwords args ++ ": " ++ show c ++ "\n" ++ out ++ err | (c, lines out) /= (code, want)]
   let twice = dir </> "twice.kl"
@@ -536,14 +583,12 @@ testCommandChecks dir = do
 -- (no position yet). Its copy of the prelude must be keelc's. `unsupported: …` is a skip, counted so coverage shows.
 selfhostCheckChecks :: FilePath -> IO [String]
 selfhostCheckChecks dir = do
-  loaded <- loadModules "selfhost/check.kl"
-  case loaded >>= either (Left . show) Right . inferProgram . fst >>= compileNative of
+  let exe = dir </> "selfhost-check"
+  buildSelfhost "selfhost/check.kl" exe >>= \case
     Left e -> pure ["FAIL selfhost/check.kl: " ++ e]
-    Right asm -> do
-      let exe = dir </> "selfhost-check"
-      _ <- buildNativeAsm False asm exe
+    Right () -> do
       files <- concat <$> mapM klFiles ["examples", "std", "test", "selfhost"]
-      results <- fmap concat $ forM files $ \f ->
+      results <- fmap concat $ pooled files $ \f ->
         keelcVerdict f >>= \case
           Nothing -> pure []
           Just want -> do
@@ -557,7 +602,7 @@ selfhostCheckChecks dir = do
       let compared = [r | Just r <- results]
           bad = [(f, w, g) | (f, w, g) <- compared, w /= g]
       prelude <- readFile "selfhost/prelude.kl"
-      putStrLn ("selfhost checker: " ++ show (length compared - length bad) ++ " agree, " ++ show (length results - length compared) ++ " unsupported")
+      say ("selfhost checker: " ++ show (length compared - length bad) ++ " agree, " ++ show (length results - length compared) ++ " unsupported")
       pure $
         ["FAIL selfhost/prelude.kl is not keelc's prelude (Keel.Prelude.preludeSource)" | prelude /= preludeSource]
           ++ ["FAIL selfhost/check.kl disagrees with keelc on " ++ f ++ ": keelc says " ++ w ++ ", the checker " ++ g | (f, w, g) <- bad]
@@ -607,53 +652,48 @@ selfhostEvalSkips =
 selfhostEvalChecks :: FilePath -> M.Map FilePath PreparedCase -> IO [String]
 selfhostEvalChecks dir precompiled = do
   t0 <- getMonotonicTime
-  loaded <- loadModules "selfhost/run.kl"
-  case loaded >>= either (Left . show) Right . inferProgram . fst >>= compileNative of
+  let exe = dir </> "selfhost-run"
+  buildSelfhost "selfhost/run.kl" exe >>= \case
     Left e -> pure ["FAIL selfhost/run.kl: " ++ e]
-    Right asm -> do
-      let exe = dir </> "selfhost-run"
-      built <- buildNativeAsm False asm exe
-      case built of
-        Left err -> pure ["FAIL selfhost/run.kl: " ++ err]
-        Right () -> do
-          t1 <- getMonotonicTime
-          putStrLn ("selfhost evaluator: built run.kl in " ++ showFFloat (Just 1) (t1 - t0) " s")
-          files <- filter (`S.notMember` selfhostEvalSkips) . concat <$> mapM klFiles ["examples", "std", "test", "selfhost"]
-          results <- fmap concat $ forM files $ \f -> do
-            mprog <- case M.lookup f precompiled of
-              Just pc -> pure (Right (pcMono pc))
-              Nothing -> do
-                progRes <- loadModules f
-                pure (progRes >>= either (Left . show) Right . inferProgram . fst >>= either (Left . show) Right . (\c -> typecheck c >>= compileFromMono False) >>= \(opt, _, _) -> Right opt)
-            case mprog of
-              Left _ -> pure []
-              Right prog -> do
-                m <- machineFor f
-                let (outcome, out', written) = runProgramAt 64 m prog
-                    expected =
-                      out'
-                        ++ (case outcome of Done v -> "result: " ++ showValue (let Program ds _ = prog in ds) v ++ "\n"; Panicked msg -> "panic: " ++ msg ++ "\n")
-                        ++ concat ["file " ++ path ++ " " ++ show (length s) ++ "\n" ++ s ++ "\n" | (path, s) <- M.toAscList written]
-                res <- timeout (30 * 1000000) (readCreateProcessWithExitCode (proc exe []) (f ++ "\n" ++ exampleInput f))
-                pure . pure $ case res of
-                  Nothing ->
-                    Right (Just ("FAIL selfhost/run.kl disagrees with keelc run on " ++ f ++ ": timed out after 30 s"))
-                  Just (ExitFailure c, printed, err) ->
-                    let note = "exited with " ++ show c ++ (if null err then "" else " (" ++ takeWhile (/= '\n') err ++ ")")
-                     in Right (Just ("FAIL selfhost/run.kl disagrees with keelc run on " ++ f ++ ": " ++ note ++ "\n" ++ firstDiff expected (dropResult printed)))
-                  Just (ExitSuccess, printed, _) ->
-                    let got = dropResult printed
-                     in if "unsupported:" `isPrefixOf` got
-                          then Left ()
-                          else
-                            if got == expected
-                              then Right Nothing
-                              else Right (Just ("FAIL selfhost/run.kl disagrees with keelc run on " ++ f ++ ":\n" ++ firstDiff expected got))
-          let agrees = length [() | Right Nothing <- results]
-              unsup = length [() | Left () <- results]
-              fails = [msg | Right (Just msg) <- results]
-          putStrLn ("selfhost evaluator: " ++ show agrees ++ " agree, " ++ show unsup ++ " unsupported, " ++ show (S.size selfhostEvalSkips) ++ " heavy skipped")
-          pure fails
+    Right () -> do
+      t1 <- getMonotonicTime
+      say ("selfhost evaluator: built run.kl in " ++ showFFloat (Just 1) (t1 - t0) " s")
+      files <- filter (`S.notMember` selfhostEvalSkips) . concat <$> mapM klFiles ["examples", "std", "test", "selfhost"]
+      results <- fmap concat $ pooled files $ \f -> do
+        mprog <- case M.lookup f precompiled of
+          Just pc -> pure (Right (pcMono pc))
+          Nothing -> do
+            progRes <- loadModules f
+            pure (progRes >>= either (Left . show) Right . inferProgram . fst >>= either (Left . show) Right . (\c -> typecheck c >>= compileFromMono False) >>= \(opt, _, _) -> Right opt)
+        case mprog of
+          Left _ -> pure []
+          Right prog -> do
+            m <- machineFor f
+            let (outcome, out', written) = runProgramAt 64 m prog
+                expected =
+                  out'
+                    ++ (case outcome of Done v -> "result: " ++ showValue (let Program ds _ = prog in ds) v ++ "\n"; Panicked msg -> "panic: " ++ msg ++ "\n")
+                    ++ concat ["file " ++ path ++ " " ++ show (length s) ++ "\n" ++ s ++ "\n" | (path, s) <- M.toAscList written]
+            res <- timeout (30 * 1000000) (readCreateProcessWithExitCode (proc exe []) (f ++ "\n" ++ exampleInput f))
+            pure . pure $ case res of
+              Nothing ->
+                Right (Just ("FAIL selfhost/run.kl disagrees with keelc run on " ++ f ++ ": timed out after 30 s"))
+              Just (ExitFailure c, printed, err) ->
+                let note = "exited with " ++ show c ++ (if null err then "" else " (" ++ takeWhile (/= '\n') err ++ ")")
+                 in Right (Just ("FAIL selfhost/run.kl disagrees with keelc run on " ++ f ++ ": " ++ note ++ "\n" ++ firstDiff expected (dropResult printed)))
+              Just (ExitSuccess, printed, _) ->
+                let got = dropResult printed
+                 in if "unsupported:" `isPrefixOf` got
+                      then Left ()
+                      else
+                        if got == expected
+                          then Right Nothing
+                          else Right (Just ("FAIL selfhost/run.kl disagrees with keelc run on " ++ f ++ ":\n" ++ firstDiff expected got))
+      let agrees = length [() | Right Nothing <- results]
+          unsup = length [() | Left () <- results]
+          fails = [msg | Right (Just msg) <- results]
+      say ("selfhost evaluator: " ++ show agrees ++ " agree, " ++ show unsup ++ " unsupported, " ++ show (S.size selfhostEvalSkips) ++ " heavy skipped")
+      pure fails
   where
     klFiles d = do
       entries <- map (d </>) <$> listDirectory d
@@ -685,44 +725,39 @@ firstDiff expStr gotStr = go (lines expStr) (lines gotStr)
 selfhostReplChecks :: FilePath -> IO [String]
 selfhostReplChecks dir = do
   t0 <- getMonotonicTime
-  loaded <- loadModules "selfhost/repl.kl"
-  case loaded >>= either (Left . show) Right . inferProgram . fst >>= compileNative of
+  let exe = dir </> "selfhost-repl"
+  buildSelfhost "selfhost/repl.kl" exe >>= \case
     Left e -> pure ["FAIL selfhost/repl.kl: " ++ e]
-    Right asm -> do
-      let exe = dir </> "selfhost-repl"
-      built <- buildNativeAsm False asm exe
-      case built of
-        Left err -> pure ["FAIL selfhost/repl.kl: " ++ err]
-        Right () -> do
-          t1 <- getMonotonicTime
-          putStrLn ("selfhost repl: built repl.kl in " ++ showFFloat (Just 1) (t1 - t0) " s")
-          names <- sort . filter (".in" `isSuffixOf`) <$> listDirectory "test/repl"
-          results <- forM names $ \name -> do
-            let inPath = "test/repl" </> name
-                outPath = "test/repl" </> replaceExtension name "out"
-            hasOut <- doesFileExist outPath
-            if not hasOut
-              then pure (Just ("FAIL selfhost/repl.kl: " ++ inPath ++ ": missing " ++ outPath))
-              else do
-                input <- readFile' inPath
-                expected <- readFile' outPath
-                res <- timeout (30 * 1000000) (readCreateProcessWithExitCode (proc exe []) input)
-                pure $ case res of
-                  Nothing ->
-                    Just ("FAIL selfhost/repl.kl: " ++ inPath ++ ": timed out after 30 s")
-                  Just (ExitFailure c, printed, err) ->
-                    let note = "exited with " ++ show c ++ (if null err then "" else " (" ++ takeWhile (/= '\n') err ++ ")")
-                     in Just ("FAIL selfhost/repl.kl: " ++ inPath ++ ": " ++ note ++ "\n" ++ firstDiff expected (dropResult printed))
-                  Just (ExitSuccess, printed, _) ->
-                    let got = dropResult printed
-                     in if got == expected
-                          then Nothing
-                          else Just ("FAIL selfhost/repl.kl: " ++ inPath ++ ":\n" ++ firstDiff expected got)
-          let fails = [msg | Just msg <- results]
-              totalScripts = length names
-              passed = totalScripts - length fails
-          putStrLn ("selfhost repl: " ++ show passed ++ " of " ++ show totalScripts ++ " scripts pass")
-          pure fails
+    Right () -> do
+      t1 <- getMonotonicTime
+      say ("selfhost repl: built repl.kl in " ++ showFFloat (Just 1) (t1 - t0) " s")
+      names <- sort . filter (".in" `isSuffixOf`) <$> listDirectory "test/repl"
+      results <- pooled names $ \name -> do
+        let inPath = "test/repl" </> name
+            outPath = "test/repl" </> replaceExtension name "out"
+        hasOut <- doesFileExist outPath
+        if not hasOut
+          then pure (Just ("FAIL selfhost/repl.kl: " ++ inPath ++ ": missing " ++ outPath))
+          else do
+            input <- readFile' inPath
+            expected <- readFile' outPath
+            res <- timeout (30 * 1000000) (readCreateProcessWithExitCode (proc exe []) input)
+            pure $ case res of
+              Nothing ->
+                Just ("FAIL selfhost/repl.kl: " ++ inPath ++ ": timed out after 30 s")
+              Just (ExitFailure c, printed, err) ->
+                let note = "exited with " ++ show c ++ (if null err then "" else " (" ++ takeWhile (/= '\n') err ++ ")")
+                 in Just ("FAIL selfhost/repl.kl: " ++ inPath ++ ": " ++ note ++ "\n" ++ firstDiff expected (dropResult printed))
+              Just (ExitSuccess, printed, _) ->
+                let got = dropResult printed
+                 in if got == expected
+                      then Nothing
+                      else Just ("FAIL selfhost/repl.kl: " ++ inPath ++ ":\n" ++ firstDiff expected got)
+      let fails = [msg | Just msg <- results]
+          totalScripts = length names
+          passed = totalScripts - length fails
+      say ("selfhost repl: " ++ show passed ++ " of " ++ show totalScripts ++ " scripts pass")
+      pure fails
 
 -- | Programs that type-check but that keelc must refuse to compile, with this message.
 compileErrors :: [(FilePath, String)]
@@ -773,6 +808,10 @@ data PreparedCase = PreparedCase
   , pcTy :: Ty
   , pcRef64 :: Run
   }
+
+-- | Just the name, for 'slot': comparing the evaluators has already forced the rest.
+instance Show PreparedCase where
+  show = pcName
 
 -- | Compile a program once and verify optimized Core agrees with unoptimized elaborated Core.
 prepareCase :: String -> Program -> Maybe Run -> IO ([String], [PreparedCase])
@@ -912,19 +951,20 @@ main = do
   tStart <- getMonotonicTime
   dir <- (</> "keel-native-tests") <$> getTemporaryDirectory
   createDirectoryIfMissing True dir
-  loaded <- mapM loadExample exampleFiles
+  loaded <- pooled exampleFiles loadExample
   let loadedCases = concatMap snd loaded
       loadedMap = M.fromList [(pcName pc, pc) | pc <- loadedCases]
-  corePrepared <- mapM (\(n, p) -> prepareCase n p Nothing) (cases ++ specCases)
+  corePrepared <- pooled (cases ++ specCases) (\(n, p) -> prepareCase n p Nothing)
   let programs = concatMap snd corePrepared ++ loadedCases
       prepFails = concatMap fst corePrepared ++ concatMap fst loaded
   tPrep <- getMonotonicTime
-  modErrs <- concat <$> sequence [concat <$> mapM checkModuleError moduleErrors, concat <$> mapM checkCompileError compileErrors, nestedSizeCheck, lspChecks, testCommandChecks dir, selfhostChecks dir, selfhostCheckChecks dir, selfhostEvalChecks dir loadedMap, selfhostReplChecks dir, reuseChecks dir, codegenInvariantChecks]
+  x86 <- spawn (x86Failures dir programs) -- beside the local stages: mostly the other machine's work
+  modErrs <- concat <$> together [concat <$> pooled moduleErrors checkModuleError, concat <$> pooled compileErrors checkCompileError, slot nestedSizeCheck, slot lspChecks, testCommandChecks dir, selfhostChecks dir, selfhostCheckChecks dir, selfhostEvalChecks dir loadedMap, selfhostReplChecks dir, slot (reuseChecks dir), slot codegenInvariantChecks]
   tSelf <- getMonotonicTime
-  failures <- (\fs -> prepFails ++ modErrs ++ fs) . concat <$> forM (zip [0 :: Int ..] programs) (uncurry (runCase dir False))
+  failures <- (\fs -> prepFails ++ modErrs ++ fs) . concat <$> pooled (zip [0 :: Int ..] programs) (uncurry (runCase dir False))
   -- Representative examples with source positions: build them again with debug info (-g).
   let debugPrograms = [pc | pc <- loadedCases, pcName pc `S.member` debugExamplePaths]
-  debugFailures <- concat <$> forM (zip [0 :: Int ..] debugPrograms) (uncurry (runCase dir True))
+  debugFailures <- concat <$> pooled (zip [0 :: Int ..] debugPrograms) (uncurry (runCase dir True))
   let refused =
         [ "FAIL " ++ name ++ ": expected 'not supported yet', got " ++ either id (const "assembly") r
         | (name, p) <- unsupportedCases
@@ -934,32 +974,33 @@ main = do
       allFailures = failures ++ debugFailures ++ refused
       total = length programs + length debugPrograms + length unsupportedCases + length exampleFiles + length moduleErrors + length compileErrors + 8
   tNative <- getMonotonicTime
-  mapM_ putStrLn allFailures
-  putStrLn (show (total - length allFailures) ++ "/" ++ show total ++ " native cases passed (prep " ++ fmtSec (tPrep - tStart) ++ ", selfhost+checks " ++ fmtSec (tSelf - tPrep) ++ ", arm64 " ++ fmtSec (tNative - tSelf) ++ ")")
+  mapM_ say allFailures
+  say (show (total - length allFailures) ++ "/" ++ show total ++ " native cases passed (prep " ++ fmtSec (tPrep - tStart) ++ ", selfhost+checks " ++ fmtSec (tSelf - tPrep) ++ ", arm64 " ++ fmtSec (tNative - tSelf) ++ ")")
   let rvPrograms = [pc | pc <- programs, pcName pc `S.notMember` qemuSkips]
       rvSkipped = length programs - length rvPrograms
   rvFailures <-
     findRiscVTools >>= \case
-      Nothing -> putStrLn "RISC-V: llvm, lld or qemu not found; skipped" >> pure []
+      Nothing -> say "RISC-V: llvm, lld or qemu not found; skipped" >> pure []
       Just tools -> do
         tRv0 <- getMonotonicTime
-        fs <- concat <$> forM (zip [0 :: Int ..] rvPrograms) (uncurry (runRiscV tools 64 dir))
+        fs <- concat <$> pooled (zip [0 :: Int ..] rvPrograms) (uncurry (runRiscV tools 64 dir))
         fw <- firmware tools dir
         tRv64 <- getMonotonicTime
         let n = length rvPrograms + length firmwareExamples
             bad = fs ++ fw
-        mapM_ putStrLn bad
-        putStrLn (show (n - length bad) ++ "/" ++ show n ++ " RISC-V cases passed (QEMU virt; " ++ show rvSkipped ++ " hosted/stress skipped; " ++ fmtSec (tRv64 - tRv0) ++ ")")
+        mapM_ say bad
+        say (show (n - length bad) ++ "/" ++ show n ++ " RISC-V cases passed (QEMU virt; " ++ show rvSkipped ++ " hosted/stress skipped; " ++ fmtSec (tRv64 - tRv0) ++ ")")
         -- RV32: the same cases, with 64-bit integers in register pairs.
-        bad32 <- concat <$> forM (zip [0 :: Int ..] rvPrograms) (uncurry (runRiscV tools 32 dir))
+        bad32 <- concat <$> pooled (zip [0 :: Int ..] rvPrograms) (uncurry (runRiscV tools 32 dir))
         tRv32 <- getMonotonicTime
-        mapM_ putStrLn bad32
-        putStrLn (show (length rvPrograms - length bad32) ++ "/" ++ show (length rvPrograms) ++ " RV32 cases passed (QEMU virt; " ++ show rvSkipped ++ " hosted/stress skipped; " ++ fmtSec (tRv32 - tRv64) ++ ")")
+        mapM_ say bad32
+        say (show (length rvPrograms - length bad32) ++ "/" ++ show (length rvPrograms) ++ " RV32 cases passed (QEMU virt; " ++ show rvSkipped ++ " hosted/stress skipped; " ++ fmtSec (tRv32 - tRv64) ++ ")")
         pure (bad ++ bad32)
-  x86Fails <- x86Failures dir programs
+  x86Fails <- x86
   unless (null allFailures && null rvFailures && null x86Fails) exitFailure
-  where
-    fmtSec s = showFFloat (Just 1) s " s"
+
+fmtSec :: Double -> String
+fmtSec s = showFFloat (Just 1) s " s"
 
 -- | With KEEL_X86_HOST set (an ssh destination: x86-64 Linux with gcc and coreutils), every
 -- program also runs on the x86 back end there, with the same checks: all of them are copied
@@ -967,8 +1008,9 @@ main = do
 x86Failures :: FilePath -> [PreparedCase] -> IO [String]
 x86Failures dir programs =
   lookupEnv "KEEL_X86_HOST" >>= \case
-    Nothing -> putStrLn "x86-64: KEEL_X86_HOST not set; skipped" >> pure []
+    Nothing -> say "x86-64: KEEL_X86_HOST not set; skipped" >> pure []
     Just host -> do
+      t0 <- getMonotonicTime
       let local = dir </> "x86"
           remote = "/tmp/keel-x86-tests"
       removePathForcibly local
@@ -979,28 +1021,33 @@ x86Failures dir programs =
         , "for s in x*.s; do"
         , "  b=${s%.s}"
         , "  if gcc -no-pie -pthread -Wl,-x -o $b $s -lm 2> $b.ccerr; then"
-        , "    KEEL_STATS=1 timeout 60 ./$b < $b.in > $b.out 2> $b.err; echo $? > $b.code"
+        , "    KEEL_STATS=1 timeout 60 ./$b < $b.in > $b.out 2> $b.err; echo $? > $b.code; rm -f $b"
         , "  else echo cc > $b.code; fi"
         , "done"
         ]
-      built <- forM (zip [0 :: Int ..] programs) $ \(i, pc) -> case compileX86Mono (pcMono pc) (pcTy pc) of
-        Left e -> pure (Left ("FAIL [x86] " ++ pcName pc ++ ": " ++ e))
+      codegen <- pooled (zip [0 :: Int ..] programs) $ \(i, pc) -> case compileX86Mono (pcMono pc) (pcTy pc) of
+        Left e -> pure (Just ("FAIL [x86] " ++ pcName pc ++ ": " ++ e))
         Right asm -> do
           writeFile (local </> ("x" ++ show i ++ ".s")) asm
           writeFile (local </> ("x" ++ show i ++ ".in")) (exampleInput (pcName pc))
-          pure (Right (i, pc))
-      _ <- readProcessWithExitCode "ssh" [host, "rm -rf " ++ remote] ""
-      (c1, _, e1) <- readProcessWithExitCode "scp" ["-q", "-r", local, host ++ ":" ++ remote] ""
-      (c2, _, e2) <- readProcessWithExitCode "ssh" [host, "bash " ++ remote ++ "/run.sh"] ""
-      removePathForcibly local
-      (c3, _, e3) <- readProcessWithExitCode "scp" ["-q", "-r", host ++ ":" ++ remote, local] ""
+          pure Nothing
+      t1 <- getMonotonicTime
+      -- One connection and two tar streams: scp takes 50 s over this many small files.
+      (c, _, e) <- readProcessWithExitCode "bash" ["-c", unlines
+        [ "set -o pipefail"
+        , "export COPYFILE_DISABLE=1"
+        , "tar czf - -C \"$1\" . |"
+        , "  ssh \"$2\" \"bash -c 'set -e; rm -rf $3; mkdir $3; cd $3; tar xzf - 2> /dev/null; bash run.sh; tar czf - --exclude=\\\"*.s\\\" .'\" |"
+        , "  tar xzf - -C \"$1\""
+        ], "bash", local, host, remote] ""
+      t2 <- getMonotonicTime
       fails <-
-        if any (/= ExitSuccess) [c1, c2, c3]
-          then pure ["FAIL [x86] copying or running on " ++ host ++ ":\n" ++ e1 ++ e2 ++ e3]
-          else concat <$> forM built (either (pure . pure) (check local))
-      mapM_ putStrLn fails
+        if c /= ExitSuccess
+          then pure ["FAIL [x86] copying or running on " ++ host ++ ":\n" ++ e]
+          else concat <$> forM (zip3 [0 :: Int ..] programs codegen) (\(i, pc, bad) -> maybe (check local (i, pc)) (pure . pure) bad)
+      mapM_ say fails
       let n = length programs
-      putStrLn (show (n - length fails) ++ "/" ++ show n ++ " x86-64 cases passed (" ++ host ++ ")")
+      say (show (n - length fails) ++ "/" ++ show n ++ " x86-64 cases passed (" ++ host ++ "; codegen " ++ fmtSec (t1 - t0) ++ ", copy and run " ++ fmtSec (t2 - t1) ++ ")")
       pure fails
   where
     check local (i, pc) = do
@@ -1063,7 +1110,7 @@ riscvRefusals =
 -- UART, the start of what it must print; a panic's exits with 101). The Pico 2's are only
 -- built: QEMU has no RP2350.
 firmware :: RiscVTools -> FilePath -> IO [String]
-firmware tools dir = fmap concat $ forM (zip [0 :: Int ..] firmwareExamples) $ \(i, (path, board, input, expected)) -> do
+firmware tools dir = fmap concat $ pooled (zip [0 :: Int ..] firmwareExamples) $ \(i, (path, board, input, expected)) -> do
   loaded <- loadModules path
   case loaded >>= either (Left . show) Right . inferProgram . fst >>= compileRiscVFor board of
     Left e -> pure [failMsg path e]

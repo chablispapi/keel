@@ -42,6 +42,7 @@ test-suite native
   type:           exitcode-stdio-1.0
   hs-source-dirs: test
   main-is:        Native.hs
+  ghc-options:    -threaded -rtsopts "-with-rtsopts=-N4 -A32m"
   other-modules:  Cases, Sexp
   build-depends:  keel-ref, directory, filepath, process
   build-tool-depends: keel-ref:keelc
