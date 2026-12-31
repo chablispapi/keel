@@ -3,14 +3,15 @@
 -- Theorem 1.
 {-# LANGUAGE ForeignFunctionInterface #-}
 
-module Keel.Eval (Value (..), Outcome (..), Machine (..), evalClosed, globalsOf, evalProgram, evalProgramWith, evalProgramOn, runProgramOn, runProgramAt) where
+module Keel.Eval (Value (..), showValue, Outcome (..), Machine (..), evalClosed, globalsOf, evalProgram, evalProgramWith, evalProgramOn, runProgramOn, runProgramAt) where
 
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Except (ExceptT, runExceptT, throwE)
 import Control.Monad.Trans.State.Strict (State, get, gets, modify, put, runState)
 import Data.Bits (shiftL, shiftR, xor, (.&.), (.|.))
 import Data.Foldable (toList)
-import Data.Maybe (fromMaybe)
+import Data.List (intercalate)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Map.Strict qualified as M
 import Data.Sequence qualified as Seq
 import Data.Word (Word64)
@@ -36,23 +37,34 @@ data Value
 type Env = M.Map String Value
 
 instance Show Value where
-  show v = case v of
-    VUnit -> "()"
-    VInt _ n -> show n
-    VFloat d -> floatBits d
-    VBool b -> if b then "true" else "false"
-    VClo {} -> "<closure>"
-    VCon c [] -> c
-    VCon c vs -> c ++ "(" ++ commas (map show vs) ++ ")"
-    VBox a -> "box " ++ show a
-    VPair a b -> "(" ++ show a ++ ", " ++ show b ++ ")"
-    VCodata {} -> "<codata>"
-    VArray xs -> "[" ++ (if null xs then "" else commas (map show (toList xs))) ++ "]"
-    VHandle _ -> "<handle>"
-    VTx _ -> "<tx>"
-    VRx _ -> "<rx>"
-    where
-      commas = foldr1 (\a b -> a ++ ", " ++ b)
+  show = showValue []
+
+-- | A value as programs print their results; the declarations say which data is a list.
+showValue :: [Decl] -> Value -> String
+showValue decls = go
+  where
+    lists = isJust (listData decls)
+    go v = case v of
+      VUnit -> "()"
+      VInt _ n -> show n
+      VFloat d -> floatBits d
+      VBool b -> if b then "true" else "false"
+      VClo {} -> "<closure>"
+      VCon c _ | lists, c `elem` ["Nil", "Cons"] -> brackets (items v)
+      VCon c [] -> c
+      VCon c vs -> c ++ "(" ++ commas (map go vs) ++ ")"
+      VBox a -> "box " ++ go a
+      VPair a b -> "(" ++ go a ++ ", " ++ go b ++ ")"
+      VCodata {} -> "<codata>"
+      VArray xs -> brackets (toList xs)
+      VHandle _ -> "<handle>"
+      VTx _ -> "<tx>"
+      VRx _ -> "<rx>"
+    items v = case v of
+      VCon "Cons" [x, VBox rest] -> x : items rest
+      _ -> []
+    brackets vs = "[" ++ commas (map go vs) ++ "]"
+    commas = intercalate ", "
 
 -- | Structural equality on first-order values; closures are never equal.
 instance Eq Value where

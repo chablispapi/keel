@@ -46,7 +46,7 @@ import Keel.Check (TypeError (..))
 import Control.Exception (IOException, evaluate, try)
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
-import Keel.Eval (Machine (..), Outcome (..), runProgramAt)
+import Keel.Eval (Machine (..), Outcome (..), runProgramAt, showValue)
 import System.IO.Unsafe (unsafeInterleaveIO, unsafePerformIO)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
@@ -129,7 +129,7 @@ main = do
           -- The evaluator keeps written files to itself until the end (pure): save them now.
           forM_ (M.toList written) $ \(path, bytes) -> B.writeFile path (BC.pack bytes)
           case outcome of
-            Done v -> putStrLn ("result: " ++ show v)
+            Done v -> putStrLn ("result: " ++ showValue (let Program ds _ = opt in ds) v)
             Panicked msg -> hPutStrLn stderr ("panic: " ++ msg) >> exitWith (ExitFailure 101)
         "asm" -> do
           (opt, t) <- loadOptimized (jobDebug job) (jobOpt job) (jobVerify job) (jobEntry job)
@@ -418,7 +418,7 @@ runBoth engines@(Engines opt _ _ _ i) bytes = do
   rest <- unsafeInterleaveIO (writeIORef looked True >> pure (map (toEnum . fromIntegral) bytes))
   let (outcome, out, _) = runProgramAt 64 (Machine (map (toEnum . fromIntegral) (numberBytes i) ++ rest) readBytes True) opt
       says = case outcome of
-        Done v -> show v
+        Done v -> showValue (let Program ds _ = opt in ds) v
         Panicked msg -> "panic: " ++ msg
   finished <- timeout (timeLimit * 1000000) (evaluate (length says + length out))
   native <- runNative timeLimit engines bytes

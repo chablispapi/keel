@@ -1249,7 +1249,10 @@ private def collectPrinterTys : List Decl -> List Ty -> map.Map Ty (Ty, i64) -> 
                   { Some(pc) ->
                       let (ps, cs) = pc in
                       let tv = zipMapTyP ps tys map.Tip in
-                      foldl (\a c. case c of { Ctor(_, fs) -> append (map (\ft. substTy tv map.Tip ft) fs) a }) Nil cs
+                      let isList = case checker.listData decls of { Some(l) -> l == d | None -> false } in
+                      foldl (\a c. case c of
+                        { Ctor(_, f :: _) if isList -> substTy tv map.Tip f :: a
+                        | Ctor(_, fs) -> append (map (\ft. substTy tv map.Tip ft) fs) a }) Nil cs
                   | None -> Nil }
             | TBox(a) -> Cons(unbox a, Nil)
             | TPair(a, b) -> Cons(unbox a, Cons(unbox b, Nil))
@@ -1345,6 +1348,8 @@ private def emitPrinter : EmitSt -> SymTab -> List Decl -> map.Map u32 Unit -> m
                       case findLayoutByKey layouts tag (length repFts) bm 0 (arrayLength layouts) of
                         { Some(lid) -> Cons((cn, (fts, lid)), acc)
                         | None -> acc } }) Nil cs) in
+                let isList = case checker.listData decls of { Some(l) -> l == d | None -> false } in
+                if isList then ePrintStr (emitListPrinter (ePrintStr es "[") printers built) "]" else
                 let (lDone, es1) = newLbl es in
                 let (lbls, es2) = allocLabels es1 (length built) in
                 let es3 = ei (ei (ei es2 (ALdrImm(0u32, 9u32, 31u32, 16))) (ALdrImm(1u32, 9u32, 9u32, -8))) (ALogicImm(false, 0u32, 9u32, 9u32, 0xfffu64)) in
@@ -1353,6 +1358,24 @@ private def emitPrinter : EmitSt -> SymTab -> List Decl -> map.Map u32 Unit -> m
             | None -> ePrintStr es "<codata>" }
       | _ -> ePrintStr es "<closure>" } in
     ei (eEpilogue es) ARet
+
+-- A list's items: from Cons to Cons, each in the value's slot in turn, until Nil.
+private def emitListPrinter : EmitSt -> map.Map Ty (Ty, i64) -> List (u32, (List Ty, i64)) ->{Diverge, Panic} EmitSt =
+  \es printers built. case built of
+    { [] -> es
+    | (c, (a :: _, lid)) :: _ if c == sCons () ->
+        let (lItem, es1) = newLbl es in
+        let (lNil, es2) = newLbl es1 in
+        let es3 = ePrintField (el (eToNil es2 lid lNil) lItem) printers 0 a in
+        let es4 = ei (ei (ei es3 (ALdrImm(0u32, 0u32, 31u32, 16))) (ALdrImm(0u32, 0u32, 0u32, 8))) (AStrImm(0u32, 0u32, 31u32, 16)) in
+        el (ei (ePrintStr (eToNil es4 lid lNil) ", ") (AB(lItem))) lNil
+    | _ :: rest -> emitListPrinter es printers rest }
+
+-- Jump unless the value in the slot is a Cons (layout lid).
+private def eToNil : EmitSt -> i64 -> i64 ->{Diverge, Panic} EmitSt =
+  \es lid lNil.
+    let es1 = ei (ei (ei es (ALdrImm(0u32, 9u32, 31u32, 16))) (ALdrImm(1u32, 9u32, 9u32, -8))) (ALogicImm(false, 0u32, 9u32, 9u32, 0xfffu64)) in
+    ei (ei (eMovImm es1 10u32 lid) (ACmpReg(true, 9u32, 10u32, 0u32, 0u32))) (ABCond(cNE (), lNil))
 
 private def emitEnumPrinter : EmitSt -> SymTab -> map.Map u32 i64 -> List Ctor -> i64 ->{Diverge, Panic} EmitSt =
   \es tab cTags cs lDone. case cs of

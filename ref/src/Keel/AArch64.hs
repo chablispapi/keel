@@ -1850,7 +1850,7 @@ printerTypes decls t0 = go M.empty [t0]
       TData "Array" [a] -> [a]
       TBox a -> [a]
       TPair a b -> [a, b]
-      TData d tys | Just (ps, cs) <- dataOf decls d -> concatMap (map (substTy (M.fromList (zip ps tys)) M.empty) . snd) cs
+      TData d tys | Just (ps, cs) <- dataOf decls d -> concatMap (map (substTy (M.fromList (zip ps tys)) M.empty) . (if listData decls == Just d then take 1 else id) . snd) cs
       _ -> []
 
 dataOf :: [Decl] -> String -> Maybe ([String], [(String, [Ty])])
@@ -1917,31 +1917,52 @@ emitPrinter decls printers lbl t = do
       lIdx <- gets gsLayoutIdx
       -- Constructors never built at this type have no layout, and no block to print.
       let built = [(c, fts, lid, h, ws) | (c, fs) <- cs, let fts = map subst fs, let (key, h, ws) = dataLayoutKey 64 (conNumbers decls M.! c) (map rep fts), Just lid <- [M.lookup key layouts]]
-      lDone <- newLabel
-      labels <- mapM (const newLabel) built
-      ins "ldr x9, [sp, #16]"
-      ins "ldr w9, [x9, #-8]"
-      ins ("and w9, w9, #" ++ show layoutMask)
-      forM_ (zip built labels) $ \((_, _, lid, _, _), l) -> do
-        movImm "x10" lid
-        ins "cmp x9, x10"
-        ins ("b.eq " ++ l)
-      ins ("b " ++ lDone)
-      forM_ (zip built labels) $ \((c, fts, lid, h, ws), l) -> do
-        line (l ++ ":")
-        printStr c
-        unless (null fts) $ do
-          printStr "("
-          forM_ (zip [0 :: Int ..] fts) $ \(i, ft) -> do
-            when (i > 0) $ printStr ", "
+          place (lid, h, ws) i ft =
             let w = fromMaybe i (elemIndex i ws)
                 rel = case keyOfIdx lIdx lid of
                   Just (_, _, bm) | Just nw <- packedFrom bm (length ws), w >= nw -> Just (nw + w)
                   _ -> Nothing
-            field (if h == Just i then Left (case ft of TInt it -> signed it; _ -> False) else Right (maybe (w, False) (,True) rel)) ft
-          printStr ")"
-        ins ("b " ++ lDone)
-      line (lDone ++ ":")
+             in if h == Just i then Left (case ft of TInt it -> signed it; _ -> False) else Right (maybe (w, False) (,True) rel)
+      -- A list: from Cons to Cons, each in the value's slot in turn, until Nil.
+      if listData decls == Just d
+        then do
+          printStr "["
+          forM_ [(fts, (lid, h, ws)) | ("Cons", fts, lid, h, ws) <- built] $ \(fts, l@(lid, _, _)) -> do
+            lItem <- newLabel
+            lNil <- newLabel
+            let toNil = ins "ldr x9, [sp, #16]" >> ins "ldr w9, [x9, #-8]" >> ins ("and w9, w9, #" ++ show layoutMask) >> movImm "x10" lid >> ins "cmp x9, x10" >> ins ("b.ne " ++ lNil)
+                item k = load (place l k (fts !! k))
+            toNil
+            line (lItem ++ ":")
+            item 0 >> callPrinter (head fts)
+            item 1 >> ins "str x0, [sp, #16]"
+            toNil
+            printStr ", "
+            ins ("b " ++ lItem)
+            line (lNil ++ ":")
+          printStr "]"
+        else do
+          lDone <- newLabel
+          labels <- mapM (const newLabel) built
+          ins "ldr x9, [sp, #16]"
+          ins "ldr w9, [x9, #-8]"
+          ins ("and w9, w9, #" ++ show layoutMask)
+          forM_ (zip built labels) $ \((_, _, lid, _, _), l) -> do
+            movImm "x10" lid
+            ins "cmp x9, x10"
+            ins ("b.eq " ++ l)
+          ins ("b " ++ lDone)
+          forM_ (zip built labels) $ \((c, fts, lid, h, ws), l) -> do
+            line (l ++ ":")
+            printStr c
+            unless (null fts) $ do
+              printStr "("
+              forM_ (zip [0 :: Int ..] fts) $ \(i, ft) -> do
+                when (i > 0) $ printStr ", "
+                field (place (lid, h, ws) i ft) ft
+              printStr ")"
+            ins ("b " ++ lDone)
+          line (lDone ++ ":")
     TData "Array" [a] -> do
       lLoop <- newLabel
       lFirst <- newLabel
@@ -1973,12 +1994,14 @@ emitPrinter decls printers lbl t = do
     -- Print word i of the block (-1: the value itself; with True, packed pointer slot i), or
     -- its header field (Left: whether signed), with its type's printer.
     field :: Either Bool (Int, Bool) -> Ty -> G ()
-    field place ft = do
+    field place ft = load place >> callPrinter ft
+    load place = do
       ins "ldr x0, [sp, #16]"
       case place of
         Left sgn -> ins (headerRead sgn "x0" ++ ", [x0, #-4]")
         Right (i, True) -> ins ("ldrsw x9, [x0, #" ++ show (4 * i) ++ "]") >> ins "add x0, x0, x9, lsl #3"
         Right (i, _) -> when (i >= 0) $ ins ("ldr x0, [x0, #" ++ show (8 * i) ++ "]")
+    callPrinter ft =
       case M.lookup (prettyTy ft) printers of
         Just (_, l) -> ins ("bl " ++ l)
         Nothing -> printStr "..."

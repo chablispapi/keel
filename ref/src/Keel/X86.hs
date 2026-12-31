@@ -1169,30 +1169,51 @@ emitPrinter decls printers lbl t = do
       lIdx <- gets gsLayoutIdx
       -- As in "Keel.AArch64": constructors never built at this type have no block to print.
       let built = [(c, fts, lid, h, ws) | (c, fs) <- cs, let fts = map inst fs, let (key, h, ws) = dataLayoutKey 64 (conNumbers decls M.! c) (map rep fts), Just lid <- [M.lookup key layouts]]
-      lDone <- newLabel
-      labels <- mapM (const newLabel) built
-      ins ("mov r11, " ++ mem "rsp" 0)
-      ins ("mov r11d, " ++ mem32 "r11" (-8))
-      ins ("and r11d, " ++ show layoutMask)
-      forM_ (zip built labels) $ \((_, _, lid, _, _), l) -> do
-        ins ("cmp r11d, " ++ show lid)
-        ins ("je " ++ l)
-      ins ("jmp " ++ lDone)
-      forM_ (zip built labels) $ \((c, fts, lid, h, ws), l) -> do
-        line (l ++ ":")
-        printStr c
-        unless (null fts) $ do
-          printStr "("
-          forM_ (zip [0 :: Int ..] fts) $ \(i, ft) -> do
-            when (i > 0) $ printStr ", "
+          place (lid, h, ws) i ft =
             let w = fromMaybe i (elemIndex i ws)
                 rel = case keyOfIdx lIdx lid of
                   Just (_, _, bm) | Just nw <- packedFrom bm (length ws), w >= nw -> Just (nw + w)
                   _ -> Nothing
-            field (if h == Just i then Left (case ft of TInt it -> signed it; _ -> False) else Right (maybe (w, False) (,True) rel)) ft
-          printStr ")"
-        ins ("jmp " ++ lDone)
-      line (lDone ++ ":")
+             in if h == Just i then Left (case ft of TInt it -> signed it; _ -> False) else Right (maybe (w, False) (,True) rel)
+      -- A list: from Cons to Cons, each in the value's slot in turn, until Nil.
+      if listData decls == Just d
+        then do
+          printStr "["
+          forM_ [(fts, (lid, h, ws)) | ("Cons", fts, lid, h, ws) <- built] $ \(fts, l@(lid, _, _)) -> do
+            lItem <- newLabel
+            lNil <- newLabel
+            let toNil = ins ("mov r11, " ++ mem "rsp" 0) >> ins ("mov r11d, " ++ mem32 "r11" (-8)) >> ins ("and r11d, " ++ show layoutMask) >> ins ("cmp r11d, " ++ show lid) >> ins ("jne " ++ lNil)
+                item k = load (place l k (fts !! k))
+            toNil
+            line (lItem ++ ":")
+            item 0 >> callPrinter (head fts)
+            item 1 >> ins ("mov " ++ mem "rsp" 0 ++ ", rax")
+            toNil
+            printStr ", "
+            ins ("jmp " ++ lItem)
+            line (lNil ++ ":")
+          printStr "]"
+        else do
+          lDone <- newLabel
+          labels <- mapM (const newLabel) built
+          ins ("mov r11, " ++ mem "rsp" 0)
+          ins ("mov r11d, " ++ mem32 "r11" (-8))
+          ins ("and r11d, " ++ show layoutMask)
+          forM_ (zip built labels) $ \((_, _, lid, _, _), l) -> do
+            ins ("cmp r11d, " ++ show lid)
+            ins ("je " ++ l)
+          ins ("jmp " ++ lDone)
+          forM_ (zip built labels) $ \((c, fts, lid, h, ws), l) -> do
+            line (l ++ ":")
+            printStr c
+            unless (null fts) $ do
+              printStr "("
+              forM_ (zip [0 :: Int ..] fts) $ \(i, ft) -> do
+                when (i > 0) $ printStr ", "
+                field (place (lid, h, ws) i ft) ft
+              printStr ")"
+            ins ("jmp " ++ lDone)
+          line (lDone ++ ":")
     TData "Array" [a] -> do
       lLoop <- newLabel
       lFirst <- newLabel
@@ -1225,12 +1246,14 @@ emitPrinter decls printers lbl t = do
     -- Print word i of the block (-1: the value itself; with True, packed pointer slot i), or
     -- its header field (Left: whether signed), with its type's printer.
     field :: Either Bool (Int, Bool) -> Ty -> G ()
-    field place ft = do
+    field place ft = load place >> callPrinter ft
+    load place = do
       ins ("mov rax, " ++ mem "rsp" 0)
       case place of
         Left sgn -> ins (narrowLoad sgn "rax" ++ mem32 "rax" (-4))
         Right (i, True) -> ins ("movsxd r10, " ++ mem32 "rax" (4 * i)) >> ins "lea rax, [rax + r10*8]"
         Right (i, _) -> when (i >= 0) $ ins ("mov rax, " ++ mem "rax" (8 * i))
+    callPrinter ft =
       case M.lookup (prettyTy ft) printers of
         Just (_, l) -> ins ("call " ++ l)
         Nothing -> printStr "..."

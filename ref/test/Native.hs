@@ -24,7 +24,7 @@ import GHC.Clock (getMonotonicTime)
 import Keel.AArch64 (compileNative, compileNativeMonoWith, compileNativeWith, compileNativeWithReuse, emitProgram)
 import Keel.Check (TypeError (..))
 import Keel.Elab (elaborate)
-import Keel.Eval (Machine (..), Outcome (..), evalProgramOn, runProgramAt)
+import Keel.Eval (Machine (..), Outcome (..), evalProgramOn, runProgramAt, showValue)
 import Keel.Fold qualified as F
 import Keel.Infer (inferProgram)
 import Keel.Lsp (Diag (..), definition, diagnose, hover, parseJson, renderJson)
@@ -279,7 +279,7 @@ exampleFiles =
   [ ("examples/hello.kl", (Just "25", "9\n16\n"))
   , ("examples/fact.kl", (Just "500000500000", "2432902008176640000\n"))
   , ("examples/lists.kl", (Just "60", ""))
-  , ("examples/sort.kl", (Just "Cons(3, box Cons(2, box Cons(1, box Nil)))", ""))
+  , ("examples/sort.kl", (Just "[3, 2, 1]", ""))
   , ("examples/counter.kl", (Just "44", ""))
   , ("examples/uart.kl", (Just "()", "72\n105\n"))
   , ("examples/overflow.kl", (Nothing, "1\n2\n"))
@@ -315,7 +315,7 @@ exampleFiles =
   , ("test/memory/many-layouts.kl", (Just "151525", ""))
   , ("test/memory/narrow.kl", (Just "6148567732", ""))
   , ("test/memory/bytes.kl", (Just "([250, 250, 250, 250, 255], ([1, 250, 250, 250], [-128, 127, -1]))", "37522\n300\n2006\n-2\n"))
-  , ("test/memory/enums.kl", (Just "(Cell(Red, 42, Green, box Cons(Red, box Cons(Blue, box Cons(Blue, box Nil)))), ([Green, Blue], Greater))", "127\n"))
+  , ("test/memory/enums.kl", (Just "(Cell(Red, 42, Green, box [Red, Blue, Blue]), ([Green, Blue], Greater))", "127\n"))
   , ("test/memory/noalloc.kl", (Just "1208", ""))
   , ("test/memory/wide.kl", (Just "-446744079709551416", "8589934591\n-4294980180901883\n9223372036854775807\n-9223372036854775808\n9223372036854775807\n9223372036854775807\n-1\n21474836480\n-7692307692\n-11\n-7692307692\n11\n2635249153387078802\n-1311768467463790471\n1\n1\n0\n3320009719690\n9223372036854775000\n5\n4294967305\n17179869186\n-1\n4000000000\n-3\n"))
   -- The Keel skill's examples (editors/claude-code/skills/keel): what agents are told must compile.
@@ -327,6 +327,8 @@ exampleFiles =
   , ("test/syntax/nested-runs.kl", (Just "51", "3\n1000\n105\n11\n12\n7\n8\n999\n1\n50\n"))
   , ("test/syntax/nested-size.kl", (Just "999", "9\n59\n50\n"))
   , ("test/syntax/guards.kl", (Just "12", concatMap (\n -> show n ++ "\n") [1, 2, 3, 4, 3, 100, 12, 9, 0, -1, 0, 1, 80, 10, 42, 1, 2, 6, 7, 100, 200, 5, 5, 6, 10, 11 :: Int]))
+  , ("test/memory/list-print.kl", (Just "([], ([1, 2, 3, 4], ([[1], [], [2, 3]], ([-1, 2], ([-5000000000, 6], ([(true, [7]), (false, [])], ([Some([97]), None], Two([104, 105], [70000]))))))))", ""))
+  , ("test/memory/list-other.kl", (Just "(Cons(1, box Cons(2, box End)), Nil)", ""))
   , ("test/syntax/list-literals.kl", (Just "3", concatMap (\n -> show n ++ "\n") [10, 0, 7, 2, 3, 17, 156, 1, 3, 3, 8, 3, 3 :: Int]))
   , ("test/syntax/guard-size.kl", (Just "999", "9\n59\n"))
   , ("test/syntax/known-con.kl", (Just "12057", "1234"))
@@ -355,9 +357,9 @@ exampleFiles =
   , ("test/syntax/const-ops.kl", (Just "930031494736259442", ""))
   , ("test/memory/array32.kl", (Just "142081499369", ""))
   , ("test/memory/array32-print.kl", (Just "[-5, -5, 2147483647, -2147483648]", ""))
-  , ("test/memory/narrow-print.kl", (Just "Cons(R(-12, -5000000000, true, 65535), box Cons(E, box Nil))", ""))
+  , ("test/memory/narrow-print.kl", (Just "[R(-12, -5000000000, true, 65535), E]", ""))
   , ("test/memory/arena.kl", (Just "13840", "1031\n"))
-  , ("test/memory/static-strings.kl", (Just "Cons(69, box Cons(78, box Cons(68, box Nil)))", "keel\nKEEL\nkeel\n6\nTWICE\n"))
+  , ("test/memory/static-strings.kl", (Just "[69, 78, 68]", "keel\nKEEL\nkeel\n6\nTWICE\n"))
   , ("test/memory/static-arrays.kl", (Just "([97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107], ([-128, -1, 127, -5, 10], ([-1, -1000000, 42], ([-1, 5000000000, -5000000000], [[], [107, 101, 101, 108], [98, 121, 116, 101, 115]]))))", "283\n1\n0\n0\n155\n-9\n1012\n12\n3\n-999959\n541\n2\n-1\n6\nkeel\nok\n!\n"))
   , ("test/std/borrow.kl", (Just "745", ""))
   , ("test/std/ranges.kl", (Just "285070", ""))
@@ -366,7 +368,7 @@ exampleFiles =
   , ("test/std/vector.kl", (Just "637559961", ""))
   , ("test/std/vector-overflow.kl", (Nothing, ""))
   , ("test/std/vector-order.kl", (Nothing, ""))
-  , ("test/std/array.kl", (Just "(Cons([110, 105, 108], box Cons([111, 110, 101], box Nil)), 20000)", "199990000\n2262\nzero\nnil\n"))
+  , ("test/std/array.kl", (Just "([[110, 105, 108], [111, 110, 101]], 20000)", "199990000\n2262\nzero\nnil\n"))
   , ("selfhost/lex.kl", (Just "27", "1:1 keyword def\n1:5 ident f\n1:7 sym :\n1:9 ident i64\n1:13 sym ->\n1:15 sym {\n1:16 effvar e\n1:18 sym }\n1:20 ident i64\n1:24 sym =\n1:26 sym \\\n1:27 ident x\n1:28 sym .\n1:30 ident x\n1:32 sym +?\n1:35 num 7936\n1:42 sym ;\n2:1 str \"a\\\"bA\\n\"\n2:14 char 97\n2:18 char 10\n2:23 char 65\n2:47 num 250u8\n2:53 sym ..\n2:56 ident q\n2:57 sym .\n2:58 upper Name\n3:3 error unexpected letter after a number\n"))
   , ("selfhost/parse.kl", (Just "4", "(import a.b q)\n(data T (a) (A) (B a (Box (T a))))\n(def f (-> i64 (Panic) i64) (\\ x _ (let case% x (if (== case% 0) 1 (let n case% (* n 2))))))\n(main (if (let l% (app f 2) (let r% 3 (< r% l%))) (if (== (string 104 105) (con Nil ())) false true) false))\n"))
   , ("test/syntax/ops.kl", (Just "72", "1\n0\n1\n2\n8\n3\n4\n9\n321\n"))
@@ -628,7 +630,7 @@ selfhostEvalChecks dir precompiled = do
                 let (outcome, out', written) = runProgramAt 64 m prog
                     expected =
                       out'
-                        ++ (case outcome of Done v -> "result: " ++ show v ++ "\n"; Panicked msg -> "panic: " ++ msg ++ "\n")
+                        ++ (case outcome of Done v -> "result: " ++ showValue (let Program ds _ = prog in ds) v ++ "\n"; Panicked msg -> "panic: " ++ msg ++ "\n")
                         ++ concat ["file " ++ path ++ " " ++ show (length s) ++ "\n" ++ s ++ "\n" | (path, s) <- M.toAscList written]
                 res <- timeout (30 * 1000000) (readCreateProcessWithExitCode (proc exe []) (f ++ "\n" ++ exampleInput f))
                 pure . pure $ case res of
@@ -776,8 +778,8 @@ prepareCase name core mExpected = case typecheck core >>= compileFromMono False 
   Left e -> pure (["FAIL " ++ name ++ ": does not type-check: " ++ show e], [])
   Right (mono, ty, _) -> do
     machine <- machineFor name
-    let reference = reduce (evalProgramOn machine (elaborate core))
-        optimized = reduce (evalProgramOn machine mono)
+    let reference = reduce core (evalProgramOn machine (elaborate core))
+        optimized = reduce mono (evalProgramOn machine mono)
         fails =
           ["FAIL " ++ name ++ ": optimized evaluator " ++ show optimized ++ ", reference " ++ show reference | optimized /= reference]
             ++ [ "FAIL " ++ name ++ ": evaluator gave " ++ show optimized ++ ", expected " ++ show expRun
@@ -1029,7 +1031,7 @@ runRiscV tools xlen dir i pc = case compileRiscVMonoFor (Virt xlen) (pcMono pc) 
             reference =
               if xlen == 64
                 then pcRef64 pc
-                else reduce (let (o, outStr, _) = runProgramAt 32 (Machine "" (const Nothing) False) (pcMono pc) in (o, outStr))
+                else reduce (pcMono pc) (let (o, outStr, _) = runProgramAt 32 (Machine "" (const Nothing) False) (pcMono pc) in (o, outStr))
         pure $
           [failMsg ("RISC-V " ++ show native ++ ", reference " ++ show reference) | native /= Just reference]
             ++ [failMsg ("leak: " ++ show stats) | code == ExitSuccess, fmap live stats /= Just 0]
@@ -1265,9 +1267,9 @@ parseStats err = case [l | l <- lines err, "keel-stats:" `isInfixOf` l] of
 -- | (result line or Nothing for a panic, output text)
 type Run = (Maybe String, String)
 
-reduce :: (Outcome, String) -> Run
-reduce (Done v, out') = (Just (show v), out')
-reduce (Panicked _, out') = (Nothing, out')
+reduce :: Program -> (Outcome, String) -> Run
+reduce (Program decls _) (Done v, out') = (Just (showValue decls v), out')
+reduce _ (Panicked _, out') = (Nothing, out')
 
 -- | Split at the last occurrence of a marker: (before, after it).
 breakLast :: String -> String -> Maybe (String, String)

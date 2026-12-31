@@ -741,6 +741,18 @@ netOpNames = [o | (l, os) <- builtinEffects, l == netE, (o, _, _) <- os]
 optionDecl :: Decl
 optionDecl = Data False "Option" ["a"] [("None", []), ("Some", [TVar "a"])]
 
+-- | The data type whose values print as @[a, b]@: the one with just the constructors that list
+-- syntax builds, @Nil@ and @Cons(a, itself)@. Constructor names are unique, so there is one at most.
+listData :: [Decl] -> Maybe String
+listData decls = case [d | Data _ d ps cs <- decls, isList (TData d (map TVar ps)) cs] of
+  d : _ -> Just d
+  [] -> Nothing
+  where
+    isList self cs = case cs of
+      [("Nil", []), ("Cons", [_, TBox t])] -> t == self
+      [("Cons", [_, TBox t]), ("Nil", [])] -> t == self
+      _ -> False
+
 -- | Built-in data: @Array a@, with no constructors (see 'ArrayOp'). Declared so kinds work as
 -- for any data type: an array is linear if its elements are.
 arrayDecl :: Decl

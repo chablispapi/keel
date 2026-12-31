@@ -1,0 +1,14 @@
+-- Lists print as [a, b]: empty, nested, with narrow, wide, pair and data elements, and
+-- both built at run time and constant.
+import std.bytes
+
+data Two = Two(List u8, List u32)
+
+def none : List i64 = []
+
+def upTo : i64 -> List i64 ->{Diverge, Panic} List i64 = \n acc. if n == 0 then acc else upTo (n - 1) (n :: acc)
+
+main =
+  let n = arrayLength (bytes.fromList (bytes.toList "abcd")) in
+  (none, (upTo n [], ([[1], [], [2, 3]], ([-1i32, 2i32], ([-5000000000, 6], ([(true, [7u16]), (false, [])],
+   ([Some("a"), None], Two(bytes.toList "hi", [70000]))))))))

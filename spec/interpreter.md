@@ -178,7 +178,7 @@ and the loaded file are re-checked on every line.
 
 | Command | Behaviour |
 |---|---|
-| `EXPR` | check and evaluate as `main`, then print `show v` (no `result: ` prefix); effects run for real |
+| `EXPR` | check and evaluate as `main`, then print `showValue ds v` (no `result: ` prefix); effects run for real |
 | `let x = e` | monomorphic value binding, stored as a def; prints `x : T` |
 | `def …`, `data …`, `cell …`, … | append to the session; print `ok` or the checker's error |
 | `:load PATH` / `:r` | load modules, resolve names, print the verdict, and reset decls, globals and cells; `:r` reloads the last path |
@@ -286,7 +286,7 @@ into the same `sequence` in `Native.hs`:
 2. Corpus: the same `klFiles ["examples","std","test","selfhost"]` walk. Skip files keelc
    rejects; `selfhostCheckChecks` already compares those.
 3. Expected: `loadModules f >>= inferProgram >>= compile`, then
-   `runProgramAt 64 (machineFor f)`. Render `output ++ "result: " ++ show v` or
+   `runProgramAt 64 (machineFor f)`. Render `output ++ "result: " ++ showValue ds v` or
    `output ++ "panic: " ++ msg`, followed by the written files in path order, each as a
    `file <path> <length>` line, then its contents, then a newline. The length makes contents
    that don't end in a newline unambiguous.

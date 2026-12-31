@@ -1,0 +1,5 @@
+-- A Cons or a Nil of a type that isn't a list prints as the constructor it is.
+data Chain = Cons(i64, Chain) | End
+data Tree = Nil | Node(Tree, i64, Tree)
+
+main = (Cons(1, Cons(2, End)), Nil)

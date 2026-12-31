@@ -115,7 +115,7 @@ def runExpr : Session -> Array u8 ->{Files, IO, Input, Diverge, Panic} Session =
         { CheckErr(msg) -> println (here s msg); s
         | CheckOk(tab, ds, m, t, eff) -> case s of
             { Session(path, decls, w) -> case runIn tab w ds m of
-                { Val(v, w2) -> println (show tab v); Session(path, decls, w2)
+                { Val(v, w2) -> println (show tab (isSome (checker.listData ds)) v); Session(path, decls, w2)
                 | Bad(msg, w2) -> print "panic: "; println msg; Session(path, decls, w2) } } } }
 
 def typeOf : Session -> Array u8 ->{Files, IO, Diverge, Panic} Unit =

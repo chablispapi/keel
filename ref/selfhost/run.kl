@@ -39,5 +39,5 @@ main =
           | Some(prog) -> case checker.program tab lib decls prog of
               { Rejected(msg) -> println msg; -1
               | Core(ds, m, t, eff) -> case runMain tab (disk ()) ds m of
-                  { Val(v, w) -> print "result: "; println (show tab v); printFiles (writtenFiles w); 0
+                  { Val(v, w) -> print "result: "; println (show tab (isSome (checker.listData ds)) v); printFiles (writtenFiles w); 0
                   | Bad(msg, w) -> print "panic: "; println msg; printFiles (writtenFiles w); 0 } } } }

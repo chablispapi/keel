@@ -4251,3 +4251,15 @@ def verdict : SymTab -> List Decl -> List (Bool, Decl) -> Option Term ->{Diverge
     | Some(prog) -> case program tab prelude decls prog of
         { Rejected(m) -> m
         | Core(ds, m, t, eff) -> string.concat "ok: main : " (string.concat (showTy tab t) (if isNil eff then "" else string.concat " ! " (showSet tab eff))) } }
+
+-- The data type whose values print as [a, b] (Syntax.listData).
+def listData : List Decl -> Option u32 =
+  \ds. case ds of
+    { [] -> None
+    | DData(_, d, _, [Ctor(n, []), Ctor(c, [_, TBox(t)])]) :: rest ->
+        if n == sNil () && c == sCons () && isData d (unbox t) then Some(d) else listData rest
+    | DData(_, d, _, [Ctor(c, [_, TBox(t)]), Ctor(n, [])]) :: rest ->
+        if n == sNil () && c == sCons () && isData d (unbox t) then Some(d) else listData rest
+    | _ :: rest -> listData rest }
+
+private def isData : u32 -> Ty -> Bool = \d t. case t of { TData(d2, _) -> d == d2 | _ -> false }

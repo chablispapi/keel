@@ -137,7 +137,7 @@ When a `case` scrutinee dies inside a branch, and that branch later allocates a 
 same size in straight-line code, the drop becomes a **reuse token**:
 
 ```
-case xs of Cons(x, rest) -> Cons(f x, box (map f (unbox rest)))
+case xs of Cons(x, rest) -> Cons(f x, map f rest)
 
   x, rest  = fields of xs (owned)
   tok      = drop_reuse(xs)       if xs is unique: its block, else 0 (and xs is decremented)

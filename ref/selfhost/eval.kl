@@ -428,24 +428,32 @@ def symOf : u8 -> Array u8 =
 def wName : W ->{Diverge, Panic} Array u8 =
   \w. case w of { W(signed, bits) -> string.concat (if signed then "i" else "u") (string.fromInt bits) }
 
--- Showing a value as keelc run's `result:` line does.
-def show : SymTab -> Value ->{Diverge, Panic} Array u8 =
-  \tab v. case v of
+-- Showing a value as keelc run's `result:` line does. lists: Nil and Cons are a list's
+-- (checker.listData).
+def show : SymTab -> Bool -> Value ->{Diverge, Panic} Array u8 =
+  \tab lists v. case v of
     { VUnit -> "()"
     | VInt(w, x) -> showInt w x
     | VFloat(d) -> string.concat "0x" (hexU64 (floatToBits d))
     | VBool(b) -> if b then "true" else "false"
     | VClo(e, x, b) -> "<closure>"
+    | VCon(c, _) if lists && (c == sNil () || c == sCons ()) -> showItems tab lists (listItems v)
     | VCon(c, vs) -> (case vs of
         { Nil -> symStr tab c
-        | more -> string.concat (symStr tab c) (string.concat "(" (string.concat (string.join ", " (map (\x. show tab x) more)) ")")) })
-    | VBox(a) -> string.concat "box " (show tab (unbox a))
-    | VPair(a, b) -> string.concat "(" (string.concat (show tab (unbox a)) (string.concat ", " (string.concat (show tab (unbox b)) ")")))
+        | more -> string.concat (symStr tab c) (string.concat "(" (string.concat (string.join ", " (map (\x. show tab lists x) more)) ")")) })
+    | VBox(a) -> string.concat "box " (show tab lists (unbox a))
+    | VPair(a, b) -> string.concat "(" (string.concat (show tab lists (unbox a)) (string.concat ", " (string.concat (show tab lists (unbox b)) ")")))
     | VCodata(e, bs) -> "<codata>"
-    | VArray(xs) -> string.concat "[" (string.concat (string.join ", " (map (\x. show tab x) (array.toList (unbox xs)))) "]")
+    | VArray(xs) -> showItems tab lists (array.toList (unbox xs))
     | VHandle(id) -> "<task>"
     | VTx(id) -> "<sender>"
     | VRx(id) -> "<receiver>" }
+
+private def showItems : SymTab -> Bool -> List Value ->{Diverge, Panic} Array u8 =
+  \tab lists vs. string.concat "[" (string.concat (string.join ", " (map (\x. show tab lists x) vs)) "]")
+
+private def listItems : Value -> List Value =
+  \v. case v of { VCon(_, [x, VBox(rest)]) -> x :: listItems (unbox rest) | _ -> [] }
 
 -- Running a program ---------------------------------------------------------------------------
 

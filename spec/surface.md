@@ -367,6 +367,11 @@ def count : List (Array u8) -> map.Map (Array u8) i64 ->{Diverge, Panic} map.Map
 `examples/words.kl` counts the words on stdin this way. Keys and values are `Free`
 (copyable).
 
+**Results.** `keelc run` and compiled programs print `main`'s value as constructors, pairs and
+numbers, and a list as `[3, 2]` (arrays print the same way). A list is a type with just the
+constructors `Nil` and `Cons(a, itself)`, the prelude's or your own. Other recursive data shows
+its boxes: `Node(box Leaf, 1, box Leaf)`.
+
 **Floats.** `f64` has `+ - * /` and the six comparisons, with IEEE 754 semantics: they never
 panic (`1.0 / 0.0` is infinity, `0.0 / 0.0` NaN), and NaN is unordered, so every comparison
 with it is false except `!=`. There are no `%`, `+% +| +?` forms or bit operations on `f64`.

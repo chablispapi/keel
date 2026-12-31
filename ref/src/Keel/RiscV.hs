@@ -1183,33 +1183,52 @@ emitPrinter decls printers lbl t = do
       w <- wordSize
       -- As in "Keel.AArch64": constructors never built at this type have no block to print.
       let built = [(c, fts, lid, h, ws) | (c, fs) <- cs, let fts = map inst fs, let (key, h, ws) = dataLayoutKey (8 * w) (conNumbers decls M.! c) (map rep fts), Just lid <- [M.lookup key layouts]]
-      lDone <- newLabel
-      labels <- mapM (const newLabel) built
-      ins "ld t0, 0(sp)"
-      ins "lw t0, -8(t0)"
-      li "t1" layoutMask
-      ins "and t0, t0, t1"
-      forM_ (zip built labels) $ \((_, _, lid, _, _), l) -> do
-        li "t1" lid
-        jumpIf "beq" ["t0", "t1"] l
-      ins ("j " ++ lDone)
-      forM_ (zip built labels) $ \((c, fts, lid, h, ws), l) -> do
-        line (l ++ ":")
-        printStr c
-        unless (null fts) $ do
-          printStr "("
-          forM_ (zip3 [0 :: Int ..] fts (phys fts)) $ \(k, ft, is) -> do
-            when (k > 0) $ printStr ", "
-            let place i =
-                  let j = fromMaybe i (elemIndex i ws)
-                      rel = case keyOfIdx lIdx lid of
-                        Just (_, _, bm) | Just nw <- packedFrom bm (length ws), j >= nw -> Just (nw + j)
-                        _ -> Nothing
-                   in if h == Just i then Left (case ft of TInt it -> signed it && length is == 1; _ -> False) else Right (maybe (j, False) (,True) rel)
-            field (map place is) ft
-          printStr ")"
-        ins ("j " ++ lDone)
-      line (lDone ++ ":")
+          place (lid, h, ws) ft is i =
+            let j = fromMaybe i (elemIndex i ws)
+                rel = case keyOfIdx lIdx lid of
+                  Just (_, _, bm) | Just nw <- packedFrom bm (length ws), j >= nw -> Just (nw + j)
+                  _ -> Nothing
+             in if h == Just i then Left (case ft of TInt it -> signed it && length is == 1; _ -> False) else Right (maybe (j, False) (,True) rel)
+      -- A list: from Cons to Cons, each in the value's slot in turn, until Nil.
+      if listData decls == Just d
+        then do
+          printStr "["
+          forM_ [(fts, (lid, h, ws)) | ("Cons", fts, lid, h, ws) <- built] $ \(fts, l@(lid, _, _)) -> do
+            lItem <- newLabel
+            lNil <- newLabel
+            let toNil = ins "ld t0, 0(sp)" >> ins "lw t0, -8(t0)" >> li "t1" layoutMask >> ins "and t0, t0, t1" >> li "t1" lid >> jumpIf "bne" ["t0", "t1"] lNil
+                item k = let (ft, is) = zip fts (phys fts) !! k in load (map (place l ft is) is)
+            toNil
+            line (lItem ++ ":")
+            item 0 >> callPrinter (head fts)
+            item 1 >> ins "sd a0, 0(sp)"
+            toNil
+            printStr ", "
+            ins ("j " ++ lItem)
+            line (lNil ++ ":")
+          printStr "]"
+        else do
+          lDone <- newLabel
+          labels <- mapM (const newLabel) built
+          ins "ld t0, 0(sp)"
+          ins "lw t0, -8(t0)"
+          li "t1" layoutMask
+          ins "and t0, t0, t1"
+          forM_ (zip built labels) $ \((_, _, lid, _, _), l) -> do
+            li "t1" lid
+            jumpIf "beq" ["t0", "t1"] l
+          ins ("j " ++ lDone)
+          forM_ (zip built labels) $ \((c, fts, lid, h, ws), l) -> do
+            line (l ++ ":")
+            printStr c
+            unless (null fts) $ do
+              printStr "("
+              forM_ (zip3 [0 :: Int ..] fts (phys fts)) $ \(k, ft, is) -> do
+                when (k > 0) $ printStr ", "
+                field (map (place (lid, h, ws) ft is) is) ft
+              printStr ")"
+            ins ("j " ++ lDone)
+          line (lDone ++ ":")
     TData "Array" [a] -> do
       lLoop <- newLabel
       lFirst <- newLabel
@@ -1243,11 +1262,13 @@ emitPrinter decls printers lbl t = do
     -- header field (Left: whether signed); a 64-bit value on RV32 is two such places, its
     -- high half into a1.
     field :: [Either Bool (Int, Bool)] -> Ty -> G ()
-    field places ft = do
+    field places ft = load places >> callPrinter ft
+    load places = do
       ins "ld a0, 0(sp)"
       case places of
         [lo, hi] -> fetch "a1" hi >> fetch "a0" lo
         _ -> mapM_ (fetch "a0") places
+    callPrinter ft =
       case M.lookup (prettyTy ft) printers of
         Just (_, l) -> ins ("call " ++ l)
         Nothing -> printStr "..."
